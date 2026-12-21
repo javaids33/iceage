@@ -251,9 +251,10 @@ pub struct PrOpenArgs {
     /// Inline bundle version
     #[arg(long, default_value = "1.0.0")]
     pub version: String,
-    /// PR author
-    #[arg(long, default_value = "cli-user")]
-    pub author: String,
+    /// PR author, local mode only (defaults to the OS user). With --api-url the server records
+    /// the token's identity; a different name is refused.
+    #[arg(long)]
+    pub author: Option<String>,
     /// Enforce bit-for-bit reproducibility check post-merge
     #[arg(long)]
     pub check_reproduces: bool,
@@ -273,9 +274,9 @@ pub struct PrAbArgs {
     /// Ed25519 signing key ID
     #[arg(long)]
     pub signing_key: Option<String>,
-    /// Author name
-    #[arg(long, default_value = "cli-user")]
-    pub author: String,
+    /// Author name, local mode only (defaults to the OS user)
+    #[arg(long)]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Args)]

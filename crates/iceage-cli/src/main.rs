@@ -528,22 +528,20 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             PrCommands::Open(args) => {
                 if let Some(ref fg) = args.from_git {
                     let (repo, git_ref) = parse_git_spec(fg)?;
+                    let mut body = json!({
+                        "git_ref": git_ref,
+                        "subpath": args.subpath,
+                        "catalog_id": cat,
+                        "target": args.target,
+                        "branch_name": args.branch,
+                        "title": args.title,
+                        "description": args.description,
+                        "check_reproduces": args.check_reproduces,
+                        "signing_key_id": args.signing_key,
+                    });
+                    with_named_author(&mut body, args.author.as_deref());
                     let pr = api
-                        .post(
-                            &format!("/api/git-repos/{repo}/open-pr"),
-                            json!({
-                                "git_ref": git_ref,
-                                "subpath": args.subpath,
-                                "catalog_id": cat,
-                                "target": args.target,
-                                "branch_name": args.branch,
-                                "title": args.title,
-                                "description": args.description,
-                                "author": args.author,
-                                "check_reproduces": args.check_reproduces,
-                                "signing_key_id": args.signing_key,
-                            }),
-                        )
+                        .post(&format!("/api/git-repos/{repo}/open-pr"), body)
                         .await?;
                     print_out(cli.json, &pr, || {
                         println!("Opened PR #{} from Git", pr["number"]);
@@ -557,26 +555,22 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     .target
                     .as_deref()
                     .ok_or_else(|| anyhow!("--target is required for inline PR"))?;
-                let pr = api
-                    .post(
-                        "/api/prs",
-                        json!({
-                            "title": args.title,
-                            "description": args.description,
-                            "catalog_id": cat,
-                            "target": target,
-                            "branch_name": args.branch,
-                            "author": args.author,
-                            "kind": args.kind,
-                            "runtime": args.runtime,
-                            "entrypoint": args.entrypoint,
-                            "code": args.code,
-                            "version": args.version,
-                            "check_reproduces": args.check_reproduces,
-                            "signing_key_id": args.signing_key,
-                        }),
-                    )
-                    .await?;
+                let mut body = json!({
+                    "title": args.title,
+                    "description": args.description,
+                    "catalog_id": cat,
+                    "target": target,
+                    "branch_name": args.branch,
+                    "kind": args.kind,
+                    "runtime": args.runtime,
+                    "entrypoint": args.entrypoint,
+                    "code": args.code,
+                    "version": args.version,
+                    "check_reproduces": args.check_reproduces,
+                    "signing_key_id": args.signing_key,
+                });
+                with_named_author(&mut body, args.author.as_deref());
+                let pr = api.post("/api/prs", body).await?;
                 print_out(cli.json, &pr, || {
                     println!(
                         "Opened PR #{} [{}]",
@@ -2070,7 +2064,7 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                 OpenPrRequest {
                     title: args.title.clone(),
                     description: args.description.clone(),
-                    author: args.author.clone(),
+                    author: args.author.clone().unwrap_or_else(os_user),
                     payload,
                     signed_props,
                     branch_name: args.branch.clone(),
@@ -2113,7 +2107,8 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                 let signed = sign_bundle(&bundle, &sk)?;
                 releases.push((bundle.pack()?, signed));
             }
-            let res = open_ab_trial(&cicd_ctx, &args.title, &args.author, releases).await?;
+            let author = args.author.clone().unwrap_or_else(os_user);
+            let res = open_ab_trial(&cicd_ctx, &args.title, &author, releases).await?;
             let val = serde_json::to_value(&res)?;
             print_out(cli.json, &val, || {
                 for c in &res {
@@ -2126,6 +2121,17 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Adds `author` to an API request body only when the caller named one. The server records the
+/// token's identity as the author and refuses a different name, so a default must not be sent.
+fn with_named_author(body: &mut Value, author: Option<&str>) {
+    if let (Some(obj), Some(name)) = (
+        body.as_object_mut(),
+        author.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        obj.insert("author".into(), json!(name));
+    }
 }
 
 /// The operating-system user running the CLI, for audit records of local-mode writes.
@@ -3563,6 +3569,53 @@ mod tests {
             updated_at: now,
             merged_at: None,
         }
+    }
+
+    /// With --api-url the CLI must not send a default author: the server takes the author from
+    /// the token and refuses any other name (403 on open-pr from git).
+    #[tokio::test]
+    async fn remote_pr_open_sends_no_default_author() {
+        use std::sync::{Arc, Mutex};
+        type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+        async fn capture(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            uri: axum::http::Uri,
+            body: axum::body::Bytes,
+        ) -> axum::Json<Value> {
+            seen.lock().unwrap().push((
+                uri.path().to_string(),
+                serde_json::from_slice(&body).unwrap_or(Value::Null),
+            ));
+            axum::Json(json!({ "number": 1, "status": "AWAITING_REVIEW" }))
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .fallback(capture)
+            .with_state(seen.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let run = |extra: &[&str]| {
+            let mut argv = vec!["iceage", "--api-url", &base, "--json", "pr", "open"];
+            argv.extend_from_slice(extra);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let api = ApiClient::new(&base, Some("test-token"));
+            async move { run_remote(&api, &cli).await.unwrap() }
+        };
+        assert!(run(&["--from-git", "repo:main", "--target", "ns.t"]).await);
+        assert!(run(&["--target", "ns.t", "--kind", "sql", "--code", "SELECT 1"]).await);
+        assert!(run(&["--from-git", "repo:main", "--author", "erin"]).await);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:#?}");
+        assert_eq!(seen[0].0, "/api/git-repos/repo/open-pr");
+        assert!(seen[0].1.get("author").is_none(), "{}", seen[0].1);
+        assert_eq!(seen[1].0, "/api/prs");
+        assert!(seen[1].1.get("author").is_none(), "{}", seen[1].1);
+        assert_eq!(seen[2].1["author"], "erin");
     }
 
     #[test]
