@@ -1724,12 +1724,9 @@ async fn revert_plan_handler(
         polyglot: state.polyglot.clone(),
     };
     let loaded = rest.load_table_fqn(&fqn).await?;
-    Ok(Json(iceage_cicd::pr::plan_revert(
-        &cicd_ctx,
-        &fqn,
-        &loaded.metadata,
-        q.snapshot_id,
-    )?))
+    Ok(Json(
+        iceage_cicd::pr::plan_revert(&cicd_ctx, &fqn, &loaded.metadata, q.snapshot_id).await?,
+    ))
 }
 
 async fn revert_table_handler(

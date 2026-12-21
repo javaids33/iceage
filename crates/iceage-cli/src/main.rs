@@ -2269,7 +2269,8 @@ async fn cmd_revert(state: &AppState, cli: &Cli, args: &RevertArgs) -> Result<()
     // Say which snapshot will be restored, why, and what it drops, before doing it.
     if let (None, Some(fqn)) = (args.run.as_deref(), args.table_fqn.as_deref()) {
         let loaded = rest.load_table_fqn(fqn).await?;
-        let plan = iceage_cicd::pr::plan_revert(&cicd_ctx, fqn, &loaded.metadata, args.snapshot)?;
+        let plan =
+            iceage_cicd::pr::plan_revert(&cicd_ctx, fqn, &loaded.metadata, args.snapshot).await?;
         let plan_val = serde_json::to_value(&plan)?;
         if args.dry_run {
             print_out(cli.json, &plan_val, || print_revert_plan(&plan_val, args));

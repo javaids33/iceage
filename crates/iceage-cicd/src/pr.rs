@@ -18,7 +18,8 @@ use iceage_exec::runner::{
 use iceage_exec::sail::{CatalogBridge, DiffPreview, SailClient};
 use iceage_storage::db::{PullRequestRecord, StateDb};
 use iceage_storage::iceberg::{
-    find_code, IcebergRestClient, TableMetadata, HOLD_PROPERTY, SUMMARY_RUN, SUMMARY_SHA,
+    find_code, read_blobs_for_snapshot, IcebergRestClient, TableMetadata, HOLD_PROPERTY,
+    SUMMARY_RUN, SUMMARY_SHA,
 };
 use iceage_storage::lineage::{BlastRadiusReport, LineageGraph, LineageTableInput};
 use iceage_storage::routes::StorageRouter;
@@ -1348,11 +1349,15 @@ pub async fn revert_table(
                     .map(|v| v == rid)
                     .unwrap_or(false);
                 if matches_run {
-                    let prev = find_prior_code_snapshot(&loaded.metadata, cur.snapshot_id)?;
-                    let foreign: Vec<i64> = snapshots_dropped_by(&loaded.metadata, prev)
-                        .into_iter()
-                        .filter(|id| !is_iceage_snapshot(&loaded.metadata, *id))
-                        .collect();
+                    let prev =
+                        find_prior_code_snapshot(ctx.router, &loaded.metadata, cur.snapshot_id)
+                            .await?;
+                    let mut foreign = Vec::new();
+                    for id in snapshots_dropped_by(&loaded.metadata, prev) {
+                        if !is_iceage_snapshot(ctx.router, &loaded.metadata, id).await {
+                            foreign.push(id);
+                        }
+                    }
                     if !foreign.is_empty() && !force {
                         return Err(foreign_refusal(&fqn, prev, &foreign));
                     }
@@ -1381,7 +1386,7 @@ pub async fn revert_table(
         if let Some(cur) = loaded.metadata.current_snapshot() {
             expected_main.insert(fqn.to_string(), cur.snapshot_id);
         }
-        let p = plan_revert(ctx, fqn, &loaded.metadata, target_snapshot_id)?;
+        let p = plan_revert(ctx, fqn, &loaded.metadata, target_snapshot_id).await?;
         if target_snapshot_id.is_none() && !p.foreign_snapshots.is_empty() && !force {
             return Err(foreign_refusal(fqn, p.snapshot_id, &p.foreign_snapshots));
         }
@@ -1494,16 +1499,45 @@ pub async fn revert_table(
 /// just before that PR merged (the base recorded with the PR, which a merge requires to equal
 /// `main`), so the revert undoes the PR and any scheduled runs of its code on top. Otherwise it
 /// is the previous IceAge-written snapshot.
-/// Whether IceAge wrote this snapshot: it carries code (summary or Puffin statistics) or an
-/// `iceage.*` summary key (integrations, backports, migrations).
-pub fn is_iceage_snapshot(metadata: &TableMetadata, snapshot_id: i64) -> bool {
+/// Whether IceAge wrote this snapshot: it has the code summary key or an `iceage.*` summary key
+/// (integrations, backports, migrations), or its Puffin statistics file holds IceAge's code blob
+/// (a snapshot written through Sail may have code but no summary keys). See [`has_code_blob`].
+pub async fn is_iceage_snapshot(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+) -> bool {
     let Some(snap) = metadata.snapshot_by_id(snapshot_id) else {
         return false;
     };
     let props = &snap.summary.additional_properties;
     props.contains_key(SUMMARY_SHA)
         || props.keys().any(|k| k.starts_with("iceage."))
-        || metadata.statistics_for(snapshot_id).is_some()
+        || has_code_blob(router, metadata, snapshot_id).await
+}
+
+/// Whether the snapshot's Puffin statistics file contains IceAge's code blob. Having a statistics
+/// file is not enough: other engines write their own (Trino `ANALYZE`, Spark
+/// `compute_table_stats`, LakeSail). The code blob is deliberately left out of the table
+/// metadata's `blob-metadata` (PyIceberg cannot load a table that lists it), so the file itself
+/// is read. A file that cannot be read counts as no code: a revert then lists the snapshot as
+/// foreign and asks for `--snapshot` or `--force`, which is the safe side.
+async fn has_code_blob(router: &StorageRouter, metadata: &TableMetadata, snapshot_id: i64) -> bool {
+    if metadata.statistics_for(snapshot_id).is_none() {
+        return false;
+    }
+    match read_blobs_for_snapshot(router, metadata, snapshot_id).await {
+        Ok(blobs) => blobs
+            .iter()
+            .any(|b| b.blob_type == iceage_core::puffin::RUSTLAKE_TABLE_CODE_V1),
+        Err(e) => {
+            tracing::warn!(
+                snapshot_id,
+                "statistics file could not be read; not counting it as IceAge code: {e}"
+            );
+            false
+        }
+    }
 }
 
 /// Snapshots on `main`'s history (newest first) that are not ancestors of `target`, i.e. the
@@ -1533,7 +1567,7 @@ fn snapshots_dropped_by(metadata: &TableMetadata, target: i64) -> Vec<i64> {
 
 /// Plan a revert of `fqn`: the snapshot to restore (`snapshot`, or [`default_revert_target`])
 /// and what it would drop.
-pub fn plan_revert(
+pub async fn plan_revert(
     ctx: &CicdContext<'_>,
     fqn: &str,
     metadata: &TableMetadata,
@@ -1548,14 +1582,15 @@ pub fn plan_revert(
             }
             (id, format!("snapshot {id} was asked for"))
         }
-        None => default_revert_target(ctx, fqn, metadata)?,
+        None => default_revert_target(ctx, fqn, metadata).await?,
     };
     let discarded = snapshots_dropped_by(metadata, snapshot_id);
-    let foreign = discarded
-        .iter()
-        .copied()
-        .filter(|id| !is_iceage_snapshot(metadata, *id))
-        .collect();
+    let mut foreign = Vec::new();
+    for &id in &discarded {
+        if !is_iceage_snapshot(ctx.router, metadata, id).await {
+            foreign.push(id);
+        }
+    }
     Ok(RevertPlan {
         fqn: fqn.to_string(),
         current_snapshot_id: metadata.current_snapshot().map(|s| s.snapshot_id),
@@ -1580,7 +1615,7 @@ fn foreign_refusal(fqn: &str, target: i64, foreign: &[i64]) -> IceAgeError {
     ))
 }
 
-pub fn default_revert_target(
+pub async fn default_revert_target(
     ctx: &CicdContext<'_>,
     fqn: &str,
     metadata: &TableMetadata,
@@ -1656,7 +1691,7 @@ pub fn default_revert_target(
             "main's history on {fqn} stops at snapshot {missing}, which has been expired, and no merged IceAge PR was found before it; pass --snapshot"
         )));
     }
-    let prior = find_prior_code_snapshot(metadata, cur)?;
+    let prior = find_prior_code_snapshot(ctx.router, metadata, cur).await?;
     Ok((
         prior,
         format!(
@@ -1665,7 +1700,11 @@ pub fn default_revert_target(
     ))
 }
 
-fn find_prior_code_snapshot(metadata: &TableMetadata, from_snapshot_id: i64) -> Result<i64> {
+async fn find_prior_code_snapshot(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    from_snapshot_id: i64,
+) -> Result<i64> {
     let cur = metadata
         .snapshot_by_id(from_snapshot_id)
         .ok_or_else(|| IceAgeError::NotFound(format!("snapshot {from_snapshot_id} not found")))?;
@@ -1676,7 +1715,7 @@ fn find_prior_code_snapshot(metadata: &TableMetadata, from_snapshot_id: i64) -> 
             break;
         };
         if snap.summary.additional_properties.contains_key(SUMMARY_SHA)
-            || metadata.statistics_for(sid).is_some()
+            || has_code_blob(router, metadata, sid).await
         {
             return Ok(sid);
         }
@@ -2054,8 +2093,9 @@ mod tests {
 
         // Without a snapshot, revert targets main as it was before PR #1 merged (not the
         // previous IceAge commit, which is the merge itself), and says why.
-        let (planned, why) =
-            default_revert_target(&ctx, "mart.orders_out", &after_sched.metadata).unwrap();
+        let (planned, why) = default_revert_target(&ctx, "mart.orders_out", &after_sched.metadata)
+            .await
+            .unwrap();
         assert_eq!(planned, base_snap);
         assert!(why.contains(&format!("PR #{}", merged.number)), "{why}");
         assert!(why.contains("1 commit(s) made on top"), "{why}");
@@ -2073,7 +2113,9 @@ mod tests {
         .await
         .unwrap();
         let with_foreign = rest.load_table_fqn("mart.orders_out").await.unwrap();
-        let plan = plan_revert(&ctx, "mart.orders_out", &with_foreign.metadata, None).unwrap();
+        let plan = plan_revert(&ctx, "mart.orders_out", &with_foreign.metadata, None)
+            .await
+            .unwrap();
         assert_eq!(plan.snapshot_id, base_snap);
         assert_eq!(plan.foreign_snapshots, vec![foreign_snap]);
         assert_eq!(
@@ -2093,7 +2135,9 @@ mod tests {
         assert_eq!(still.current_snapshot().unwrap().snapshot_id, foreign_snap);
         assert!(!still.is_held(), "a refused revert changes nothing");
         // Naming the snapshot is an explicit choice: no refusal.
-        let named = plan_revert(&ctx, "mart.orders_out", &still, Some(base_snap)).unwrap();
+        let named = plan_revert(&ctx, "mart.orders_out", &still, Some(base_snap))
+            .await
+            .unwrap();
         assert_eq!(named.foreign_snapshots, vec![foreign_snap]);
 
         // 4. 1-commit revert back to v1 with hold=true (forced past the foreign commit)
@@ -2117,7 +2161,7 @@ mod tests {
         // With no merged PR in main's history any more, the default falls back to one IceAge
         // commit back; base_snap is the table's first snapshot, so there is none.
         assert!(matches!(
-            default_revert_target(&ctx, "mart.orders_out", &tbl_after_rev.metadata),
+            default_revert_target(&ctx, "mart.orders_out", &tbl_after_rev.metadata).await,
             Err(IceAgeError::NotFound(_))
         ));
 
@@ -3193,5 +3237,109 @@ mod tests {
         let merged = merge_pr(&ctx, &opened.pr.id).await.unwrap();
         assert_eq!(merged.status, PR_MERGED);
         assert!(merged.expires_at.is_none(), "merged PRs do not expire");
+    }
+
+    /// M4: a statistics file only marks a snapshot as IceAge's when it holds IceAge's code blob.
+    /// Other engines write Puffin statistics too (Trino ANALYZE, Spark compute_table_stats), and
+    /// a Sail-written IceAge snapshot may carry code but no summary keys.
+    #[tokio::test]
+    async fn revert_plan_counts_a_stats_file_as_iceage_only_if_it_holds_code() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone());
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _state) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let kr = Keyring::default();
+        let t = "mart.stats_mix";
+        let write = |rows: &'static [i64]| {
+            let (rest, router) = (&rest, &router);
+            async move {
+                write_arrow_snapshot(
+                    rest,
+                    router,
+                    t,
+                    Some("main"),
+                    &[id_val_batch(rows)],
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let base = write(&[1]).await;
+        // IceAge snapshot written without summary keys (as through Sail), code in Puffin.
+        let iceage = write(&[1, 2]).await;
+        let bundle = make_filter_bundle("1.0.0", t, None);
+        attach_code(
+            &rest,
+            &router,
+            t,
+            iceage,
+            bundle.pack().unwrap(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        // Another engine's commit, with a theta sketch statistics file of its own.
+        let foreign = write(&[1, 2, 3]).await;
+        let meta = rest.load_table_fqn(t).await.unwrap().metadata;
+        let seq = meta.snapshot_by_id(foreign).unwrap().sequence_number;
+        let theta = iceage_core::puffin::Blob {
+            blob_type: "apache-datasketches-theta-v1".into(),
+            snapshot_id: foreign,
+            sequence_number: seq,
+            payload: vec![7u8; 16],
+            fields: vec![1],
+            codec: None,
+            properties: BTreeMap::from([("ndv".to_string(), "3".to_string())]),
+        };
+        let (bytes, footer) =
+            iceage_core::puffin::write(std::slice::from_ref(&theta), "other-engine").unwrap();
+        let path = format!(
+            "{}/metadata/{foreign}-theta.stats",
+            meta.location.trim_end_matches('/')
+        );
+        router.put_bytes(&path, bytes.clone()).await.unwrap();
+        let stats = iceage_core::puffin::build_statistics_file_metadata(
+            foreign,
+            path,
+            bytes.len(),
+            footer,
+            &[theta],
+        );
+        rest.set_statistics(t, &stats).await.unwrap();
+
+        let meta = rest.load_table_fqn(t).await.unwrap().metadata;
+        assert!(meta.statistics_for(foreign).is_some());
+        let ctx = CicdContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+        assert!(is_iceage_snapshot(&router, &meta, iceage).await);
+        assert!(!is_iceage_snapshot(&router, &meta, foreign).await);
+        let plan = plan_revert(&ctx, t, &meta, Some(base)).await.unwrap();
+        assert_eq!(plan.discarded_snapshots, vec![foreign, iceage]);
+        assert_eq!(plan.foreign_snapshots, vec![foreign]);
+        // Without a snapshot, the fallback target is the previous IceAge-written snapshot, so
+        // the foreign one (stats and all) is not mistaken for it.
+        assert_eq!(
+            find_prior_code_snapshot(&router, &meta, foreign)
+                .await
+                .unwrap(),
+            iceage
+        );
     }
 }
