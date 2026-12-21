@@ -4,6 +4,26 @@
 
 ### Fixed
 
+- **Native reads ignored delete files.** On merge-on-read tables, IceAge's own Iceberg reader
+  (previews, row counts, `exec`/`wasm` inputs, native gates and row diffs) returned rows that
+  position deletes had removed, so a pass-through PR reported "no change" and its merge put the
+  deleted rows back on `main`. Position delete files are now applied. Snapshots with equality
+  deletes, deletion vectors or non-Parquet files are refused with `422 UNSUPPORTED_TABLE` and a
+  message saying what to do, instead of being read wrong. Row counts from snapshot summaries
+  subtract position deletes, and are left empty when equality deletes make them unknown. The table
+  detail returns the read error in `preview_error` (shown in the UI) instead of a silent empty
+  preview.
+- **Native writes to partitioned tables wrote no partition values.** The native writer recorded
+  spec id 0 and an empty partition tuple, so after a merge PyIceberg (`IndexError`) and LakeSail
+  ("Missing Iceberg partition value") failed on partition-filtered reads. It now writes one file
+  per partition with the table's default spec id and tuple for `identity`, `year`, `month`, `day`,
+  `hour`, `bucket[N]`, `truncate[W]` and `void`, and refuses other transforms and unsupported source
+  types before writing anything.
+- **LakeSail-path PRs on tables with delete files failed and leaked their branch.** LakeSail 0.8
+  refuses to overwrite a snapshot with delete files; IceAge now writes such snapshots natively.
+  Any build that fails after creating its branch now drops that branch (a branch that existed
+  before is kept), so failed PRs no longer leave `pr_*` branches behind.
+
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
   commit landing in between could be overwritten. Merges now always go through one REST commit that

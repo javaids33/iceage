@@ -1,0 +1,5 @@
+# For tests/attach_existing/attach_existing.py
+pyiceberg[pyarrow,s3fs]==0.12.*
+requests>=2.31
+# Only for --probe-limits --spark-remote (writes a position delete through Spark Connect)
+pyspark-client==4.1.4

@@ -31,6 +31,12 @@ Limits found while doing this:
   (`baseline: main_snapshot`). Fair control rebuilds start from the second PR.
 - The Spark check used `pyspark-client` 4.1.4 against LakeSail 0.8.0. A JVM Spark reader was not
   tried.
+- The table above is unpartitioned and has no delete files. IceAge 0.1.1's native (no Spark) path
+  wrote partitioned tables without partition values and ignored delete files. Since the fixes in
+  [ATTACH_EXISTING.md section 7](ATTACH_EXISTING.md#7-after-the-table-safety-fixes) it writes
+  partition values for the standard transforms, applies position deletes, and refuses (instead of
+  returning wrong rows) equality deletes, deletion vectors and partition transforms it does not
+  implement.
 
 ## Steps and output
 
