@@ -575,7 +575,9 @@ def probe_delete_files(api, cat, a, ns, cat_id, repo, repo_name, open_prs, spark
         return main_py, main_sail
 
     status, (main_py, main_sail) = merge_check_revert(api, cat, cat_id, fqn, pr, open_prs, on_main)
-    ok = (preview == truth and main_rows == len(truth) and rd.get("base_rows") == len(truth)
+    # A summary row count with delete files present is unknown (None), never total minus deletes;
+    # the PR's base_rows is counted exactly.
+    ok = (preview == truth and main_rows in (None, len(truth)) and rd.get("base_rows") == len(truth)
           and rd.get("head_rows") == len(truth) and branch_ids == truth and main_py == truth and main_sail == truth)
     outcome("L2 native path on a table with position deletes: preview, row count, diff, PR, merge",
             "SUPPORTED" if ok else "UNSAFE",

@@ -8,21 +8,42 @@
   (previews, row counts, `exec`/`wasm` inputs, native gates and row diffs) returned rows that
   position deletes had removed, so a pass-through PR reported "no change" and its merge put the
   deleted rows back on `main`. Position delete files are now applied. Snapshots with equality
-  deletes, deletion vectors or non-Parquet files are refused with `422 UNSUPPORTED_TABLE` and a
-  message saying what to do, instead of being read wrong. Row counts from snapshot summaries
-  subtract position deletes, and are left empty when equality deletes make them unknown. The table
+  deletes, deletion vectors or non-Parquet files, and tables in format v3 or later, are refused with
+  `422 UNSUPPORTED_TABLE` and a message saying what to do, instead of being read wrong. The table
   detail returns the read error in `preview_error` (shown in the UI) instead of a silent empty
-  preview.
+  preview. The reader opens delete manifests first and data manifests lazily, so a limited preview
+  stops early and only the delete files that apply to the data files read are loaded.
+- **Row counts with delete files.** Row counts taken from snapshot summaries (branch summaries, the
+  catalog tree, the health check's row-count anomaly) are now empty (unknown) when the snapshot has
+  delete files, instead of `total-records` minus `total-position-deletes`, which is wrong after
+  compaction leaves dangling position deletes. The row-delta guardrail of PRs, scheduled rebuilds
+  and integration-triggered rebuilds now gets an exact base count (summary, else manifests and
+  position deletes, else `COUNT(*)` on LakeSail); when the rows cannot be counted, the run fails
+  with the reason instead of skipping the guardrail.
 - **Native writes to partitioned tables wrote no partition values.** The native writer recorded
   spec id 0 and an empty partition tuple, so after a merge PyIceberg (`IndexError`) and LakeSail
   ("Missing Iceberg partition value") failed on partition-filtered reads. It now writes one file
   per partition with the table's default spec id and tuple for `identity`, `year`, `month`, `day`,
-  `hour`, `bucket[N]`, `truncate[W]` and `void`, and refuses other transforms and unsupported source
-  types before writing anything.
+  `hour`, `bucket[N]`, `truncate[W]` and `void`, and refuses other transforms, unsupported source
+  types and format v3 tables before changing anything (schema, files or refs) on every write path:
+  PR and scheduled builds, LTS channel backports and integrations. Snapshots that IceAge 0.1.1
+  already merged onto partitioned tables keep spec id 0 and an empty partition tuple until the
+  table's data is rewritten.
+- **Native commits did not assert the branch they replaced.** The native writer committed with no
+  requirements, so a concurrent commit to the same branch could be overwritten. It now sends
+  `assert-ref-snapshot-id` (no snapshot id when the branch is new) and `assert-table-uuid`.
+- **Native reads matched Parquet columns by name.** After a rename, or a drop and re-add under the
+  same name, IceAge could read the wrong column's values. Columns are now matched by Iceberg field
+  id; files without field ids are matched by name only when the schema history has no rename or
+  re-add of that name, and refused otherwise.
 - **LakeSail-path PRs on tables with delete files failed and leaked their branch.** LakeSail 0.8
   refuses to overwrite a snapshot with delete files; IceAge now writes such snapshots natively.
-  Any build that fails after creating its branch now drops that branch (a branch that existed
-  before is kept), so failed PRs no longer leave `pr_*` branches behind.
+  Any build that fails after creating its branch now drops that branch, so failed PRs no longer
+  leave `pr_*` branches behind. Only branches the build created are dropped, with a commit that
+  asserts the branch still points at the snapshot the build wrote. A PR never builds on a
+  generated branch name that already exists on a target: a taken `pr_<n>` is skipped (the PR gets
+  the next number), and a taken `try_<sha>` (a second A/B trial of the same bundle) or a branch
+  still there after an update's drop is refused with `409`.
 
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a

@@ -292,11 +292,37 @@ diffs without LakeSail, table previews, the health check, LTS channels and integ
 | Equality delete files | **Refused** with `422 UNSUPPORTED_TABLE`: "... cannot be read natively at snapshot ...: it has N equality delete file(s) (merge-on-read); IceAge's native reader can't apply them yet, so it refuses rather than return rows that were deleted. Run compaction first ..., or read the table through a Spark Connect engine ..." |
 | Deletion vectors (format v3, Puffin) | **Refused**, same message |
 | Data or delete files not in Parquet (ORC, Avro) | **Refused** |
+| Table format version 3 or later | **Refused** before any manifest is read: "... is Iceberg format v3; IceAge's native reader supports up to v2 ..." |
+
+Columns are matched by **Iceberg field id** when the Parquet file carries field ids (IceAge, Spark,
+PyIceberg and LakeSail all write them), so a renamed column keeps its values and a column that was
+dropped and added again under the same name reads as NULL in files written before the drop. For a
+file without field ids, columns are matched by name only if no column of the table's schema history
+was renamed or dropped and re-added under that name; otherwise the read is refused, because a name
+match could return another column's values.
+
+The reader opens the delete manifests first, then the data manifests one at a time, and loads a
+position delete file only when a data file it may apply to is read (using the delete file's
+`referenced_data_file` or `file_path` bounds when the writer recorded them). A preview with a row
+limit stops at the first data files that fill it.
 
 The table detail returns the error in `preview_error` (shown in the UI's preview tab) instead of a
-preview. Row counts that IceAge takes from snapshot summaries (branch summaries, the catalog tree,
-a PR's `base_rows`) are `total-records` minus `total-position-deletes`, and empty (unknown) when the
-snapshot has equality deletes or delete files without a position-delete total.
+preview.
+
+**Row counts.** A row count IceAge takes from a snapshot summary (branch summaries, the catalog tree,
+the health check's row-count anomaly) is `total-records` only when the summary records no delete
+files; when it records any, the count is **empty (unknown)**. `total-records` minus
+`total-position-deletes` would be wrong after compaction leaves position deletes pointing at rows
+that no longer exist. The health check stops its row-count history at the first snapshot whose count
+is unknown.
+
+The row-delta guardrail (`max_row_delta_percent`) always gets an exact base count for an existing
+table: from the summary when there are no delete files, else counted from the manifests and position
+delete files (each deleted position counted once, only when it is inside a live data file), else
+(equality deletes, deletion vectors) by `SELECT COUNT(*) ... VERSION AS OF` on LakeSail. When none
+of these can count the rows, opening the PR, the scheduled rebuild or the integration's downstream
+rebuild fails with the reason instead of evaluating the guardrail against a guess, so the guardrail
+neither passes nor blocks a change on an unknown count.
 
 **Writes** (native PR builds, scheduled rebuilds, LTS channels, integrations): a native write
 replaces every row of the branch, so delete files of the snapshot it replaces do not carry over and
@@ -310,25 +336,50 @@ manifest:
 | `year`, `month`, `day` | date, timestamp, timestamptz | **Supported** |
 | `hour` | timestamp, timestamptz | **Supported** |
 | `bucket[N]` | int, long, date, timestamp, timestamptz, string | **Supported** (Murmur3 as in the spec; checked against the spec's test vectors) |
-| `truncate[W]` | int, long, string | **Supported** |
+| `truncate[W]` | int, long, string | **Supported** (integer truncation wraps at the type's minimum, as Iceberg Java does) |
 | `void` | the types above | **Supported** (null) |
 | any transform | decimal, binary, fixed, uuid, time, `timestamp_ns`, nested columns | **Refused** |
 | `truncate` on decimal or binary, `bucket` on decimal, binary, uuid or time | | **Refused** |
 | any other transform name | | **Refused** |
+| any spec, table format v3 or later | | **Refused** |
 
 A refusal (`422 UNSUPPORTED_TABLE`, "... is partitioned (spec N) and IceAge's native writer cannot
 write it: ... Nothing was written. ...") happens before the schema update, before any file is
-written and before the branch exists.
+written and before the branch exists. This holds on every write path: PR and scheduled builds
+(through the catalog bridge, which decides between LakeSail and the native writer from the table as
+it is before changing anything), LTS channel backports (same bridge) and integrations (overwrite
+goes through the bridge; a native append reads the existing rows, checks the combined rows, then
+writes). A unit test checks that the table metadata is byte-identical after each kind of refusal.
+
+The native commit carries `assert-ref-snapshot-id` for the branch it replaces (with no snapshot id
+when the branch is new, so the commit fails if someone creates it first) and `assert-table-uuid`, so
+a concurrent commit makes the catalog refuse the write instead of being overwritten.
 
 **LakeSail path:** when the snapshot a LakeSail-path write would replace has delete files (LakeSail
 0.8 refuses to overwrite those), IceAge writes it with the native writer instead, which is correct
-for the reason above. If any build fails after it created its branch, IceAge drops that branch from
-every table it created it on (a branch that existed before the build is kept), so a failed PR leaves
-no `pr_*` branch. This applies to both paths.
+for the reason above. Otherwise LakeSail writes with the table's own partition spec, so IceAge does
+not apply its native partition-spec check there; it checks only the format version before aligning
+the schema. A LakeSail write that fails for another reason can still leave the aligned schema
+behind, as before.
+
+**Branches IceAge creates and drops.** A PR builds on a generated branch (`pr_<n>`, or `try_<sha>`
+for an A/B trial) only if no target already has that branch. A taken `pr_<n>` is skipped and the PR
+gets the next free number (up to 50 in a row, then `409`); a taken `try_<sha>` (for example a second
+A/B trial of the same bundle) is refused with `409`. Updating a PR's branch drops its old branch and
+refuses with `409` if the branch is still there. When a build fails, IceAge drops the branch only
+from the tables where this build created it, and the drop asserts the branch still points at the
+snapshot the build wrote (or, if the write itself failed, at the head read just before the drop), so
+a branch someone else moved in the meantime is kept. This applies to both paths.
+
+**Snapshots already merged with IceAge 0.1.1.** A partitioned table that received a native write
+from 0.1.1 keeps those snapshots as written: spec id 0 and an empty partition tuple. Engines that
+read them by partition can still fail until the table's data is rewritten (a new IceAge build of the
+table, or the engine's `rewrite_data_files`).
 
 **Not tested:** equality deletes and deletion vectors against a real writer (no writer here produces
 them; the refusal is covered by a unit test); JVM Spark or Trino reading IceAge-written partitioned
-files; format v1 tables with a partition spec (handled in code, not run); tables whose partition
+files; format v1 tables (only their legacy `partition-spec` field is handled; a native write still
+writes format v2 manifests into them, which a v1 table should not contain; not run); tables whose partition
 spec has evolved (a native write replaces every row, so its snapshot only has files in the current
 default spec; reading older snapshots that mix specs was not run).
 
@@ -339,16 +390,19 @@ default spec; reading older snapshots that mix specs was not run).
 
 ```text
 [SUPPORTED] L1 native write to a partitioned table (identity(day)): branch and merged main: files [(0, 'Record[2026-12-01]'), (0, 'Record[2026-12-02]'), (0, 'Record[2026-12-03]')] (default spec 0); filter day='2026-12-01' expected [101]: PyIceberg branch [101], LakeSail branch [101]; merge MERGED: PyIceberg main [101], LakeSail main [101]; reverted
-[REFUSED] L1b native write with an unsupported partition source (identity on decimal): HTTP 422 {"error": "Unsupported table layout: tsafe_c9becbc9.events_dec is partitioned (spec 0) and IceAge's native writer cannot write it: partition field \"amt\" is derived from column \"amt\" of type \"decimal(10, 2)\", which is not supported as a partition source. …; table metadata unchanged, refs ['main']
-[SUPPORTED] L2 native path on a table with position deletes: preview, row count, diff, PR, merge: 1 position delete(s); PyIceberg ids [1, 3]; IceAge preview [1, 3], main row_count 2; diff base_rows 2 head_rows 2 EXCEPT ALL 0; PR branch ids [1, 3]; merge MERGED: main PyIceberg [1, 3], LakeSail [1, 3]; reverted
+[REFUSED] L1b native write with an unsupported partition source (identity on decimal): HTTP 422 {"error": "Unsupported table layout: tsafe_36d970b3.events_dec is partitioned (spec 0) and IceAge's native writer cannot write it: partition field \"amt\" is derived from column \"amt\" of type \"decimal(10, 2)\", which is not supported as a partition source. …; table metadata unchanged, refs ['main']
+[SUPPORTED] L2 native path on a table with position deletes: preview, row count, diff, PR, merge: 1 position delete(s); PyIceberg ids [1, 3]; IceAge preview [1, 3], main row_count None; diff base_rows 2 head_rows 2 EXCEPT ALL 0; PR branch ids [1, 3]; merge MERGED: main PyIceberg [1, 3], LakeSail [1, 3]; reverted
 [SUPPORTED] L2s LakeSail-path PR on a table with position deletes: PR #5 AWAITING_REVIEW; branch ids [1, 3] (PyIceberg main [1, 3]); diff base_rows 2 head_rows 2 EXCEPT ALL 0
-[REFUSED] L3 failed LakeSail-path build cleans up its branch: HTTP 502 {"error": "Execution error: LakeSail ExecutePlan failed (Internal error): attribute ObjectName([Identifier(\"no_such_column\")]) is missing from the schema …; new pr_* branches left on orders: []
+[REFUSED] L3 failed LakeSail-path build cleans up its branch: HTTP 502 {"error": "Execution error: LakeSail ExecutePlan failed (Internal error): attribute ObjectName([Identifier(\"no_such_column\")]) …; new pr_* branches left on orders: []
 [NOT TESTED] L4 equality delete files: no writer here produces them; the native reader refuses them (unit test scan_refuses_equality_deletes)
 ```
 
-The server log showed the two mechanisms at work: `tsafe_c9becbc9.events_mor: the snapshot this
+In L2, `main row_count None` is the table detail's branch summary, taken from the snapshot summary,
+which is unknown because the snapshot has a delete file; the PR's `base_rows 2` is the exact count.
+
+The server log showed the two mechanisms at work: `tsafe_36d970b3.events_mor: the snapshot this
 write replaces has delete files; writing natively instead of through LakeSail` (L2s) and
-`build failed: dropped branch pr_6 from tsafe_c9becbc9.orders` (L3: the gate failed after the branch
+`build failed: dropped branch pr_6 from tsafe_36d970b3.orders` (L3: the gate failed after the branch
 was written).
 
 A second run checked the other transforms: a PyIceberg table `src` (id long, ts timestamp, d date,
