@@ -118,6 +118,11 @@ Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding
 - **Other engines keep reading.** Tested readers: PyIceberg 0.12.0, and Spark Connect
   (`pyspark-client` 4.1.4) through LakeSail 0.8.0. JVM Spark, Trino and other engines have not been
   tested with IceAge.
+- **Other engines through an Iceberg REST proxy (prototype).** Point PyIceberg, Spark or another
+  REST client at `http://<iceage>/iceberg`. IceAge forwards to your catalog and, per policy,
+  records, refuses or redirects commits to `main` into a data PR. Tested with PyIceberg 0.12 and
+  LakeSail 0.8.0; other engines and platforms are covered in
+  [docs/INTEROP_ENGINES.md](docs/INTEROP_ENGINES.md).
 - **Branches and merges you can see.** [docs/BRANCHES_AND_RELEASES.md](docs/BRANCHES_AND_RELEASES.md)
   walks one table through review, merge, LTS backport and restore, and shows the Iceberg refs and
   snapshots at every step.

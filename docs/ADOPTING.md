@@ -26,7 +26,8 @@ Limits found while doing this:
   reconstruct the code of old commits.
 - Other writers keep working after adoption. A later PyIceberg append is accepted by the catalog
   and shows in IceAge as `UNMANAGED_WRITE`. IceAge does not block writers that go around it. To make
-  IceAge the only writer, give other tools read-only catalog credentials.
+  IceAge the only writer, give other tools read-only catalog credentials, or point them at
+  IceAge's Iceberg REST proxy in `enforce` or `redirect` mode ([INTEROP_ENGINES.md](INTEROP_ENGINES.md)).
 - The first PR compares against `main`'s rows as they are, because `main` has no code to rebuild
   (`baseline: main_snapshot`). Fair control rebuilds start from the second PR.
 - The Spark check used `pyspark-client` 4.1.4 against LakeSail 0.8.0. A JVM Spark reader was not

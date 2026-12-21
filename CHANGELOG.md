@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Iceberg REST catalog proxy at `/iceberg` (prototype). Per-catalog policy (`observe`, `enforce`,
+  `redirect`) set with `PUT /api/iceberg-proxy/policies/{catalog}`. Commits to protected refs are
+  audited, refused with `ForbiddenException`, or rewritten onto an `ext_*` branch with a data PR.
+  Named readers become channel consumers. Tested with PyIceberg 0.12 and LakeSail 0.8.0; see
+  [docs/INTEROP_ENGINES_DEMO.md](docs/INTEROP_ENGINES_DEMO.md).
+- `POST /api/prs/from-branch` opens a PR for a branch another engine wrote (write-audit-publish).
+  These PRs carry no code; they need an approval from someone other than the writer, and merge only
+  as a fast-forward.
+
 ## 0.1.1 - 2026-12-21
 
 ### Security
