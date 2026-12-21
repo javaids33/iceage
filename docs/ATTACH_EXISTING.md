@@ -230,8 +230,10 @@ if there is no active one (and leaves it); and it sets the global guardrail to o
 approval for the run, restoring the old one at the end. Use a test instance. It exits non-zero if a
 core check fails or a probe reports `UNSAFE`. The PR it runs attaches code to a summary table
 (`daily`) built from `orders`, not to a table that reads itself, so the scheduler does not rebuild
-it. The delete-file probe does merge a bundle that reads its own target, and reverts it straight
-away (the revert sets `table-code.hold=true`, which stops the scheduler rebuilding it).
+it. No probe uses a bundle that reads its own target, because IceAge refuses one when the PR is
+opened. The delete-file probe copies `events_mor_src` into `events_mor` (both have the same position
+delete), merges, and reverts straight away (the revert sets `table-code.hold=true`, which stops the
+scheduler rebuilding it).
 
 `--probe-limits` runs the table-layout probes. Each reports `SUPPORTED` (the right rows in IceAge,
 PyIceberg and LakeSail), `REFUSED` (a clear error and nothing written or left behind) or `UNSAFE`

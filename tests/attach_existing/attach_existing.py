@@ -419,7 +419,7 @@ def main() -> int:
         if route_id is not None:
             api.call("DELETE", f"/api/storage-routes/{route_id}", ok=None)
         if not a.keep:
-            for t in ("orders", "events", "daily", "events_mor", "events_dec"):
+            for t in ("orders", "events", "daily", "events_mor", "events_mor_src", "events_dec"):
                 try:
                     cat.purge_table(f"{ns}.{t}")
                 except Exception:
@@ -551,8 +551,11 @@ def probe_partition_refused(api, cat, a, ns, cat_id, repo, repo_name, open_prs, 
 
 
 def probe_delete_files(api, cat, a, ns, cat_id, repo, repo_name, open_prs, spark):
-    """L2 (A6.4, A6.5): preview, row count, diff, PR build and merge on a table with position deletes."""
-    _write_mor(spark, ns)
+    """L2 (A6.4, A6.5): preview, row count, diff, PR build and merge on a table with position deletes.
+    The input is `events_mor_src`, a second table with the same rows and the same position delete:
+    IceAge refuses a bundle that reads its own target."""
+    _write_mor(spark, ns, "events_mor")
+    _write_mor(spark, ns, "events_mor_src")
     fqn = f"{ns}.events_mor"
     tbl = cat.load_table(fqn)
     n_del = int(tbl.current_snapshot().summary.additional_properties.get("total-position-deletes", "0"))
@@ -562,7 +565,7 @@ def probe_delete_files(api, cat, a, ns, cat_id, repo, repo_name, open_prs, spark
     main_rows = next((b.get("row_count") for b in det.get("branch_summaries", []) if b["name"] == "main"), None)
     _, pr = open_probe_pr(api, repo, repo_name, "mor_copy", {
         "name": "mor_copy", "version": "1.0.0", "kind": "exec", "runtime": "python", "protocol": "jsonl",
-        "entrypoint": "run.py", "target": fqn, "inputs": {"src": fqn},
+        "entrypoint": "run.py", "target": fqn, "inputs": {"src": f"{ns}.events_mor_src"},
         "output_schema": {"id": "int64", "status": "string"},
         "gates": [{"check": "unique", "column": "id"}]}, PASSTHROUGH, cat_id, open_prs)
     rd = (pr.get("diff_summary") or {}).get("row_diff") or {}
@@ -592,7 +595,7 @@ def probe_delete_files_sail(api, cat, a, ns, cat_id, repo, repo_name, open_prs, 
     truth = ids(cat.load_table(fqn))
     code, pr = open_probe_pr(api, repo, repo_name, "mor_copy_sail", {
         "name": "mor_copy_sail", "version": "1.0.0", "kind": "sql", "entrypoint": "run.py", "target": fqn,
-        "inputs": {"src": fqn}}, f"SELECT id, status FROM {{{{src}}}}", a.sail_catalog, open_prs, ok=None)
+        "inputs": {"src": f"{ns}.events_mor_src"}}, f"SELECT id, status FROM {{{{src}}}}", a.sail_catalog, open_prs, ok=None)
     leaked = pr_refs(a.catalog_uri, ns, "events_mor")
     if code == 200:
         tbl = cat.load_table(fqn)
@@ -610,12 +613,13 @@ def probe_delete_files_sail(api, cat, a, ns, cat_id, repo, repo_name, open_prs, 
 
 
 def probe_sail_failure_cleanup(api, cat, a, ns, cat_id, repo, repo_name, open_prs, spark):
-    """L3: a LakeSail-path build that fails after writing its branch leaves no pr_* branch."""
+    """L3: a LakeSail-path build that fails after writing its branch leaves no pr_* branch.
+    The input is `events` (same columns as `orders`), not the target itself."""
     fqn = f"{ns}.orders"
     before = pr_refs(a.catalog_uri, ns, "orders")
     code, body = open_probe_pr(api, repo, repo_name, "orders_badgate", {
         "name": "orders_badgate", "version": "1.0.0", "kind": "sql", "entrypoint": "run.py", "target": fqn,
-        "inputs": {"src": fqn}, "gates": [{"check": "unique", "column": "no_such_column"}]},
+        "inputs": {"src": f"{ns}.events"}, "gates": [{"check": "unique", "column": "no_such_column"}]},
         "SELECT * FROM {{src}}", a.sail_catalog, open_prs, ok=None)
     leaked = pr_refs(a.catalog_uri, ns, "orders") - before
     if code == 200:
@@ -626,11 +630,11 @@ def probe_sail_failure_cleanup(api, cat, a, ns, cat_id, repo, repo_name, open_pr
             f"HTTP {code} {json.dumps(body)[:200]}; new pr_* branches left on orders: {sorted(leaked)}")
 
 
-def _write_mor(spark, ns):
-    spark.sql(f"CREATE TABLE {ns}.events_mor (id BIGINT, status STRING) USING iceberg "
+def _write_mor(spark, ns, name):
+    spark.sql(f"CREATE TABLE {ns}.{name} (id BIGINT, status STRING) USING iceberg "
               "TBLPROPERTIES ('format-version'='2','write.delete.mode'='merge-on-read')")
-    spark.sql(f"INSERT INTO {ns}.events_mor VALUES (1,'paid'),(2,'cancelled'),(3,'paid')")
-    spark.sql(f"DELETE FROM {ns}.events_mor WHERE status = 'cancelled'")
+    spark.sql(f"INSERT INTO {ns}.{name} VALUES (1,'paid'),(2,'cancelled'),(3,'paid')")
+    spark.sql(f"DELETE FROM {ns}.{name} WHERE status = 'cancelled'")
 
 
 if __name__ == "__main__":
