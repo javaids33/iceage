@@ -146,7 +146,7 @@ pub async fn execute_bundle_on_branch(
     expected_target: Option<&str>,
     opts: &BuildBranchOptions,
 ) -> Result<BundleExecutionResult> {
-    let mut created_on: Vec<String> = Vec::new();
+    let mut created_on: BTreeMap<String, Option<i64>> = BTreeMap::new();
     let res = execute_bundle_inner(
         ctx,
         payload,
@@ -164,27 +164,28 @@ pub async fn execute_bundle_on_branch(
     res
 }
 
+/// Drops `branch` from each target this build created it on. `created_on` maps the target to the
+/// snapshot this build wrote there (`None` when the write itself failed after the branch was
+/// created; the branch head read now is used instead). The drop asserts the branch still points
+/// at that snapshot, so a branch someone else wrote to in the meantime is kept.
 async fn drop_branches_created_by_failed_build(
     ctx: &ExecContext<'_>,
     branch: &str,
-    targets: &[String],
+    created_on: &BTreeMap<String, Option<i64>>,
 ) {
-    let bridge = CatalogBridge {
-        catalog_id: ctx.catalog_id,
-        rest: ctx.rest,
-        router: ctx.router,
-        sail: ctx.sail,
-    };
-    for t in targets {
-        let exists = match ctx.rest.load_table_fqn(t).await {
-            Ok(l) => l.metadata.refs.contains_key(branch),
-            Err(_) => false,
+    for (t, written) in created_on {
+        let head = match written {
+            Some(id) => Some(*id),
+            None => match ctx.rest.load_table_fqn(t).await {
+                Ok(l) => l.metadata.refs.get(branch).map(|r| r.snapshot_id),
+                Err(_) => None,
+            },
         };
-        if !exists {
+        let Some(head) = head else {
             continue;
-        }
-        match bridge.drop_branch(t, branch).await {
-            Ok(()) => tracing::info!("build failed: dropped branch {branch} from {t}"),
+        };
+        match ctx.rest.drop_branch_at(t, branch, head).await {
+            Ok(_) => tracing::info!("build failed: dropped branch {branch} from {t}"),
             Err(e) => tracing::warn!(
                 "build failed and branch {branch} could not be dropped from {t}; drop it by hand: {e}"
             ),
@@ -207,7 +208,7 @@ async fn execute_bundle_inner(
     signed_props: &BTreeMap<String, String>,
     expected_target: Option<&str>,
     opts: &BuildBranchOptions,
-    created_on: &mut Vec<String>,
+    created_on: &mut BTreeMap<String, Option<i64>>,
 ) -> Result<BundleExecutionResult> {
     let total_start = Instant::now();
     let mut timings_ms = BTreeMap::new();
@@ -365,14 +366,17 @@ async fn execute_bundle_inner(
         snap_props.insert(SUMMARY_INPUTS.to_string(), serde_json::to_string(&pins)?);
 
         if opts.branch != "main"
-            && !created_on.contains(&out_spec.target)
+            && !created_on.contains_key(&out_spec.target)
             && branch_is_new(ctx.rest, &out_spec.target, &opts.branch).await?
         {
-            created_on.push(out_spec.target.clone());
+            created_on.insert(out_spec.target.clone(), None);
         }
         let snapshot_id = bridge
             .write_arrow_to_branch(&out_spec.target, Some(&opts.branch), &batches, snap_props)
             .await?;
+        if let Some(written) = created_on.get_mut(&out_spec.target) {
+            *written = Some(snapshot_id);
+        }
 
         // Attach Puffin .stats (PyIceberg 0.12 compatible: blob-metadata omits rustlake-table-code-v1)
         let blob_props = build_blob_properties(
@@ -1288,6 +1292,127 @@ print(json.dumps({"order_id": cnt, "amount": total}))
         );
         assert!(!after.refs.contains_key("pr_1"));
         assert_eq!(object_count(&mem).await, 0, "no data or manifest files");
+    }
+
+    /// Every path of `CatalogBridge::write_arrow_to_branch` that can refuse a write refuses it
+    /// before the schema is aligned: the table metadata is byte-identical afterwards.
+    #[tokio::test]
+    async fn bridge_refusals_leave_table_metadata_byte_identical() {
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem.clone());
+        // Never reached: each refusal below happens before LakeSail would be called.
+        let sail = crate::sail::SailClient::connect_lazy("sc://127.0.0.1:9").unwrap();
+        let batch = events_batch();
+        let wider = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("day", DataType::Date32, true),
+                Field::new("note", DataType::Utf8, true),
+            ])),
+            vec![
+                batch.column(0).clone(),
+                batch.column(1).clone(),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .unwrap();
+        let zorder = || {
+            partition_spec(serde_json::json!([
+                {"source-id": 2, "field-id": 1000, "name": "day_z", "transform": "zorder"}
+            ]))
+        };
+
+        // 1. Empty table, named branch, LakeSail configured: native path, spec refused.
+        rest.create_table_from_arrow("mart.empty", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.empty")
+            .unwrap()
+            .partitioning = zorder();
+        // 2. Main has position deletes, LakeSail configured: native path, spec refused.
+        rest.create_table_from_arrow("mart.mor", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.mor",
+            Some("main"),
+            std::slice::from_ref(&batch),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        add_position_delete(&rest, &router, "mart.mor", 1).await;
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.mor")
+            .unwrap()
+            .partitioning = zorder();
+        // 3. Format v3 table with data, LakeSail configured: refused before the Sail write.
+        rest.create_table_from_arrow("mart.v3", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.v3",
+            Some("main"),
+            std::slice::from_ref(&batch),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.v3")
+            .unwrap()
+            .format_version = 3;
+
+        let cases: [(&str, Option<&crate::sail::SailClient>); 4] = [
+            ("mart.empty", Some(&sail)),
+            ("mart.mor", Some(&sail)),
+            ("mart.v3", Some(&sail)),
+            ("mart.mor", None),
+        ];
+        for (fqn, sail) in cases {
+            let before =
+                serde_json::to_vec(&rest.load_table_fqn(fqn).await.unwrap().metadata).unwrap();
+            let objects = object_count(&mem).await;
+            let bridge = CatalogBridge {
+                catalog_id: "site-a",
+                rest: &rest,
+                router: &router,
+                sail,
+            };
+            let err = bridge
+                .write_arrow_to_branch(
+                    fqn,
+                    Some("pr_1"),
+                    std::slice::from_ref(&wider),
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, IceAgeError::UnsupportedTable(_)),
+                "{fqn}: {err:?}"
+            );
+            let after =
+                serde_json::to_vec(&rest.load_table_fqn(fqn).await.unwrap().metadata).unwrap();
+            assert!(
+                before == after,
+                "{fqn}: metadata changed by a refused write"
+            );
+            assert_eq!(object_count(&mem).await, objects, "{fqn}: files written");
+        }
     }
 
     /// Add a snapshot to `fqn`'s main that keeps main's data manifests and adds a position delete

@@ -464,6 +464,16 @@ fn micros_to_days(t: i64) -> Result<i32> {
         .map_err(|_| IceAgeError::Iceberg(format!("timestamp out of range: {t}")))
 }
 
+/// `truncate[W]` of an int: `v - (((v % W) + W) % W)`, wrapping on overflow like Iceberg Java.
+fn truncate_i32(v: i32, w: u32) -> i32 {
+    v.wrapping_sub(v.rem_euclid(w as i32))
+}
+
+/// `truncate[W]` of a long, wrapping on overflow like Iceberg Java.
+fn truncate_i64(v: i64, w: u32) -> i64 {
+    v.wrapping_sub(v.rem_euclid(w as i64))
+}
+
 fn bucket(hash: i32, n: u32) -> i32 {
     (hash & i32::MAX) % n as i32
 }
@@ -520,12 +530,12 @@ fn transform_column(
         )),
         (S::Int, t) => each!(arr.as_primitive::<Int32Type>(), |v| match t {
             T::Bucket(b) => P::Int(bucket_long(v as i64, b)),
-            T::Truncate(w) => P::Int(v - v.rem_euclid(w as i32)),
+            T::Truncate(w) => P::Int(truncate_i32(v, w)),
             _ => P::Int(v),
         }),
         (S::Long, t) => each!(arr.as_primitive::<Int64Type>(), |v| match t {
             T::Bucket(b) => P::Int(bucket_long(v, b)),
-            T::Truncate(w) => P::Long(v - v.rem_euclid(w as i64)),
+            T::Truncate(w) => P::Long(truncate_i64(v, w)),
             _ => P::Long(v),
         }),
         (S::Date, t) => {
@@ -696,6 +706,22 @@ mod tests {
         assert_eq!(micros_to_days(ts).unwrap(), 17486);
         assert_eq!(micros_to_days(-1).unwrap(), -1);
         assert_eq!(ts.div_euclid(MICROS_PER_HOUR), 419686);
+    }
+
+    #[test]
+    fn truncate_matches_spec_and_wraps_at_the_minimum() {
+        // Iceberg spec examples: truncate[10] of 1 is 0, of -1 is -10.
+        assert_eq!(truncate_i32(1, 10), 0);
+        assert_eq!(truncate_i32(-1, 10), -10);
+        assert_eq!(truncate_i64(-1, 10), -10);
+        assert_eq!(truncate_i32(i32::MAX, 10), 2147483640);
+        // Java: Integer.MIN_VALUE - 2 wraps; no panic in debug builds.
+        assert_eq!(truncate_i32(i32::MIN, 10), i32::MIN.wrapping_sub(2));
+        assert_eq!(truncate_i64(i64::MIN, 10), i64::MIN.wrapping_sub(2));
+        assert_eq!(
+            truncate_i32(i32::MIN, i32::MAX as u32),
+            i32::MIN.wrapping_sub(2147483646)
+        );
     }
 
     #[test]

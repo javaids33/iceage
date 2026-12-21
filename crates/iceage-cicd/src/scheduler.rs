@@ -11,7 +11,7 @@ use iceage_core::Result;
 use iceage_exec::runner::{
     execute_bundle_on_branch, pin_external_inputs, read_pins_prop, BuildBranchOptions, ExecContext,
 };
-use iceage_exec::sail::CatalogBridge;
+use iceage_exec::sail::{exact_live_rows, CatalogBridge};
 use iceage_storage::iceberg::find_code;
 
 use crate::alerts::{AlertCategory, AlertSeverity, NewAlert};
@@ -232,20 +232,27 @@ pub async fn tick_schedules(
         // Capture base snapshots for fast-forward and potential auto-rollback
         let mut base_snapshots = BTreeMap::new();
         let mut base_rows = BTreeMap::new();
+        let mut rows_error = None;
         for t in &targets {
             if let Ok(tl) = ctx.rest.load_table_fqn(t).await {
                 if let Some(snap) = tl.metadata.current_snapshot() {
                     base_snapshots.insert(t.clone(), snap.snapshot_id);
-                    if let Some(cnt) = snap
-                        .summary
-                        .additional_properties
-                        .get("total-records")
-                        .and_then(|v| v.parse::<i64>().ok())
-                    {
-                        base_rows.insert(t.clone(), cnt);
+                    // Exact rows, or no run: the row-delta guardrail never sees a guessed base.
+                    match exact_live_rows(ctx.router, ctx.sail, t, &tl.metadata, snap).await {
+                        Ok(cnt) => {
+                            base_rows.insert(t.clone(), cnt);
+                        }
+                        Err(e) => {
+                            rows_error = Some(format!("{t}: {e}"));
+                            break;
+                        }
                     }
                 }
             }
+        }
+        if let Some(e) = rows_error {
+            report.errors.push(e);
+            continue;
         }
 
         let build_res = match execute_bundle_on_branch(

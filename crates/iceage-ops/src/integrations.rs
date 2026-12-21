@@ -30,10 +30,11 @@ use iceage_core::security::{redact_secrets, validate_identifier};
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::polyglot::PolyglotConfig;
 use iceage_exec::runner::{execute_bundle_on_branch, BuildBranchOptions, ExecContext};
-use iceage_exec::sail::{CatalogBridge, SailClient};
+use iceage_exec::sail::{exact_live_rows, CatalogBridge, SailClient};
 use iceage_storage::db::{IntegrationRecord, IntegrationRunRecord, StateDb};
 use iceage_storage::iceberg::{
-    align_batches_to_schema, find_code, scan_table, write_arrow_snapshot, IcebergRestClient,
+    align_batches_to_schema, check_native_format_version, check_native_write, find_code,
+    scan_table, write_arrow_snapshot, IcebergRestClient,
 };
 use iceage_storage::lineage::{LineageGraph, LineageIntegrationInput, LineageTableInput, NodeKind};
 use iceage_storage::routes::{mask_json_secrets, StorageRouter};
@@ -459,10 +460,36 @@ async fn write_integration_batches(
     snap_props: BTreeMap<String, String>,
 ) -> Result<i64> {
     let append = write_mode == "append";
+    let existing = match rest.load_table_fqn(target_table).await {
+        Ok(l) => Some(l),
+        Err(IceAgeError::NotFound(_)) => None,
+        Err(e) => return Err(e),
+    };
+    // Every check that can refuse the write runs before the schema is aligned (a catalog commit).
+    if let Some(l) = &existing {
+        check_native_format_version(&l.metadata, "writer")?;
+    }
+
+    if !append {
+        // Overwrite: the bridge picks LakeSail or the native writer (the native writer when the
+        // snapshot being replaced has delete files) and checks the partition spec first.
+        let bridge = CatalogBridge {
+            catalog_id: "",
+            rest,
+            router,
+            sail,
+        };
+        return bridge
+            .write_arrow_to_branch(target_table, None, batches, snap_props)
+            .await;
+    }
+
     if let Some(sail_client) = sail {
+        // Append through LakeSail: it writes with the table's own partition spec and leaves
+        // existing data and delete files as they are.
         let (_loaded, aligned) = rest.align_arrow_to_table(target_table, batches).await?;
         sail_client
-            .write_arrow_to_branch(target_table, None, &aligned, snap_props, append)
+            .write_arrow_to_branch(target_table, None, &aligned, snap_props, true)
             .await?;
         let refreshed = rest.load_table_fqn(target_table).await?;
         let snap_id = refreshed
@@ -477,25 +504,22 @@ async fn write_integration_batches(
         return Ok(snap_id);
     }
 
-    if append {
-        if let Ok(existing) = rest.load_table_fqn(target_table).await {
-            if existing.metadata.current_snapshot().is_some() {
-                let mut combined = scan_table(router, &existing.metadata, None, None).await?;
-                combined.extend(batches.iter().cloned());
-                let (loaded, aligned) = rest.align_arrow_to_table(target_table, &combined).await?;
-                let _ = loaded;
-                let merged = if aligned.len() > 1 {
-                    let schema = aligned[0].schema();
-                    let aligned_same = align_batches_to_schema(&aligned, schema.clone())?;
-                    vec![concat_batches(&schema, &aligned_same)
-                        .map_err(|e| IceAgeError::Iceberg(format!("concat_batches failed: {e}")))?]
-                } else {
-                    aligned
-                };
-                return write_arrow_snapshot(rest, router, target_table, None, &merged, snap_props)
-                    .await;
-            }
-        }
+    // Native append: read what is there (read-only; refuses delete files it cannot apply), check
+    // the combined rows against the partition spec, and only then align and write.
+    if let Some(existing) = existing.filter(|l| l.metadata.current_snapshot().is_some()) {
+        let mut combined = scan_table(router, &existing.metadata, None, None).await?;
+        combined.extend(batches.iter().cloned());
+        check_native_write(rest, target_table, &combined).await?;
+        let (_loaded, aligned) = rest.align_arrow_to_table(target_table, &combined).await?;
+        let merged = if aligned.len() > 1 {
+            let schema = aligned[0].schema();
+            let aligned_same = align_batches_to_schema(&aligned, schema.clone())?;
+            vec![concat_batches(&schema, &aligned_same)
+                .map_err(|e| IceAgeError::Iceberg(format!("concat_batches failed: {e}")))?]
+        } else {
+            aligned
+        };
+        return write_arrow_snapshot(rest, router, target_table, None, &merged, snap_props).await;
     }
 
     write_arrow_snapshot(rest, router, target_table, None, batches, snap_props).await
@@ -557,14 +581,9 @@ async fn trigger_downstream_pipeline(
                 }
                 if let Some(snap) = tl.metadata.current_snapshot() {
                     base_snapshots.insert(t.clone(), snap.snapshot_id);
-                    if let Some(cnt) = snap
-                        .summary
-                        .additional_properties
-                        .get("total-records")
-                        .and_then(|v| v.parse::<i64>().ok())
-                    {
-                        base_rows.insert(t.clone(), cnt);
-                    }
+                    // Exact rows (or no run): workflow guardrails never see a guessed base.
+                    let cnt = exact_live_rows(ctx.router, ctx.sail, t, &tl.metadata, snap).await?;
+                    base_rows.insert(t.clone(), cnt);
                 }
             }
         }

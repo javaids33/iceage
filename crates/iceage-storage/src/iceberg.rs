@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -878,6 +878,36 @@ impl IcebergRestClient {
         self.commit_table(&ns, &table, &req).await
     }
 
+    /// Drops `branch` only if it still points at `expected_snapshot_id`. The catalog refuses the
+    /// commit (409) when the branch has moved, so a branch someone else wrote to in the meantime
+    /// is kept.
+    pub async fn drop_branch_at(
+        &self,
+        fqn: &str,
+        branch: &str,
+        expected_snapshot_id: i64,
+    ) -> Result<CommitTableResponse> {
+        validate_identifier(branch, false)?;
+        if branch == "main" {
+            return Err(IceAgeError::InvalidInput(
+                "cannot drop 'main' branch".into(),
+            ));
+        }
+        let (ns, table) = TableIdent::parse(fqn)?;
+        let req = CommitTableRequest {
+            requirements: vec![serde_json::json!({
+                "type": "assert-ref-snapshot-id",
+                "ref": branch,
+                "snapshot-id": expected_snapshot_id,
+            })],
+            updates: vec![serde_json::json!({
+                "action": "remove-snapshot-ref",
+                "ref-name": branch,
+            })],
+        };
+        self.commit_table(&ns, &table, &req).await
+    }
+
     pub async fn rollback_to_snapshot(
         &self,
         fqn: &str,
@@ -1382,6 +1412,32 @@ pub const DELETE_REFUSAL_HINT: &str = "IceAge's native reader can't apply them y
      or read the table through a Spark Connect engine (a `sql` bundle on a catalog with \
      sail_remote).";
 
+/// Highest Iceberg table format version IceAge reads and writes natively.
+pub const MAX_NATIVE_FORMAT_VERSION: i32 = 2;
+
+/// Field id of the `file_path` column of position delete files.
+const POS_DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
+
+/// Refuse tables in a format version the native reader and writer do not implement.
+pub fn check_native_format_version(metadata: &TableMetadata, what: &str) -> Result<()> {
+    if metadata.format_version > MAX_NATIVE_FORMAT_VERSION {
+        return Err(IceAgeError::UnsupportedTable(format!(
+            "table at {} is Iceberg format v{}; IceAge's native {what} supports up to v{}, so it \
+             refuses rather than misread or miswrite it.{} Use a Spark Connect engine (a `sql` \
+             bundle on a catalog with sail_remote) for this table.",
+            metadata.location,
+            metadata.format_version,
+            MAX_NATIVE_FORMAT_VERSION,
+            if what == "writer" {
+                " Nothing was written."
+            } else {
+                ""
+            }
+        )));
+    }
+    Ok(())
+}
+
 /// One entry of a snapshot's manifest list.
 #[derive(Debug, Clone)]
 pub struct ManifestListEntry {
@@ -1403,6 +1459,28 @@ pub struct ManifestFileEntry {
     /// Data sequence number, after inheritance from the manifest.
     pub data_sequence_number: i64,
     pub record_count: i64,
+    /// Position delete files: the one data file they apply to, when the writer recorded it.
+    pub referenced_data_file: Option<String>,
+    /// Position delete files: lower and upper bound of the `file_path` column, when recorded.
+    pub file_path_bounds: Option<(String, String)>,
+}
+
+impl ManifestFileEntry {
+    /// Whether this position delete file may hold deletes for `data` (sequence number rule,
+    /// then the referenced data file or the `file_path` bounds when the writer recorded them).
+    fn may_apply_to(&self, data: &ManifestFileEntry) -> bool {
+        if data.data_sequence_number > self.data_sequence_number {
+            return false;
+        }
+        if let Some(r) = &self.referenced_data_file {
+            return r == &data.file_path;
+        }
+        if let Some((lo, hi)) = &self.file_path_bounds {
+            return lo.as_str() <= data.file_path.as_str()
+                && data.file_path.as_str() <= hi.as_str();
+        }
+        true
+    }
 }
 
 /// The live files of one snapshot, by kind.
@@ -1422,8 +1500,17 @@ impl SnapshotFiles {
             || !self.deletion_vectors.is_empty()
     }
 
-    /// Why the native reader cannot read this snapshot correctly, if it cannot.
-    pub fn unsupported_reason(&self) -> Option<String> {
+    fn push(&mut self, e: ManifestFileEntry) {
+        match e.content {
+            0 => self.data_files.push(e),
+            1 if e.file_format.eq_ignore_ascii_case("puffin") => self.deletion_vectors.push(e),
+            1 => self.position_deletes.push(e),
+            _ => self.equality_deletes.push(e),
+        }
+    }
+
+    /// Why the native reader cannot apply this snapshot's delete files, if it cannot.
+    fn unsupported_delete_reason(&self) -> Option<String> {
         let mut kinds = Vec::new();
         if !self.equality_deletes.is_empty() {
             kinds.push(format!(
@@ -1445,16 +1532,6 @@ impl SnapshotFiles {
             kinds.push(format!("position delete files in {} format", f.file_format));
         }
         if kinds.is_empty() {
-            if let Some(f) = self
-                .data_files
-                .iter()
-                .find(|f| !f.file_format.eq_ignore_ascii_case("parquet"))
-            {
-                return Some(format!(
-                    "data files in {} format (IceAge's native reader reads Parquet only)",
-                    f.file_format
-                ));
-            }
             return None;
         }
         Some(format!(
@@ -1462,6 +1539,23 @@ impl SnapshotFiles {
             kinds.join(" and ")
         ))
     }
+
+    /// Why the native reader cannot read this snapshot correctly, if it cannot.
+    pub fn unsupported_reason(&self) -> Option<String> {
+        self.unsupported_delete_reason().or_else(|| {
+            self.data_files
+                .iter()
+                .find(|f| !f.file_format.eq_ignore_ascii_case("parquet"))
+                .map(non_parquet_reason)
+        })
+    }
+}
+
+fn non_parquet_reason(f: &ManifestFileEntry) -> String {
+    format!(
+        "data file {} is in {} format (IceAge's native reader reads Parquet only)",
+        f.file_path, f.file_format
+    )
 }
 
 /// Resolve a snapshot id or ref name (`None` = `main`/current) to a snapshot.
@@ -1485,107 +1579,200 @@ fn resolve_snapshot<'a>(
     })
 }
 
-/// List the live data and delete files of a snapshot (manifest list -> manifests).
-pub async fn plan_snapshot_files(router: &StorageRouter, snap: &Snapshot) -> Result<SnapshotFiles> {
-    let mut out = SnapshotFiles::default();
+async fn read_manifest_list(
+    router: &StorageRouter,
+    snap: &Snapshot,
+) -> Result<Vec<ManifestListEntry>> {
     if snap.manifest_list.is_empty() {
-        return Ok(out);
+        return Ok(Vec::new());
     }
-    let ml_bytes = router.get_bytes(&snap.manifest_list).await?;
-    for m in parse_manifest_list(&ml_bytes)? {
-        let mbytes = router.get_bytes(&m.manifest_path).await?;
-        for e in parse_manifest_entries(&mbytes, m.sequence_number)? {
-            match e.content {
-                0 => out.data_files.push(e),
-                1 if e.file_format.eq_ignore_ascii_case("puffin") => out.deletion_vectors.push(e),
-                1 => out.position_deletes.push(e),
-                _ => out.equality_deletes.push(e),
-            }
+    parse_manifest_list(&router.get_bytes(&snap.manifest_list).await?)
+}
+
+/// Read only the delete manifests of a manifest list.
+async fn read_delete_files(
+    router: &StorageRouter,
+    manifests: &[ManifestListEntry],
+) -> Result<SnapshotFiles> {
+    let mut out = SnapshotFiles::default();
+    for m in manifests.iter().filter(|m| m.content != 0) {
+        let bytes = router.get_bytes(&m.manifest_path).await?;
+        for e in parse_manifest_entries(&bytes, m.sequence_number)? {
+            out.push(e);
         }
     }
     Ok(out)
 }
 
-/// Whether the snapshot `snapshot_or_ref` resolves to has any live delete files.
+/// List every live data and delete file of a snapshot (all manifests).
+pub async fn plan_snapshot_files(router: &StorageRouter, snap: &Snapshot) -> Result<SnapshotFiles> {
+    let mut out = SnapshotFiles::default();
+    for m in read_manifest_list(router, snap).await? {
+        let mbytes = router.get_bytes(&m.manifest_path).await?;
+        for e in parse_manifest_entries(&mbytes, m.sequence_number)? {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the snapshot `snapshot_or_ref` resolves to has any live delete files. Reads only the
+/// delete manifests.
 pub async fn snapshot_has_delete_files(
     router: &StorageRouter,
     metadata: &TableMetadata,
     snapshot_or_ref: Option<&str>,
 ) -> Result<bool> {
     match resolve_snapshot(metadata, snapshot_or_ref)? {
-        Some(snap) => Ok(plan_snapshot_files(router, snap).await?.has_delete_files()),
+        Some(snap) => {
+            let manifests = read_manifest_list(router, snap).await?;
+            Ok(read_delete_files(router, &manifests)
+                .await?
+                .has_delete_files())
+        }
         None => Ok(false),
     }
 }
 
-/// Rows of a snapshot that are still live, from its summary: `total-records` minus
-/// `total-position-deletes`. `None` when that cannot be known from the summary: no
-/// `total-records`, any equality deletes, or delete files without a position-delete total.
+/// Rows of a snapshot, from its summary: `total-records`, but only when the summary says the
+/// snapshot has no delete files (all delete totals zero, or none recorded at all, as in
+/// snapshots IceAge 0.1.1 wrote). `None` (unknown) otherwise: `total-records` minus
+/// `total-position-deletes` is wrong when position deletes outlive the rows they pointed at, for
+/// example after compaction. Use [`count_live_rows`] for an exact count.
 pub fn live_record_count(summary: &BTreeMap<String, String>) -> Option<i64> {
     let get = |k: &str| summary.get(k).and_then(|v| v.parse::<i64>().ok());
     let total = get("total-records")?;
-    if get("total-equality-deletes").unwrap_or(0) > 0 {
+    let deletes = [
+        "total-delete-files",
+        "total-position-deletes",
+        "total-equality-deletes",
+    ];
+    if deletes.iter().any(|k| get(k).unwrap_or(0) > 0)
+        || deletes
+            .iter()
+            .any(|k| summary.contains_key(*k) && get(k).is_none())
+    {
         return None;
     }
-    match get("total-position-deletes") {
-        Some(pos) => Some((total - pos).max(0)),
-        None if get("total-delete-files").unwrap_or(0) > 0 => None,
-        None => Some(total),
+    Some(total)
+}
+
+/// Exact number of live rows of a snapshot, from manifest record counts and position delete
+/// files (data files are not read). Only deletes that apply to a live data file, at a position
+/// inside it, are counted, each once. Refuses snapshots with equality deletes or deletion vectors.
+pub async fn count_live_rows(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snap: &Snapshot,
+) -> Result<i64> {
+    check_native_format_version(metadata, "reader")?;
+    let files = plan_snapshot_files(router, snap).await?;
+    if let Some(why) = files.unsupported_delete_reason() {
+        return Err(IceAgeError::UnsupportedTable(format!(
+            "cannot count the rows of the table at {} at snapshot {}: {why}",
+            metadata.location, snap.snapshot_id
+        )));
+    }
+    let mut cache = PositionDeleteCache::default();
+    let mut live = 0i64;
+    for df in &files.data_files {
+        let deleted = cache
+            .positions_for(router, &files.position_deletes, df)
+            .await?;
+        let gone = deleted
+            .iter()
+            .filter(|p| **p >= 0 && **p < df.record_count)
+            .count() as i64;
+        live += df.record_count - gone;
+    }
+    Ok(live)
+}
+
+/// Position delete files, loaded on first use: per delete file, deleted positions by data file.
+#[derive(Default)]
+struct PositionDeleteCache {
+    loaded: BTreeMap<String, HashMap<String, Vec<i64>>>,
+}
+
+impl PositionDeleteCache {
+    /// Sorted, distinct positions deleted from `data` by the delete files that apply to it.
+    async fn positions_for(
+        &mut self,
+        router: &StorageRouter,
+        deletes: &[ManifestFileEntry],
+        data: &ManifestFileEntry,
+    ) -> Result<Vec<i64>> {
+        let mut out = Vec::new();
+        for d in deletes.iter().filter(|d| d.may_apply_to(data)) {
+            if !self.loaded.contains_key(&d.file_path) {
+                let by_file = load_position_delete_file(router, d).await?;
+                self.loaded.insert(d.file_path.clone(), by_file);
+            }
+            if let Some(p) = self.loaded[&d.file_path].get(data.file_path.as_str()) {
+                out.extend_from_slice(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
     }
 }
 
-/// Positions deleted per data file path, each with the delete file's data sequence number.
-type PositionDeletes = BTreeMap<String, Vec<(i64, i64)>>;
-
-async fn load_position_deletes(
+async fn load_position_delete_file(
     router: &StorageRouter,
-    files: &[ManifestFileEntry],
-) -> Result<PositionDeletes> {
-    let mut out: PositionDeletes = BTreeMap::new();
-    for f in files {
-        let bytes = router.get_bytes(&f.file_path).await?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .and_then(|b| b.build())
-            .map_err(|e| {
+    f: &ManifestFileEntry,
+) -> Result<HashMap<String, Vec<i64>>> {
+    let mut out: HashMap<String, Vec<i64>> = HashMap::new();
+    let bytes = router.get_bytes(&f.file_path).await?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .and_then(|b| b.build())
+        .map_err(|e| {
+            IceAgeError::Iceberg(format!(
+                "position delete file {} could not be read: {e}",
+                f.file_path
+            ))
+        })?;
+    for batch in reader {
+        let batch = batch.map_err(|e| {
+            IceAgeError::Iceberg(format!(
+                "position delete file {} could not be decoded: {e}",
+                f.file_path
+            ))
+        })?;
+        let col = |name: &str, dt: &DataType| -> Result<ArrayRef> {
+            let idx = batch.schema().index_of(name).map_err(|_| {
                 IceAgeError::Iceberg(format!(
-                    "position delete file {} could not be read: {e}",
+                    "position delete file {} has no {name:?} column",
                     f.file_path
                 ))
             })?;
-        for batch in reader {
-            let batch = batch.map_err(|e| {
+            cast(batch.column(idx).as_ref(), dt).map_err(|e| {
                 IceAgeError::Iceberg(format!(
-                    "position delete file {} could not be decoded: {e}",
+                    "position delete file {} column {name:?}: {e}",
                     f.file_path
                 ))
-            })?;
-            let col = |name: &str, dt: &DataType| -> Result<ArrayRef> {
-                let idx = batch.schema().index_of(name).map_err(|_| {
-                    IceAgeError::Iceberg(format!(
-                        "position delete file {} has no {name:?} column",
-                        f.file_path
-                    ))
-                })?;
-                cast(batch.column(idx).as_ref(), dt).map_err(|e| {
-                    IceAgeError::Iceberg(format!(
-                        "position delete file {} column {name:?}: {e}",
-                        f.file_path
-                    ))
-                })
-            };
-            let paths = col("file_path", &DataType::Utf8)?;
-            let positions = col("pos", &DataType::Int64)?;
-            let paths = paths.as_string::<i32>();
-            let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
-            for i in 0..batch.num_rows() {
-                if paths.is_null(i) || positions.is_null(i) {
-                    continue;
+            })
+        };
+        let paths = col("file_path", &DataType::Utf8)?;
+        let positions = col("pos", &DataType::Int64)?;
+        let paths = paths.as_string::<i32>();
+        let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
+        for i in 0..batch.num_rows() {
+            if paths.is_null(i) || positions.is_null(i) {
+                continue;
+            }
+            let (p, pos) = (paths.value(i), positions.value(i));
+            match out.get_mut(p) {
+                Some(v) => v.push(pos),
+                None => {
+                    out.insert(p.to_string(), vec![pos]);
                 }
-                out.entry(paths.value(i).to_string())
-                    .or_default()
-                    .push((positions.value(i), f.data_sequence_number));
             }
         }
+    }
+    for v in out.values_mut() {
+        v.sort_unstable();
+        v.dedup();
     }
     Ok(out)
 }
@@ -1593,87 +1780,143 @@ async fn load_position_deletes(
 /// Read an Iceberg snapshot's rows (Avro manifest-list -> Avro manifests -> Parquet) directly via
 /// `StorageRouter`. Works identically on `site-a` and non-Sail `site-b`.
 ///
-/// Position delete files are applied (a delete applies to a data file with the same path and a
-/// data sequence number no greater than its own). Snapshots with equality deletes, deletion
-/// vectors or non-Parquet files are refused with [`IceAgeError::UnsupportedTable`]: never return
-/// rows that other engines would not.
+/// Columns are matched to the snapshot's schema by Iceberg field id (by name only for files
+/// without field ids, and only when that is unambiguous), so renamed, dropped or re-added
+/// columns read correctly. Position delete files are applied (a delete applies to a data file
+/// with the same path and a data sequence number no greater than its own). Snapshots with
+/// equality deletes, deletion vectors, non-Parquet files or format v3+ are refused with
+/// [`IceAgeError::UnsupportedTable`]: never return rows that other engines would not.
+///
+/// Delete manifests are read first; data manifests, data files and the position delete files
+/// that may apply to them are read lazily, so a `limit` stops reading early.
 pub async fn scan_table(
     router: &StorageRouter,
     metadata: &TableMetadata,
     snapshot_or_ref: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<RecordBatch>> {
+    check_native_format_version(metadata, "reader")?;
     let Some(snap) = resolve_snapshot(metadata, snapshot_or_ref)? else {
         return Ok(Vec::new());
     };
-    let files = plan_snapshot_files(router, snap).await?;
-    if let Some(why) = files.unsupported_reason() {
+    let manifests = read_manifest_list(router, snap).await?;
+    let deletes = read_delete_files(router, &manifests).await?;
+    if let Some(why) = deletes.unsupported_delete_reason() {
         return Err(IceAgeError::UnsupportedTable(format!(
             "table at {} cannot be read natively at snapshot {}: {why}",
             metadata.location, snap.snapshot_id
         )));
     }
-    let deletes = load_position_deletes(router, &files.position_deletes).await?;
+    let mut cache = PositionDeleteCache::default();
 
     let mut batches = Vec::new();
     let mut rows_collected: usize = 0;
+    let done = |n: usize| limit.is_some_and(|max| n >= max);
 
-    for df in &files.data_files {
-        if limit.is_some_and(|max| rows_collected >= max) {
+    for m in manifests.iter().filter(|m| m.content == 0) {
+        if done(rows_collected) {
             break;
         }
-        let deleted: HashSet<i64> = deletes
-            .get(&df.file_path)
-            .map(|v| {
-                v.iter()
-                    .filter(|(_, seq)| df.data_sequence_number <= *seq)
-                    .map(|(pos, _)| *pos)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pq_bytes = router.get_bytes(&df.file_path).await?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(pq_bytes).map_err(|e| {
-            IceAgeError::Iceberg(format!("Parquet read error for {}: {e}", df.file_path))
-        })?;
-        let reader = builder
-            .build()
-            .map_err(|e| IceAgeError::Iceberg(format!("Parquet reader build failed: {e}")))?;
-        let mut offset: i64 = 0;
-        for batch_res in reader {
-            let batch = batch_res
-                .map_err(|e| IceAgeError::Iceberg(format!("Parquet batch decode failed: {e}")))?;
-            let batch_start = offset;
-            offset += batch.num_rows() as i64;
-            let batch = if deleted.is_empty() {
-                batch
-            } else {
-                let keep: arrow::array::BooleanArray = (0..batch.num_rows() as i64)
-                    .map(|i| Some(!deleted.contains(&(batch_start + i))))
-                    .collect();
-                arrow::compute::filter_record_batch(&batch, &keep).map_err(|e| {
-                    IceAgeError::Iceberg(format!("applying position deletes failed: {e}"))
-                })?
-            };
-            if batch.num_rows() == 0 {
-                continue;
+        let mbytes = router.get_bytes(&m.manifest_path).await?;
+        for df in parse_manifest_entries(&mbytes, m.sequence_number)?
+            .into_iter()
+            .filter(|e| e.content == 0)
+        {
+            if done(rows_collected) {
+                break;
             }
-            if let Some(max) = limit {
-                let remain = max.saturating_sub(rows_collected);
-                if remain == 0 {
-                    break;
-                }
-                if batch.num_rows() > remain {
-                    batches.push(batch.slice(0, remain));
-                    rows_collected += remain;
-                    break;
-                }
+            if !df.file_format.eq_ignore_ascii_case("parquet") {
+                return Err(IceAgeError::UnsupportedTable(format!(
+                    "table at {} cannot be read natively at snapshot {}: {}",
+                    metadata.location,
+                    snap.snapshot_id,
+                    non_parquet_reason(&df)
+                )));
             }
-            rows_collected += batch.num_rows();
-            batches.push(batch);
+            let deleted = cache
+                .positions_for(router, &deletes.position_deletes, &df)
+                .await?;
+            let pq_bytes = router.get_bytes(&df.file_path).await?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(pq_bytes).map_err(|e| {
+                IceAgeError::Iceberg(format!("Parquet read error for {}: {e}", df.file_path))
+            })?;
+            let reader = builder
+                .build()
+                .map_err(|e| IceAgeError::Iceberg(format!("Parquet reader build failed: {e}")))?;
+            let mut offset: i64 = 0;
+            for batch_res in reader {
+                let batch = batch_res.map_err(|e| {
+                    IceAgeError::Iceberg(format!("Parquet batch decode failed: {e}"))
+                })?;
+                let batch_start = offset;
+                offset += batch.num_rows() as i64;
+                let batch = if deleted.is_empty() {
+                    batch
+                } else {
+                    let keep: arrow::array::BooleanArray = (0..batch.num_rows() as i64)
+                        .map(|i| Some(deleted.binary_search(&(batch_start + i)).is_err()))
+                        .collect();
+                    arrow::compute::filter_record_batch(&batch, &keep).map_err(|e| {
+                        IceAgeError::Iceberg(format!("applying position deletes failed: {e}"))
+                    })?
+                };
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                if let Some(max) = limit {
+                    let remain = max.saturating_sub(rows_collected);
+                    if remain == 0 {
+                        break;
+                    }
+                    if batch.num_rows() > remain {
+                        batches.push(batch.slice(0, remain));
+                        rows_collected += remain;
+                        break;
+                    }
+                }
+                rows_collected += batch.num_rows();
+                batches.push(batch);
+            }
         }
     }
 
     Ok(batches)
+}
+
+/// Checks a native write must pass before IceAge changes anything (schema, files or refs):
+/// the format version, and the table's default partition spec against the columns of the data
+/// about to be written. Returns the loaded table (`None` when it does not exist yet).
+pub async fn check_native_write(
+    rest: &IcebergRestClient,
+    fqn: &str,
+    batches: &[RecordBatch],
+) -> Result<Option<LoadTableResponse>> {
+    let loaded = match rest.load_table_fqn(fqn).await {
+        Ok(l) => l,
+        Err(IceAgeError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    check_native_format_version(&loaded.metadata, "writer")?;
+    let has_rows = batches.iter().any(|b| b.num_rows() > 0);
+    let input_cols: Vec<String> = batches
+        .first()
+        .map(|b| {
+            b.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(schema) = loaded.metadata.current_schema() {
+        partition::resolve_write_spec(
+            fqn,
+            &loaded.metadata.partitioning,
+            schema,
+            has_rows.then_some(input_cols.as_slice()),
+        )?;
+    }
+    Ok(Some(loaded))
 }
 
 /// A data or delete file to record in a manifest written by IceAge.
@@ -1706,36 +1949,14 @@ pub async fn write_arrow_snapshot(
 ) -> Result<i64> {
     let branch_name = branch.unwrap_or("main");
     validate_identifier(branch_name, false)?;
-    let has_rows = batches.iter().any(|b| b.num_rows() > 0);
-    let input_cols: Vec<String> = batches
-        .first()
-        .map(|b| {
-            b.schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect()
-        })
-        .unwrap_or_default();
 
-    // Fail closed: check the partition spec before the schema update or any file is written.
-    match rest.load_table_fqn(fqn).await {
-        Ok(pre) => {
-            if let Some(schema) = pre.metadata.current_schema() {
-                partition::resolve_write_spec(
-                    fqn,
-                    &pre.metadata.partitioning,
-                    schema,
-                    has_rows.then_some(input_cols.as_slice()),
-                )?;
-            }
-        }
-        Err(IceAgeError::NotFound(_)) => {}
-        Err(e) => return Err(e),
-    }
+    // Fail closed: check format version and partition spec before the schema update or any file
+    // is written.
+    check_native_write(rest, fqn, batches).await?;
 
     let (loaded, aligned) = rest.align_arrow_to_table(fqn, batches).await?;
     let meta = loaded.metadata;
+    check_native_format_version(&meta, "writer")?;
     let location = meta.location.trim_end_matches('/');
 
     let parent_snapshot_id = meta
@@ -2055,9 +2276,48 @@ pub fn parse_manifest_entries(
             record_count: avro_field(df_fields, "record_count")
                 .and_then(avro_as_i64)
                 .unwrap_or(0),
+            referenced_data_file: avro_field(df_fields, "referenced_data_file")
+                .and_then(avro_as_str)
+                .map(str::to_string),
+            file_path_bounds: bound_str(df_fields, "lower_bounds", POS_DELETE_FILE_PATH_ID).zip(
+                bound_str(df_fields, "upper_bounds", POS_DELETE_FILE_PATH_ID),
+            ),
         });
     }
     Ok(files)
+}
+
+/// A string bound for column `field_id` from a manifest `lower_bounds`/`upper_bounds` entry
+/// (an Avro array of `{key, value}` records).
+fn bound_str(
+    df_fields: &[(String, apache_avro::types::Value)],
+    name: &str,
+    field_id: i32,
+) -> Option<String> {
+    use apache_avro::types::Value;
+    let mut v = avro_field(df_fields, name)?;
+    while let Value::Union(_, inner) = v {
+        v = inner;
+    }
+    let Value::Array(items) = v else {
+        return None;
+    };
+    items.iter().find_map(|item| {
+        let Value::Record(kv) = item else {
+            return None;
+        };
+        if avro_field(kv, "key").and_then(avro_as_i32) != Some(field_id) {
+            return None;
+        }
+        match avro_field(kv, "value")? {
+            Value::Bytes(b) => String::from_utf8(b.clone()).ok(),
+            Value::Union(_, inner) => match inner.as_ref() {
+                Value::Bytes(b) => String::from_utf8(b.clone()).ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+    })
 }
 
 /// Paths of the live data files of a manifest.
@@ -2648,7 +2908,7 @@ mod tests {
     }
 
     #[test]
-    fn live_record_count_accounts_for_deletes() {
+    fn live_record_count_is_unknown_with_delete_files() {
         let m = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
             pairs
                 .iter()
@@ -2659,10 +2919,20 @@ mod tests {
         assert_eq!(
             live_record_count(&m(&[
                 ("total-records", "3"),
+                ("total-position-deletes", "0"),
+                ("total-delete-files", "0")
+            ])),
+            Some(3)
+        );
+        // total-records minus total-position-deletes is wrong when a delete outlives its row
+        // (after compaction), so the summary alone gives no count.
+        assert_eq!(
+            live_record_count(&m(&[
+                ("total-records", "3"),
                 ("total-position-deletes", "1"),
                 ("total-delete-files", "1")
             ])),
-            Some(2)
+            None
         );
         assert_eq!(
             live_record_count(&m(&[
@@ -2676,6 +2946,116 @@ mod tests {
             None
         );
         assert_eq!(live_record_count(&m(&[])), None);
+    }
+
+    #[tokio::test]
+    async fn count_live_rows_counts_each_applicable_delete_once() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let data_path = "s3://mor/ns/t/data/d0.parquet";
+        // A duplicate, a position past the end of the file (left behind by compaction) and a
+        // delete for another file: only position 1 is a live delete.
+        let dels = position_deletes_parquet(&[
+            (data_path, 1),
+            (data_path, 1),
+            (data_path, 7),
+            ("s3://mor/ns/t/data/gone.parquet", 0),
+        ]);
+        let (meta, _) = mor_table(&router, 1, Some((1, 2, dels))).await;
+        let n = count_live_rows(&router, &meta, &meta.snapshots[0])
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(ids_of(&rows), vec![1, 3]);
+
+        let eq = ids_parquet(&[2]);
+        let (meta, _) = mor_table(&router, 1, Some((2, 2, eq))).await;
+        let err = count_live_rows(&router, &meta, &meta.snapshots[0])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::UnsupportedTable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn format_v3_tables_are_refused_by_the_native_reader() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (mut meta, _) = mor_table(&router, 1, None).await;
+        meta.format_version = 3;
+        let err = scan_table(&router, &meta, None, Some(1)).await.unwrap_err();
+        match err {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("format v3"), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+        assert!(matches!(
+            count_live_rows(&router, &meta, &meta.snapshots[0]).await,
+            Err(IceAgeError::UnsupportedTable(_))
+        ));
+    }
+
+    #[test]
+    fn position_delete_bounds_and_referenced_file_limit_where_it_applies() {
+        let entry = |content: i32, path: &str, seq: i64| ManifestFileEntry {
+            content,
+            file_path: path.into(),
+            file_format: "PARQUET".into(),
+            data_sequence_number: seq,
+            record_count: 1,
+            referenced_data_file: None,
+            file_path_bounds: None,
+        };
+        let a = entry(0, "s3://b/t/data/a.parquet", 1);
+        let c = entry(0, "s3://b/t/data/c.parquet", 1);
+        let mut d = entry(1, "s3://b/t/data/del.parquet", 2);
+        assert!(d.may_apply_to(&a) && d.may_apply_to(&c));
+        d.file_path_bounds = Some((a.file_path.clone(), "s3://b/t/data/b.parquet".into()));
+        assert!(d.may_apply_to(&a));
+        assert!(!d.may_apply_to(&c));
+        d.referenced_data_file = Some(c.file_path.clone());
+        assert!(!d.may_apply_to(&a));
+        assert!(d.may_apply_to(&c));
+        let newer = entry(0, "s3://b/t/data/c.parquet", 3);
+        assert!(!d.may_apply_to(&newer), "sequence number rule comes first");
+    }
+
+    #[tokio::test]
+    async fn scan_with_a_limit_stops_before_later_manifests() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, _) = mor_table(&router, 1, None).await;
+        // Append a second data manifest that does not exist: a scan that needs it fails, a scan
+        // whose limit the first manifest already fills never opens it.
+        let ml_path = meta.snapshots[0].manifest_list.clone();
+        let existing = router.get_bytes(&ml_path).await.unwrap();
+        let schema = AvroSchema::parse_str(MANIFEST_LIST_AVRO_SCHEMA).unwrap();
+        let mut w = AvroWriter::new(&schema, Vec::new());
+        for v in AvroReader::new(Cursor::new(&existing[..])).unwrap() {
+            w.append(v.unwrap()).unwrap();
+        }
+        let extra = encode_manifest_list_avro(
+            11,
+            1,
+            None,
+            &[data_manifest(
+                "s3://mor/ns/t/metadata/missing.avro",
+                10,
+                1,
+                5,
+            )],
+        )
+        .unwrap();
+        for v in AvroReader::new(Cursor::new(extra.as_slice())).unwrap() {
+            w.append(v.unwrap()).unwrap();
+        }
+        router
+            .put_bytes(&ml_path, w.into_inner().unwrap())
+            .await
+            .unwrap();
+
+        let limited = scan_table(&router, &meta, None, Some(2)).await.unwrap();
+        assert_eq!(ids_of(&limited), vec![1, 2]);
+        assert!(scan_table(&router, &meta, None, None).await.is_err());
     }
 
     #[test]
