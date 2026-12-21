@@ -48,12 +48,21 @@ use cli::{
     LogArgs, MigrateCommands, PluginCommands, PrCommands, RevertArgs, RunArgs, SyncArgs,
 };
 
-fn build_env_filter(json_mode: bool) -> tracing_subscriber::EnvFilter {
+/// Log level when `RUST_LOG` is not set: `iceage serve` keeps `info`; one-shot commands use `warn`
+/// so their output is not buried under dependency `INFO` lines (credential providers and so on).
+fn default_log_level(command: &Commands) -> &'static str {
+    match command {
+        Commands::Serve(_) => "info",
+        _ => "warn",
+    }
+}
+
+fn build_env_filter(json_mode: bool, default_level: &str) -> tracing_subscriber::EnvFilter {
     if json_mode {
         tracing_subscriber::EnvFilter::new("error")
     } else {
         tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level))
     }
 }
 
@@ -62,7 +71,7 @@ async fn main() {
     let cli = Cli::parse();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(build_env_filter(cli.json))
+        .with_env_filter(build_env_filter(cli.json, default_log_level(&cli.command)))
         .with_target(false)
         .init();
 
@@ -3700,10 +3709,20 @@ mod tests {
 
     #[test]
     fn json_mode_suppresses_info_logs_for_stdout_purity() {
-        let json_filter = build_env_filter(true).to_string();
+        let json_filter = build_env_filter(true, "info").to_string();
         assert_eq!(json_filter, "error");
-        let text_filter = build_env_filter(false).to_string();
+        let text_filter = build_env_filter(false, "warn").to_string();
         assert!(!text_filter.is_empty());
+    }
+
+    #[test]
+    fn one_shot_commands_default_to_warn_and_serve_to_info() {
+        let serve = Cli::parse_from(["iceage", "serve"]);
+        assert_eq!(default_log_level(&serve.command), "info");
+        let seed = Cli::parse_from(["iceage", "demo", "seed-multibranch"]);
+        assert_eq!(default_log_level(&seed.command), "warn");
+        let status = Cli::parse_from(["iceage", "status"]);
+        assert_eq!(default_log_level(&status.command), "warn");
     }
 
     #[tokio::test]
