@@ -1,19 +1,26 @@
 //! Read-only check for SQL that IceAge sends to a Spark Connect engine on a user's behalf (the
 //! SQL preview endpoint, and later the MCP server).
 //!
-//! A query passes only if both checks pass:
+//! A query passes only if all of these pass. Each is a separate layer, so a gap in one (a parser
+//! that reads the text differently from the engine) is caught by another:
 //!
-//! 1. **It parses as exactly one statement, and that statement is a query.** The parser uses a
-//!    dialect that reads string literals the way Spark does (backslash escapes, double quotes as
-//!    strings, backticks for identifiers), so a quote trick cannot hide part of the text from it.
-//!    Every statement nested anywhere in the tree (for example `WITH x AS (..) INSERT ..`, or an
-//!    `INSERT` inside a subquery) must also be a query. Text the parser cannot read is refused:
-//!    there is no fallback to a looser dialect, because one that reads quotes differently from
-//!    Spark is exactly what a bypass needs.
-//! 2. **No write keyword appears anywhere in the text** (as a whole word, in any case, even inside
-//!    a string or comment). This catches a mismatch between this parser and the engine's (for
-//!    example Spark raw strings `r'..'`). It can refuse a harmless query that contains such a word
-//!    in a literal; that is the price of keeping the preview read-only.
+//! 1. **Lexical rules.** No comment of any kind: `--`, `/*` and `*/` are refused anywhere in the
+//!    text, even inside a string, and `#` outside a string literal. Engines disagree on comments
+//!    (Sail does not nest `/* */`, sqlparser does), and that disagreement can hide a statement.
+//!    Every string literal must be closed, read with Spark's rules (backslash escapes, `"..."` as a
+//!    string, `r'...'` raw strings, backtick identifiers). The first token must be `SELECT`,
+//!    `WITH`, `VALUES` or `(`.
+//! 2. **No statement verb appears anywhere in the text** ([`WRITE_WORDS`], whole words, any case,
+//!    even inside a string). This can refuse a harmless query that contains such a word, for
+//!    example the `replace()` function or a column named `comment`; that is the price of keeping
+//!    the preview read-only.
+//! 3. **It parses as exactly one statement, and that statement is a query**, with every
+//!    statement nested anywhere in the tree also a query (so `WITH x AS (..) INSERT ..` or an
+//!    `INSERT` in a subquery is refused). The parser reads quotes the way Spark does. Text it
+//!    cannot read is refused; there is no fallback to a looser dialect.
+//!
+//! A text check cannot stop an engine function that has side effects (for example Spark's
+//! `reflect()` or a user-defined function); that depends on the engine's configuration.
 
 use std::ops::ControlFlow;
 
@@ -23,15 +30,15 @@ use sqlparser::parser::Parser;
 
 use crate::error::{IceAgeError, Result};
 
-/// Words that never appear in a read-only query. Statements that can only stand alone (`SET`,
-/// `USE`, `ADD`, `LOAD`, `RESET`, ...) are refused by the parse check instead, so common words
-/// such as the `replace()` function stay usable.
-const WRITE_WORDS: &[&str] = &[
+/// Words that never appear in a read-only query: every Spark, Delta and Iceberg statement verb
+/// that is not `SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE` or `EXPLAIN`.
+pub const WRITE_WORDS: &[&str] = &[
     "INSERT",
     "UPDATE",
     "DELETE",
     "MERGE",
     "UPSERT",
+    "REPLACE",
     "CREATE",
     "DROP",
     "ALTER",
@@ -43,14 +50,41 @@ const WRITE_WORDS: &[&str] = &[
     "EXECUTE",
     "EXEC",
     "MSCK",
+    "REPAIR",
     "ANALYZE",
     "OPTIMIZE",
     "VACUUM",
     "RESTORE",
     "CACHE",
     "UNCACHE",
+    "CLEAR",
     "REFRESH",
     "COPY",
+    "SET",
+    "UNSET",
+    "RESET",
+    "USE",
+    "ADD",
+    "LIST",
+    "LOAD",
+    "DECLARE",
+    "COMMENT",
+    "LOCK",
+    "UNLOCK",
+    "CONVERT",
+    "CLONE",
+    "FSCK",
+    "GENERATE",
+    "REORG",
+    "SYNC",
+    "UNDROP",
+    "EXPORT",
+    "IMPORT",
+    "INSTALL",
+    "ATTACH",
+    "DETACH",
+    "KILL",
+    "SHUTDOWN",
 ];
 
 /// Spark SQL's lexical rules, as far as they matter for finding statement boundaries.
@@ -99,6 +133,8 @@ pub fn validate_read_only_query(sql: &str) -> Result<()> {
     if sql.trim().is_empty() {
         return refuse("the query is empty".into());
     }
+    lexical_check(sql)
+        .map_err(|why| IceAgeError::InvalidInput(format!("SQL is not read-only: {why}")))?;
     if let Some(word) = write_keyword(sql) {
         return refuse(format!("it contains {word}"));
     }
@@ -106,7 +142,62 @@ pub fn validate_read_only_query(sql: &str) -> Result<()> {
         .map_err(|why| IceAgeError::InvalidInput(format!("SQL is not read-only: {why}")))
 }
 
-/// Check 1 on its own: one statement, a query, with no other statement nested in it.
+/// Layer 1: no comments, closed string literals (Spark's rules) and a query as the first token.
+fn lexical_check(sql: &str) -> std::result::Result<(), String> {
+    for marker in ["--", "/*", "*/"] {
+        if sql.contains(marker) {
+            return Err(format!("comments are not allowed (found {marker:?})"));
+        }
+    }
+    let chars: Vec<char> = sql.chars().collect();
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' | '"' => {
+                // `r'..'` / `R".."` is a raw string when the r starts a token: no escapes.
+                let raw = i >= 1
+                    && matches!(chars[i - 1], 'r' | 'R')
+                    && (i < 2 || !is_ident(chars[i - 2]));
+                let mut j = i + 1;
+                loop {
+                    match chars.get(j) {
+                        None => return Err("a string literal is not closed".into()),
+                        Some('\\') if !raw => j += 2,
+                        Some(&q) if q == c => break,
+                        Some(_) => j += 1,
+                    }
+                }
+                i = j + 1;
+            }
+            '`' => {
+                let mut j = i + 1;
+                loop {
+                    match chars.get(j) {
+                        None => return Err("a quoted identifier is not closed".into()),
+                        Some('`') if chars.get(j + 1) == Some(&'`') => j += 2,
+                        Some('`') => break,
+                        Some(_) => j += 1,
+                    }
+                }
+                i = j + 1;
+            }
+            '#' => return Err("comments are not allowed (found \"#\")".into()),
+            _ => i += 1,
+        }
+    }
+    let head = sql.trim_start();
+    let first: String = head.chars().take_while(|c| is_ident(*c)).collect();
+    let starts_ok = head.starts_with('(')
+        || ["SELECT", "WITH", "VALUES"].contains(&first.to_ascii_uppercase().as_str());
+    if !starts_ok {
+        return Err("it must start with SELECT, WITH, VALUES or (".into());
+    }
+    Ok(())
+}
+
+/// Layer 3 on its own: one statement, a query, with no other statement nested in it.
 fn parse_check(sql: &str) -> std::result::Result<(), String> {
     let refuse = Err;
     let statements = match Parser::parse_sql(&SparkSqlDialect, sql) {
@@ -174,7 +265,10 @@ mod tests {
         ok("SELECT a FROM t1 UNION ALL SELECT a FROM t2");
         ok("SELECT * FROM (SELECT id FROM ns.t WHERE id IN (SELECT id FROM ns.u)) s");
         ok("SELECT `weird col`, \"a string\", 'it''s', 'esc\\'aped' FROM ns.t;");
-        ok("SELECT replace(name, 'a', 'b') AS created_at_label FROM ns.t");
+        ok("SELECT translate(name, 'a', 'b') AS created_at_label FROM ns.t");
+        ok("VALUES (1, 'a'), (2, 'b')");
+        ok("(SELECT 1) UNION (SELECT 2)");
+        ok("SELECT '#tag', \"a#b\" FROM ns.t");
     }
 
     #[test]
@@ -213,6 +307,89 @@ mod tests {
             assert!(parse_check(sql).is_err(), "parser accepted {sql:?}");
         }
         assert!(parse_check(r"SELECT 'it\'s' AS c FROM t").is_ok());
+    }
+
+    /// Sail closes `/* /* */` at the first `*/`; sqlparser nests. A payload that sqlparser reads
+    /// as one comment ran a REPLACE TABLE on Sail 0.8.0.
+    const NESTED_COMMENT_PAYLOAD: &str =
+        "/* /* */* */ REPLACE TABLE ns.t USING parquet AS SELECT 1 AS x -- */ SELECT 1";
+
+    #[test]
+    fn nested_comment_payload_is_refused_by_every_layer() {
+        let err = validate_read_only_query(NESTED_COMMENT_PAYLOAD).unwrap_err();
+        assert!(
+            err.to_string().contains("comments are not allowed"),
+            "{err}"
+        );
+        assert!(lexical_check(NESTED_COMMENT_PAYLOAD).is_err());
+        assert_eq!(
+            write_keyword(NESTED_COMMENT_PAYLOAD).as_deref(),
+            Some("REPLACE")
+        );
+    }
+
+    #[test]
+    fn every_verb_in_the_comment_trick_is_refused() {
+        let statements = [
+            "REPLACE TABLE ns.t USING parquet AS SELECT 1 AS x",
+            "CREATE OR REPLACE TABLE ns.t AS SELECT 1 AS x",
+            "INSERT INTO ns.t SELECT 1",
+            "SET spark.sql.ansi.enabled = true",
+            "RESET",
+            "USE ns",
+            "ADD JAR /tmp/x.jar",
+            "LIST JAR",
+            "LOAD DATA INPATH '/x' INTO TABLE ns.t",
+            "MSCK REPAIR TABLE ns.t",
+            "REPAIR TABLE ns.t",
+            "DECLARE VARIABLE v INT",
+            "COMMENT ON TABLE ns.t IS 'x'",
+            "REFRESH TABLE ns.t",
+            "CACHE TABLE ns.t",
+            "UNCACHE TABLE ns.t",
+            "CLEAR CACHE",
+            "DROP TABLE ns.t",
+            "TRUNCATE TABLE ns.t",
+            "CALL lake.system.rollback_to_snapshot('ns.t', 1)",
+        ];
+        for stmt in statements {
+            assert!(write_keyword(stmt).is_some(), "no verb found in {stmt:?}");
+            for wrapped in [
+                format!("/* /* */* */ {stmt} -- */ SELECT 1"),
+                format!("SELECT 1 -- \n{stmt}"),
+                format!("SELECT 1 # \n{stmt}"),
+                format!("SELECT 1 /* */ ; {stmt}"),
+                stmt.to_string(),
+            ] {
+                refused(&wrapped);
+            }
+        }
+    }
+
+    #[test]
+    fn lexical_rules() {
+        assert!(lexical_check("SELECT 1 -- note").is_err());
+        assert!(lexical_check("SELECT 1 /* note */").is_err());
+        assert!(lexical_check("SELECT 1 */").is_err());
+        assert!(
+            lexical_check("SELECT '--' AS x").is_err(),
+            "markers are refused even in strings"
+        );
+        assert!(lexical_check("SELECT 1 # note").is_err());
+        assert!(lexical_check("SELECT '#' AS x").is_ok());
+        assert!(lexical_check(r"SELECT 'it\'s # not a comment' AS x").is_ok());
+        assert!(
+            lexical_check(r"SELECT 'a\' # x").is_err(),
+            "unterminated: the quote is escaped"
+        );
+        assert!(
+            lexical_check(r"SELECT r'a\' # x").is_err(),
+            "raw string ends, then a comment"
+        );
+        assert!(lexical_check("SELECT `a``#b` FROM t").is_ok());
+        assert!(lexical_check("SELECT 'open").is_err());
+        assert!(lexical_check("SHOW TABLES").is_err());
+        assert!(lexical_check("  with x as (select 1) select * from x").is_ok());
     }
 
     #[test]

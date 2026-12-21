@@ -314,8 +314,10 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
      an origin, and a state-changing request whose `Origin` is another site is refused. The bundled
      UI (same origin), `curl` and the CLI are unaffected.
    - **SQL preview** (Viewer) sends SQL to the Spark Connect engine, so it accepts only a single
-     read-only query: the text must parse, with Spark's quoting rules, as one query with no
-     statement nested in it, and contain no write keyword. Each query is audited.
+     read-only query: no comments, a first token of `SELECT`, `WITH`, `VALUES` or `(`, no
+     statement verb anywhere in the text, and it must parse, with Spark's quoting rules, as one
+     query with no statement nested in it. Each query is audited. See
+     [docs/SECURITY.md](docs/SECURITY.md#sql-preview) for what is refused.
    - **The local CLI without `--api-url` is admin/local-only.** It writes the state database
      directly, so anyone who can run it on that file controls IceAge. `iceage pr approve` in that
      mode refuses the PR's author and records an audit event (`local_cli`, with the OS user); other
