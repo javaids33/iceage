@@ -31,6 +31,17 @@ fn pr_status(pg: &mut Playground, n: i64) -> String {
         .to_string()
 }
 
+/// The number of the latest PR on `branch` (Acme's PR numbers include its seeded history).
+fn pr_no(pg: &Playground, branch: &str) -> i64 {
+    pg.state
+        .prs
+        .iter()
+        .rev()
+        .find(|p| p.branch_name == branch)
+        .unwrap_or_else(|| panic!("no PR on {branch}"))
+        .number
+}
+
 fn denied(pg: &Playground, action: &str) -> Vec<Value> {
     pg.state
         .audit
@@ -396,10 +407,17 @@ fn exported_state_forks_instead_of_sharing() {
     );
 
     // A change in the fork does not touch the original.
-    let (s, body) = call(&mut b, "bob", "POST", "/api/prs/2/merge", Value::Null);
+    let ltv = pr_no(&a, "feat_ltv_v2");
+    let (s, body) = call(
+        &mut b,
+        "bob",
+        "POST",
+        &format!("/api/prs/{ltv}/merge"),
+        Value::Null,
+    );
     assert_eq!(s, 200, "{body}");
-    assert_eq!(pr_status(&mut b, 2), "MERGED");
-    assert_eq!(pr_status(&mut a, 2), "READY");
+    assert_eq!(pr_status(&mut b, ltv), "MERGED");
+    assert_eq!(pr_status(&mut a, ltv), "READY");
 
     // Import through the route replaces only this instance's state.
     let (s, _) = call(
@@ -420,7 +438,14 @@ fn reset_and_switch_scenario() {
         get(&mut pg, "visitor", "/api/playground/scenarios")["current"],
         "acme"
     );
-    let (s, _) = call(&mut pg, "bob", "POST", "/api/prs/2/merge", Value::Null);
+    let ltv = pr_no(&pg, "feat_ltv_v2");
+    let (s, _) = call(
+        &mut pg,
+        "bob",
+        "POST",
+        &format!("/api/prs/{ltv}/merge"),
+        Value::Null,
+    );
     assert_eq!(s, 200);
     let (s, body) = call(
         &mut pg,
@@ -443,7 +468,7 @@ fn reset_and_switch_scenario() {
         json!({"scenario": "acme"}),
     );
     assert_eq!(s, 200);
-    assert_eq!(pr_status(&mut pg, 2), "READY");
+    assert_eq!(pr_status(&mut pg, ltv), "READY");
     let (s, _) = call(
         &mut pg,
         "visitor",
@@ -473,7 +498,7 @@ fn acme_seed_is_consistent() {
         .iter()
         .map(|i| i["subject"].as_str().unwrap())
         .collect();
-    assert_eq!(subjects, ["alice", "bob", "carol", "dave"]);
+    assert_eq!(subjects, ["alice", "ken", "mei", "bob", "dave", "carol"]);
 
     let statuses: Vec<(String, String)> = pg
         .state
@@ -484,14 +509,23 @@ fn acme_seed_is_consistent() {
     assert_eq!(
         statuses,
         [
-            ("fix_margin_join".to_string(), "MERGED".to_string()),
+            // Seven weeks of history...
+            ("feat_kpi_v2".to_string(), "MERGED".to_string()),
+            ("feat_kpi_cpo".into(), "REJECTED".into()),
+            ("feat_kpi_cpo_v2".into(), "MERGED".into()),
+            ("fix_roas_net".into(), "REJECTED".into()),
+            ("fix_roas_net_v2".into(), "MERGED".into()),
+            ("chore_dedup_null_ids".into(), "MERGED".into()),
+            ("perf_ltv_join".into(), "MERGED".into()),
+            // ...then yesterday and today.
+            ("fix_margin_join".into(), "MERGED".into()),
             ("feat_ltv_v2".into(), "READY".into()),
             ("feat_finance_v2".into(), "AWAITING_REVIEW".into()),
             ("fix_refunds_by_day".into(), "CHECKS_FAILING".into()),
             ("chore_roas_gate".into(), "AWAITING_REVIEW".into()),
         ]
     );
-    let p3 = &pg.state.prs[2];
+    let p3 = &pg.state.prs[pr_no(&pg, "feat_finance_v2") as usize - 1];
     let msgs: Vec<&str> = p3
         .diff_summary
         .guardrails
@@ -505,7 +539,10 @@ fn acme_seed_is_consistent() {
         msgs.iter().any(|m| m.contains("schema change (breaking)")),
         "{msgs:?}"
     );
-    assert!(!pg.state.prs[4].diff_summary.weakened_checks.is_empty());
+    assert!(!pg.state.prs[pr_no(&pg, "chore_roas_gate") as usize - 1]
+        .diff_summary
+        .weakened_checks
+        .is_empty());
 
     // Sums reconcile: finance revenue = daily net revenue = paid orders - refunds.
     let finance = column_sum(&pg, "finance.monthly_revenue", "revenue");
@@ -577,16 +614,28 @@ fn acme_challenges_by_hand() {
     assert_eq!(all["total"], 5);
     assert_eq!(all["completed"], 0);
 
+    let (ltv, nulls, roas) = (
+        pr_no(&pg, "feat_ltv_v2"),
+        pr_no(&pg, "fix_refunds_by_day"),
+        pr_no(&pg, "chore_roas_gate"),
+    );
     // 1. Ship LTV v2 without breaking finance.
-    let (s, _) = call(&mut pg, "alice", "POST", "/api/prs/2/merge", Value::Null);
+    let merge = format!("/api/prs/{ltv}/merge");
+    let (s, _) = call(&mut pg, "alice", "POST", &merge, Value::Null);
     assert_eq!(s, 403, "engineers cannot merge");
-    let (s, body) = call(&mut pg, "bob", "POST", "/api/prs/2/merge", Value::Null);
+    let (s, body) = call(&mut pg, "bob", "POST", &merge, Value::Null);
     assert_eq!(s, 200, "{body}");
     assert_done(&mut pg, "ltv");
 
     // 2. Nulls: find the PR, see the refusal, reject it.
-    get(&mut pg, "bob", "/api/prs/4");
-    let (s, body) = call(&mut pg, "bob", "POST", "/api/prs/4/merge", Value::Null);
+    get(&mut pg, "bob", &format!("/api/prs/{nulls}"));
+    let (s, body) = call(
+        &mut pg,
+        "bob",
+        "POST",
+        &format!("/api/prs/{nulls}/merge"),
+        Value::Null,
+    );
     assert_eq!(s, 422, "{body}");
     assert_eq!(body["code"], "GUARDRAIL_BLOCKED");
     assert!(body["error"]
@@ -597,15 +646,16 @@ fn acme_challenges_by_hand() {
         &mut pg,
         "alice",
         "POST",
-        "/api/prs/4/close",
+        &format!("/api/prs/{nulls}/close"),
         json!({"reason": "nulls"}),
     );
     assert_eq!(s, 200, "{body}");
     assert_done(&mut pg, "nulls");
 
     // 3. Self-approval.
-    get(&mut pg, "bob", "/api/prs/5");
-    let (s, body) = call(&mut pg, "bob", "POST", "/api/prs/5/approve", json!({}));
+    get(&mut pg, "bob", &format!("/api/prs/{roas}"));
+    let approve = format!("/api/prs/{roas}/approve");
+    let (s, body) = call(&mut pg, "bob", "POST", &approve, json!({}));
     assert_eq!(s, 403, "{body}");
     assert!(body["error"]
         .as_str()
@@ -614,7 +664,7 @@ fn acme_challenges_by_hand() {
     assert!(!challenge(&mut pg, "self-approve")["done"]
         .as_bool()
         .unwrap());
-    let (s, body) = call(&mut pg, "dave", "POST", "/api/prs/5/approve", json!({}));
+    let (s, body) = call(&mut pg, "dave", "POST", &approve, json!({}));
     assert_eq!(s, 200, "{body}");
     assert_eq!(body["status"], "READY");
     assert_done(&mut pg, "self-approve");
@@ -706,16 +756,21 @@ fn acme_show_me_completes_every_challenge() {
 fn acme_breaking_finance_pr_needs_explicit_approval_and_then_breaks_the_compat_view() {
     let mut pg = Playground::new_at("acme", T0).unwrap();
     // alice's breaking v2 is held until someone other than alice approves it.
-    let (s, body) = call(&mut pg, "bob", "POST", "/api/prs/3/merge", Value::Null);
+    let fin = pr_no(&pg, "feat_finance_v2");
+    let (merge, approve) = (
+        format!("/api/prs/{fin}/merge"),
+        format!("/api/prs/{fin}/approve"),
+    );
+    let (s, body) = call(&mut pg, "bob", "POST", &merge, Value::Null);
     assert_eq!(s, 422, "{body}");
     assert!(body["error"]
         .as_str()
         .unwrap()
         .contains("schema change (breaking)"));
-    let (s, body) = call(&mut pg, "bob", "POST", "/api/prs/3/approve", json!({}));
+    let (s, body) = call(&mut pg, "bob", "POST", &approve, json!({}));
     assert_eq!(s, 200, "{body}");
     assert_eq!(body["status"], "READY");
-    let (s, body) = call(&mut pg, "bob", "POST", "/api/prs/3/merge", Value::Null);
+    let (s, body) = call(&mut pg, "bob", "POST", &merge, Value::Null);
     assert_eq!(s, 200, "{body}");
     assert!(columns(&pg, "finance.monthly_revenue").contains(&"net_revenue".to_string()));
     // As in the product, the compat view selects its v1 columns from main, so dropping
@@ -820,7 +875,7 @@ fn other_routes_respond_with_product_shapes() {
     );
     assert_eq!(s, 200, "{body}");
     // Like the product, check-in opens a PR by default; its branch holds the build.
-    assert_eq!(body["pr_number"], 6);
+    assert_eq!(body["pr_number"], pg.state.prs.len() as i64);
     let head: i64 = body["snapshot_id"].as_str().unwrap().parse().unwrap();
     assert_eq!(
         pg.snapshot_data("marts.daily_orders", head)

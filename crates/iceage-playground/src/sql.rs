@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use gluesql_core::prelude::{Glue, Payload, Value};
+use gluesql_core::store::StoreMut;
 use gluesql_memory_storage::MemoryStorage;
 use regex::Regex;
 use sqlparser::ast::{
@@ -152,6 +153,15 @@ pub fn run_select(sql: &str, tables: &BTreeMap<String, InputTable<'_>>) -> Resul
             .collect::<Vec<_>>()
             .join(", ");
         run_glue(&mut glue, &format!("CREATE TABLE {internal_name} ({cols})"))?;
+        // Rows whose cells already have their column's type go straight into storage, which is
+        // what INSERT would store, without printing and re-parsing them as SQL. Anything else
+        // takes the INSERT path, so GlueSQL's own casting and errors still apply.
+        if let Some(rows) = typed_rows(t) {
+            glue.storage
+                .append_data(internal_name, rows)
+                .map_err(|e| IceAgeError::TransformFailed(format!("SQL error: {e}")))?;
+            continue;
+        }
         for chunk in t.rows.chunks(200) {
             let values = chunk
                 .iter()
@@ -216,6 +226,33 @@ fn glue_type(iceberg: &str) -> &'static str {
         "boolean" => "BOOLEAN",
         _ => "TEXT",
     }
+}
+
+/// The rows as GlueSQL values, if every cell maps exactly onto its column's type (an integer in a
+/// FLOAT column is widened, as INSERT does). `None` sends the table through INSERT instead.
+fn typed_rows(t: &InputTable<'_>) -> Option<Vec<Vec<Value>>> {
+    let types: Vec<&str> = t.fields.iter().map(|f| glue_type(&f.field_type)).collect();
+    t.rows
+        .iter()
+        .map(|r| {
+            if r.len() != types.len() {
+                return None;
+            }
+            r.iter()
+                .zip(&types)
+                .map(|(c, ty)| match (c, *ty) {
+                    (Cell::Null, _) => Some(Value::Null),
+                    (Cell::Int(i), "INT") => Some(Value::I64(*i)),
+                    (Cell::Int(i), "FLOAT") => Some(Value::F64(*i as f64)),
+                    (Cell::Float(f), "FLOAT") if f.is_finite() => Some(Value::F64(*f)),
+                    (Cell::Float(f), "FLOAT") if !f.is_finite() => Some(Value::Null),
+                    (Cell::Bool(b), "BOOLEAN") => Some(Value::Bool(*b)),
+                    (Cell::Str(s), "TEXT") => Some(Value::Str(s.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn sql_literal(c: &Cell) -> String {
@@ -432,6 +469,78 @@ mod tests {
         let mut inputs = BTreeMap::new();
         inputs.insert("orders".to_string(), "raw.orders".to_string());
         run_select(&bind_placeholders(sql, &inputs)?, &tables)
+    }
+
+    #[test]
+    fn typed_rows_store_what_insert_stores() {
+        let f = |id, n: &str, t: &str| Field {
+            id,
+            name: n.into(),
+            field_type: t.into(),
+            required: false,
+        };
+        let fields = vec![
+            f(1, "id", "long"),
+            f(2, "amount", "double"),
+            f(3, "name", "string"),
+            f(4, "ok", "boolean"),
+        ];
+        let rows = vec![
+            vec![
+                Cell::Int(1),
+                Cell::Float(12.345),
+                Cell::Str("it's".into()),
+                Cell::Bool(true),
+            ],
+            vec![Cell::Int(-7), Cell::Int(3), Cell::Null, Cell::Bool(false)],
+            vec![
+                Cell::Null,
+                Cell::Float(f64::NAN),
+                Cell::Str(String::new()),
+                Cell::Null,
+            ],
+        ];
+        let t = InputTable {
+            fields: &fields,
+            rows: &rows,
+        };
+        let cols = "id INT, amount FLOAT, name TEXT, ok BOOLEAN";
+        let mut direct = Glue::new(MemoryStorage::default());
+        run_glue(&mut direct, &format!("CREATE TABLE t ({cols})")).unwrap();
+        direct
+            .storage
+            .append_data("t", typed_rows(&t).expect("all cells typed"))
+            .unwrap();
+        let mut insert = Glue::new(MemoryStorage::default());
+        run_glue(&mut insert, &format!("CREATE TABLE t ({cols})")).unwrap();
+        let values = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "({})",
+                    r.iter().map(sql_literal).collect::<Vec<_>>().join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        run_glue(&mut insert, &format!("INSERT INTO t VALUES {values}")).unwrap();
+        let q = "SELECT id, amount, name, ok, amount * 2 AS twice FROM t ORDER BY id";
+        assert_eq!(
+            run_glue(&mut direct, q).unwrap(),
+            run_glue(&mut insert, q).unwrap()
+        );
+        // A cell that does not match its column's type goes through INSERT instead.
+        let odd = vec![vec![
+            Cell::Str("x".into()),
+            Cell::Null,
+            Cell::Null,
+            Cell::Null,
+        ]];
+        let t = InputTable {
+            fields: &fields,
+            rows: &odd,
+        };
+        assert!(typed_rows(&t).is_none());
     }
 
     #[test]

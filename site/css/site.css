@@ -321,6 +321,10 @@ p code, li code, td code { white-space: nowrap; }
 }
 .nav__list a:hover { color: #fff; text-decoration: underline; text-decoration-color: var(--melt); text-underline-offset: 8px; }
 
+/* "Go straight in": the playground, as a small button next to GitHub. "Demo" stays the guided path. */
+.nav__play { flex: none; padding: 0.5em 0.95em; font-size: 0.92rem; white-space: nowrap; }
+.nav__play:focus-visible { outline: 3px solid var(--melt); }
+
 .nav-toggle {
   display: none;
   margin-left: auto;
@@ -365,7 +369,8 @@ p code, li code, td code { white-space: nowrap; }
 html[data-theme="dark"] .theme-toggle__moon { display: none; }
 html[data-theme="dark"] .theme-toggle__sun { display: block; }
 
-@media (max-width: 900px) {
+/* The full nav needs about 1080px with the Playground button; below that it folds into the menu. */
+@media (max-width: 1080px) {
   .nav-toggle { display: block; }
   .nav {
     display: none;
@@ -381,7 +386,8 @@ html[data-theme="dark"] .theme-toggle__sun { display: block; }
   .nav.is-open { display: flex; }
   .nav__list { flex-direction: column; }
   .nav__list a { padding: 12px 4px; border-bottom: 1px solid rgba(169, 226, 248, 0.12); }
-  .nav__gh { align-self: flex-start; }
+  .nav__gh,
+  .nav__play { align-self: flex-start; }
 }
 
 /* ---------- Hero: sky, waterline, the berg ---------- */

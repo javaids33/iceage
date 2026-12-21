@@ -1087,6 +1087,7 @@ impl Playground {
                 "identities": self.state.identities,
             })),
             ("GET", ["playground", "challenges"]) => ok(self.challenges_dto()),
+            ("GET", ["playground", "history"]) => ok(self.history_dto()),
             ("POST", ["playground", "challenges", id, "show-me"]) => ok(self.show_me(id)?),
             ("GET", ["playground", "state"]) => ok(serde_json::to_value(&self.state)
                 .map_err(|e| ApiError::from(IceAgeError::from(e)))?),

@@ -20,10 +20,24 @@ import {
   type ScenarioId,
 } from './engine';
 import { PLAY_BANNER, PLAY_BANNER_SHORT } from './playground';
+import { HistoryTree } from './HistoryTree';
 import './play.css';
 
 const CHALLENGE_HASH = /^#\/play\/challenge\/([a-z0-9-]+)/;
 const SS_PANEL = 'iceage.play.panel';
+const SS_HISTORY = 'iceage.play.history';
+const HISTORY_HASH = /^#\/play\/history/;
+/** Dispatched by the app (Branch Topology) to open the history tree. */
+export const OPEN_HISTORY_EVENT = 'iceage:play-open-history';
+
+/** The history tree is the first thing a visitor sees, until they hide it. */
+function historyOpenInitially(): boolean {
+  try {
+    return window.sessionStorage.getItem(SS_HISTORY) !== 'closed';
+  } catch {
+    return true;
+  }
+}
 
 interface ChecklistItem {
   id: string;
@@ -88,6 +102,7 @@ const PlayChrome: React.FC = () => {
   const [subject, setSubjectState] = useState('');
   const [data, setData] = useState<ChallengesResponse>({ challenges: [] });
   const [open, setOpen] = useState(panelOpenInitially);
+  const [historyOpen, setHistoryOpen] = useState(historyOpenInitially);
   const [focus, setFocus] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [steps, setSteps] = useState<{ id: string; steps: ShowMeStep[] } | null>(null);
@@ -132,6 +147,36 @@ const PlayChrome: React.FC = () => {
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  // The history tree: #/play/history or the app's link opens it and brings it into view.
+  useEffect(() => {
+    const show = () => {
+      setHistoryOpen(true);
+      window.setTimeout(() => {
+        const el = document.getElementById('play-history');
+        el?.scrollIntoView({ block: 'start' });
+        el?.querySelector<HTMLElement>('[data-testid="play-history-chart"]')?.focus({ preventScroll: true });
+      }, 60);
+    };
+    const onHash = () => {
+      if (HISTORY_HASH.test(window.location.hash)) show();
+    };
+    onHash();
+    window.addEventListener('hashchange', onHash);
+    window.addEventListener(OPEN_HISTORY_EVENT, show);
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      window.removeEventListener(OPEN_HISTORY_EVENT, show);
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(SS_HISTORY, historyOpen ? 'open' : 'closed');
+    } catch {
+      /* storage unavailable */
+    }
+  }, [historyOpen]);
 
   useEffect(() => {
     if (!focus) return;
@@ -243,6 +288,19 @@ const PlayChrome: React.FC = () => {
               ))}
             </select>
           </label>
+          {scenario === 'acme' && (
+            <button
+              type="button"
+              className="play-btn play-btn-history"
+              onClick={() => setHistoryOpen((o) => !o)}
+              aria-expanded={historyOpen}
+              aria-controls="play-history"
+              data-testid="play-history-toggle"
+              title="Six weeks of this catalog's history as a tree"
+            >
+              History
+            </button>
+          )}
           {challenges.length > 0 && (
             <button
               type="button"
@@ -266,6 +324,12 @@ const PlayChrome: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {ready && scenario === 'acme' && historyOpen && (
+        <div id="play-history" className="play-history-host">
+          <HistoryTree onClose={() => setHistoryOpen(false)} />
+        </div>
+      )}
 
       {notices.length > 0 && (
         <div className="play-notices" role="status">

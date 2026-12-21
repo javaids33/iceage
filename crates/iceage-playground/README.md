@@ -36,21 +36,52 @@ This is a hard rule of the design.
 | id | Title | What is in it |
 |---|---|---|
 | `starter` | Starter: one table | The product's `POST /api/demo/seed-multibranch`, value for value. It has `raw.orders` and `mart.orders_revenue` v1, a `release_v1_0` tag and an `lts_v1` branch, plus the `v1-lts` compat view and `v2-current` channels with three consumers. PR #1 (v2 `avg_order_value`) is approved and READY. PR #2 is the quarantined hotfix, blocked by `not_null(revenue)`. |
-| `acme` | Acme Corp | Four people, 13 tables from raw to exec, a CFO dashboard on an LTS line, a few days of history and five PRs. |
+| `acme` | Acme Corp | Six people, 13 tables from raw to exec, a CFO dashboard on an LTS line, six weeks of simulated history and twelve PRs. |
 
 ### Acme Corp
 
-**People.** The identity switcher lists these four:
+**People.** All fictional. The identity switcher lists these six; the roles are IceAge's own
+(`Viewer < Engineer < Approver < Admin`):
 
 | Subject | Role | Who |
 |---|---|---|
-| `alice` | Engineer | Alice Moreno, data engineer |
-| `bob` | Approver | Bob Okafor, analytics lead |
+| `alice` | Engineer | Alice Moreno, data engineer, Revenue team |
+| `ken` | Engineer | Ken Adebayo, data engineer, Growth team |
+| `mei` | Engineer | Mei Lindgren, analytics engineer |
+| `bob` | Approver | Bob Okafor, analytics lead; reviews and owns the KPI and revenue tables |
+| `dave` | Admin | Dave Lindqvist, platform engineer, on call |
 | `carol` | Viewer | Carol Diaz, finance analyst; her CFO dashboard reads `finance-v1` |
-| `dave` | Admin | Dave Lindqvist, platform engineer |
+
+**History.** `GET /api/playground/history` returns six weeks of simulated history as events
+(`scheduled_build`, `pr_open`, `pr_update`, `pr_approve`, `pr_merge`, `merge_refused`,
+`self_approval_refused`, `pr_closed`, `revert`, `hold_released`, `lts_cut`, `backport`, `tag`,
+`external_write`), each with who, when, the tables it touched (code version, rows, snapshot),
+check results and the recorded reason. Every event was produced while seeding by calling
+`handle()` as that person, so RBAC, guardrails and the audit log decided each outcome. What the
+visitor does afterwards is appended from the audit log with `live: true`. The playground UI draws
+it as a tree (one lane per branch, time left to right). The story:
+
+- Daily scheduled builds (`cron(0 6 * * ? *)`) rebuild every derived table on `main` from its own
+  signed code. The scheduler skips a table that is on hold or whose latest snapshot has no code
+  (an outside write), and says so in the event's notes.
+- mei cuts the `kpi-v1` LTS channel (Iceberg branch `kpi_lts_v1`) for the board pack before
+  `exec.kpi_daily` v2 adds `aov`. ken's concurrent v1.1 PR goes OUT_OF_DATE when mei's merges;
+  update-branch rebuilds it on the new `main`, the diff now drops `aov`, and bob closes it with a
+  reason. ken reopens it as v2.1.
+- ken's ROAS fix fails `min_rows(1)`; bob's merge is refused and he closes it with a reason; ken
+  fixes it in a new PR, which bob approves after update-branch. alice, not ken, backports the
+  fix to `kpi_lts_v1` (data only, projected to the v1 columns).
+- A Spark job from the Growth team writes `marketing.roas` on `main` directly. IceAge allows it
+  and records it: the snapshot has no code (`UNMANAGED_WRITE`), and the next scheduled build
+  leaves that table alone.
+- bob's self-approval is refused (403, audited); dave approves instead.
+- mei's LTV join change merges and is wrong; dave (on call) reverts `marts.customer_ltv` with a
+  reason (data and code together, table held), and bob releases the hold the next day.
+- alice cuts `lts_v1` for finance, then tags `fy2026_close`.
 
 **Tables and lineage.** Every derived table is signed SQL with quality gates. It is rebuilt on
-`main` after each of three daily raw loads.
+`main` by the daily schedule, after the raw loads. Raw orders, refunds and marketing spend
+keep a rolling seven-day window, so the numbers below are today's.
 
 | Table | Reads | Gates |
 |---|---|---|
@@ -94,15 +125,15 @@ identifiers. The product would refuse the hyphen too.
 - one approval, from an independent approver;
 - branches older than 168 hours are blocked.
 
-**Pull requests:**
+**Pull requests open or merged today** (the earlier ones are in the history):
 
 | # | Branch | Author | State | Why |
 |---|---|---|---|---|
-| 1 | `fix_margin_join` | alice | MERGED yesterday | v1.1.0 subtracts `SUM(p.unit_cost)` instead of `SUM(o.qty * p.unit_cost)`. It passes its gates but is wrong. |
-| 2 | `feat_ltv_v2` | alice | READY | Adds `avg_order_value`; approved by bob. |
-| 3 | `feat_finance_v2` | alice | AWAITING_REVIEW | Breaking: `revenue` becomes `gross_revenue`, `refunds`, `net_revenue`. Held by `schema_change_policy`; `check_weakening` also flags the removed `not_null(revenue)`. |
-| 4 | `fix_refunds_by_day` | alice | CHECKS_FAILING | `SUM(o.amount) - SUM(r.amount)` is NULL on days with no refunds, so `not_null(net_revenue)` fails. |
-| 5 | `chore_roas_gate` | bob | AWAITING_REVIEW | Removes `not_null(roas)`; flagged by `check_weakening`. |
+| 8 | `fix_margin_join` | alice | MERGED yesterday | v1.1.0 subtracts `SUM(p.unit_cost)` instead of `SUM(o.qty * p.unit_cost)`. It passes its gates but is wrong. |
+| 9 | `feat_ltv_v2` | mei | READY | Adds `avg_order_value`; approved by bob. |
+| 10 | `feat_finance_v2` | alice | AWAITING_REVIEW | Breaking: `revenue` becomes `gross_revenue`, `refunds`, `net_revenue`. Held by `schema_change_policy`; `check_weakening` also flags the removed `not_null(revenue)`. |
+| 11 | `fix_refunds_by_day` | alice | CHECKS_FAILING | `SUM(o.amount) - SUM(r.amount)` is NULL on days with no refunds, so `not_null(net_revenue)` fails. |
+| 12 | `chore_roas_gate` | bob | AWAITING_REVIEW | Removes `not_null(roas)`; flagged by `check_weakening`. |
 
 Only gate types the product has are used: `not_null`, `min_rows`, `schema_change_policy`,
 `check_weakening` and independent approval.
@@ -304,7 +335,7 @@ Step 2 needs `wasm-bindgen-cli` at the same version as the `wasm-bindgen` crate 
 ## Build and test
 
 ```sh
-cargo test -p iceage-playground          # native: unit tests plus tests/flow.rs
+cargo test -p iceage-playground          # native: unit tests plus tests/flow.rs and tests/history.rs
 cargo clippy -p iceage-playground --all-targets
 
 # WebAssembly (needs the wasm32-unknown-unknown target and wasm-bindgen-cli 0.2.130,
@@ -325,12 +356,14 @@ These sizes were measured on 2026-12-21 with rustc 1.98.1 and wasm-bindgen 0.2.1
 
 | Build | Raw | gzip -9 | brotli -q 11 |
 |---|---|---|---|
-| `--profile wasm-release`, name sections removed | 5.01 MB | 1.55 MB | 1.07 MB |
+| `--profile wasm-release`, name sections removed | 5.12 MB | 1.58 MB | 1.10 MB |
 | `--release` (default profile), plain `wasm-bindgen` | 10.4 MB | 2.41 MB | 1.50 MB |
 
-The Node smoke test runs end to end in about 0.3–0.6 s. In that time it:
+The Node smoke test runs end to end in about 2.5–3.5 s. Most of that is seeding Acme's six weeks
+of history (about 1–1.3 s per seed on the machine above; the starter scenario takes about
+0.15 s). An Acme state export is about 1.1 MB. In that time it:
 
-- seeds both scenarios;
+- seeds both scenarios and reads the history;
 - opens, refuses, approves and merges a PR;
 - runs all five Acme "Show me" walkthroughs;
 - forks a state export.
