@@ -14,19 +14,23 @@
   preview. The reader opens delete manifests first and data manifests lazily, so a limited preview
   stops early and only the delete files that apply to the data files read are loaded.
 - **Row counts with delete files.** Row counts taken from snapshot summaries (branch summaries, the
-  catalog tree, the health check's row-count anomaly) are now empty (unknown) when the snapshot has
-  delete files, instead of `total-records` minus `total-position-deletes`, which is wrong after
-  compaction leaves dangling position deletes. The row-delta guardrail of PRs, scheduled rebuilds
-  and integration-triggered rebuilds now gets an exact base count (summary, else manifests and
-  position deletes, else `COUNT(*)` on LakeSail); when the rows cannot be counted, the run fails
-  with the reason instead of skipping the guardrail.
+  catalog tree, the health check's row-count anomaly) are now `total-records` only when the summary
+  records `total-delete-files` as 0, and empty (unknown) otherwise, instead of `total-records` minus
+  `total-position-deletes`, which is wrong after compaction leaves dangling position deletes. A
+  summary without delete totals proves nothing: Spark and PyIceberg carry totals forward only when
+  the parent had them, so a merge-on-read delete on top of a snapshot IceAge 0.1.1 wrote has none.
+  The row-delta guardrail of PRs, scheduled rebuilds and integration-triggered rebuilds now gets an
+  exact base count (summary, else manifests and position deletes, else `COUNT(*)` on LakeSail);
+  when the rows cannot be counted, the PR or scheduled run fails with the reason, and an
+  integration skips that downstream view with an alert, instead of skipping the guardrail.
 - **Native writes to partitioned tables wrote no partition values.** The native writer recorded
   spec id 0 and an empty partition tuple, so after a merge PyIceberg (`IndexError`) and LakeSail
   ("Missing Iceberg partition value") failed on partition-filtered reads. It now writes one file
   per partition with the table's default spec id and tuple for `identity`, `year`, `month`, `day`,
   `hour`, `bucket[N]`, `truncate[W]` and `void`, and refuses other transforms, unsupported source
-  types and format v3 tables before changing anything (schema, files or refs) on every write path:
-  PR and scheduled builds, LTS channel backports and integrations. Snapshots that IceAge 0.1.1
+  types, format v1 tables (it writes v2 metadata) and format v3 tables before changing anything
+  (schema, files or refs) on every write path: PR and scheduled builds, LTS channel backports and
+  integrations. Snapshots that IceAge 0.1.1
   already merged onto partitioned tables keep spec id 0 and an empty partition tuple until the
   table's data is rewritten.
 - **Native commits did not assert the branch they replaced.** The native writer committed with no
@@ -35,15 +39,24 @@
 - **Native reads matched Parquet columns by name.** After a rename, or a drop and re-add under the
   same name, IceAge could read the wrong column's values. Columns are now matched by Iceberg field
   id; files without field ids are matched by name only when the schema history has no rename or
-  re-add of that name, and refused otherwise.
+  re-add of that name, and refused otherwise. A value that does not fit the schema's type is an
+  error instead of NULL. Nested columns are read only when their structure in the file matches the
+  schema (refused otherwise), and a missing nested column is a NULL of its type.
+- **Reads of `main` used the last snapshot's schema.** A rename made after `main`'s last snapshot
+  was not seen, and a pass-through PR then put the old name back. `main` is now read with the
+  table's current schema (tags and snapshot ids with their own). Branch writes, and failed writes,
+  restore the table's current schema to what it was before the write instead of resetting it to
+  `main`'s snapshot schema, so a failed PR no longer leaves `main`'s schema changed.
 - **LakeSail-path PRs on tables with delete files failed and leaked their branch.** LakeSail 0.8
   refuses to overwrite a snapshot with delete files; IceAge now writes such snapshots natively.
   Any build that fails after creating its branch now drops that branch, so failed PRs no longer
-  leave `pr_*` branches behind. Only branches the build created are dropped, with a commit that
-  asserts the branch still points at the snapshot the build wrote. A PR never builds on a
-  generated branch name that already exists on a target: a taken `pr_<n>` is skipped (the PR gets
-  the next number), and a taken `try_<sha>` (a second A/B trial of the same bundle) or a branch
-  still there after an update's drop is refused with `409`.
+  leave `pr_*` branches behind. Only snapshots the build wrote are dropped (or, when a LakeSail
+  write failed after LakeSail created the branch, the snapshot it branched from), with a commit
+  that asserts the branch still points at that snapshot; a failed native write drops nothing. PR
+  numbers are reserved before the build, so concurrent opens get different numbers. A PR never
+  builds on a generated branch name that already exists on a target: a taken `pr_<n>` is skipped
+  (the PR gets the next number), and a taken `try_<sha>` (a second A/B trial of the same bundle) or
+  a branch still there after an update's drop is refused with `409`.
 
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
