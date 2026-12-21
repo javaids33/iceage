@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="assets/iceage-logo.svg" alt="IceAge — Executable Iceberg Git & CI/CD Platform" width="320" />
+  <img src="assets/iceage-logo.svg" alt="IceAge: code-aware change control for Apache Iceberg" width="320" />
 </p>
 
 # IceAge (`iceage`)
 
-**Commit history, branches, data pull requests, CI checks, LTS releases and rollbacks for Apache Iceberg™ tables, in one Rust binary with a web UI.**
+**Code-aware change control for Apache Iceberg™ tables: every change goes on a branch and through checks before it reaches main, is tied to the code and input snapshots that built it, and undone together with that code. One Rust binary with a web UI.**
 
 ## Why IceAge exists
 
-IceAge is an open-source bid to become the git manager for Apache Iceberg: the place where Iceberg tables get commit history, branches, pull requests, CI, releases and rollbacks, the way code has them in git.
+IceAge is open-source change control for Apache Iceberg tables that knows about code: each change runs on its own Iceberg branch, passes its checks (and, if you require it, someone else's approval) before it reaches main, and records the signed code and input snapshots that produced it, so it can be reproduced or undone together with that code.
 
 It is an independent project. It is not part of, or endorsed by, the Apache Software Foundation or the Apache Iceberg project. Fixes found along the way go upstream: [apache/iceberg-python#4936](https://github.com/apache/iceberg-python/pull/4936) and [lakehq/sail#3374](https://github.com/lakehq/sail/pull/3374) are merged, and [apache/iceberg#19609](https://github.com/apache/iceberg/pull/19609) is in review. Any shared convention IceAge relies on, such as a standard blob type for a table's code, will be proposed on the Iceberg dev list rather than assumed.
 

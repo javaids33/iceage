@@ -3,28 +3,28 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>IceAge: commit history for data engineers</title>
-  <meta name="description" content="IceAge is an open-source server around your Apache Iceberg tables. Branches, data pull requests, quality gates, scheduled jobs, LTS release channels and an audit log, in one Rust binary.">
+  <title>IceAge: code-aware change control for Apache Iceberg™</title>
+  <meta name="description" content="IceAge is an open-source server for Apache Iceberg tables. Every change is reviewed before it lands, tied to the code and inputs that built it, and undone together with that code. It runs on the catalog you already have, in one Rust binary.">
   <meta name="theme-color" content="#0b2545">
   <link rel="canonical" href="https://iceage-git.pages.dev/">
   <meta property="og:site_name" content="IceAge">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://iceage-git.pages.dev/">
-  <meta property="og:title" content="IceAge: commit history for data engineers">
-  <meta property="og:description" content="Branches, data pull requests, CI, jobs and LTS releases for Apache Iceberg tables. One open-source Rust binary.">
+  <meta property="og:title" content="IceAge: code-aware change control for Apache Iceberg™">
+  <meta property="og:description" content="Review every change to an Apache Iceberg table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
   <meta property="og:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
   <meta property="og:image:width" content="2880">
   <meta property="og:image:height" content="1800">
   <meta property="og:image:alt" content="IceAge Mission Control showing catalogs, pull requests, runs and alerts.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="IceAge: commit history for data engineers">
-  <meta name="twitter:description" content="Branches, data pull requests, CI, jobs and LTS releases for Apache Iceberg tables. One open-source Rust binary.">
+  <meta name="twitter:title" content="IceAge: code-aware change control for Apache Iceberg™">
+  <meta name="twitter:description" content="Review every change to an Apache Iceberg table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
   <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
-  <script src="js/theme.js?v=20261221-11"></script>
-  <link rel="stylesheet" href="css/site.css?v=20261221-11">
-  <script src="js/site.js?v=20261221-11" defer></script>
+  <script src="js/theme.js?v=20261221-12"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-12">
+  <script src="js/site.js?v=20261221-12" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -53,6 +53,7 @@
         <li><a href="#only">What it adds</a></li>
         <li><a href="#demo">Demo</a></li>
         <li><a href="#integrations">Integrations</a></li>
+        <li><a href="#compare">Compare</a></li>
         <li><a href="#adopt">Adopt</a></li>
         <li><a href="#pull-requests">Pull requests</a></li>
         <li><a href="#quickstart">Quickstart</a></li>
@@ -75,9 +76,9 @@
 <section class="hero" id="top" aria-labelledby="hero-title">
   <canvas class="hero__snow" aria-hidden="true"></canvas>
   <div class="hero__copy wrap">
-    <p class="hero__kicker"><span class="hero__kicker-gem" aria-hidden="true"></span>The open-source bid to become the git manager for Apache Iceberg™</p>
-    <h1 id="hero-title" class="hero__title">Commit history, for data engineers.</h1>
-    <p class="hero__lede">Software teams have had a log of every change, pull requests, CI, release lines and one-command rollbacks for decades. IceAge gives your Iceberg tables the same workflow, in one server you run yourself.</p>
+    <p class="hero__kicker"><span class="hero__kicker-gem" aria-hidden="true"></span>Open source, for Apache Iceberg™ tables. By a data engineer, for data engineers.</p>
+    <h1 id="hero-title" class="hero__title">Tables that remember the code that made them.</h1>
+    <p class="hero__lede">Every change to a table is reviewed before it lands, tied to the exact code and input snapshots that built it, and undone together with that code if it turns out wrong. IceAge runs on the Iceberg catalog you already have, so your engines keep working the way they do today.</p>
     <div class="hero__actions">
       <a class="btn btn--ice" href="demo/">Watch the guided demo</a>
       <a class="btn btn--glass" href="play/?scenario=acme">Open the playground</a>
@@ -315,7 +316,7 @@
             <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="22,37 16,43 22,49"/><polyline points="42,37 48,43 42,49"/><line x1="35" y1="34" x2="29" y2="52"/></g>
           </svg>
           <h3>Tables that carry their own code</h3>
-          <p>Every snapshot holds the Ed25519-signed code that built it, inside open Iceberg metadata (a Puffin file). Roll back and you restore the data and the code together. Any snapshot can be verified and rebuilt without a vendor service.</p>
+          <p>Every snapshot IceAge writes holds the Ed25519-signed code that built it, inside open Iceberg metadata (a Puffin file). Roll back and you restore the data and the code together. Any snapshot can be verified and rebuilt without a vendor service.</p>
           <p class="crystal__proof"><code>iceage revert mart.orders_revenue --snapshot &lt;id&gt;</code></p>
         </div>
       </li>
@@ -363,50 +364,7 @@
       </li>
     </ul>
 
-    <div class="compare">
-      <h3 id="compare-title" class="compare__title">How it compares</h3>
-      <div class="compare__scroll" role="region" aria-labelledby="compare-title" tabindex="0">
-        <table class="compare__table">
-          <thead>
-            <tr>
-              <th scope="col"><span class="visually-hidden">Capability</span></th>
-              <th scope="col" class="is-us">IceAge</th>
-              <th scope="col">lakeFS</th>
-              <th scope="col">Project Nessie</th>
-              <th scope="col">dbt</th>
-              <th scope="col">SQLMesh</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th scope="row">Branches and merges for tables</th>
-              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--partial">Partial</span><small>virtual environments as views</small></td>
-            </tr>
-            <tr>
-              <th scope="row">Data diff on a pull request</th>
-              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--partial">Partial</span><small>via hooks</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--partial">Partial</span><small>with Datafold or similar</small></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>table_diff</small></td>
-            </tr>
-            <tr>
-              <th scope="row">Versioned releases kept alive for old consumers</th>
-              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>LTS channels and consumer roster</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--partial">Partial</span><small>model versions for dbt refs</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td>
-            </tr>
-            <tr>
-              <th scope="row">Runs the transformation jobs</th>
-              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>5 runtimes</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>SQL and Python</small></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>SQL and Python</small></td>
-            </tr>
-            <tr>
-              <th scope="row">Signed code stored inside the table</th>
-              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td>
-            </tr>
-            <tr>
-              <th scope="row">Rollback restores data and code together</th>
-              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="compare__note">Based on each project's public documentation, December 2026. Each of these is a good tool, and some do things IceAge doesn't. Spotted a mistake? <a href="https://github.com/javaids33/iceage/issues">Open an issue</a>. Sources: <a href="https://docs.lakefs.io/understand/use_cases/cicd_for_data/">lakeFS CI/CD for data</a>, <a href="https://iceberg.apache.org/docs/1.9.0/nessie/">Iceberg with Nessie</a>, <a href="https://docs.getdbt.com/docs/mesh/govern/model-versions">dbt model versions</a>, <a href="https://sqlmesh.readthedocs.io/en/latest/guides/tablediff/">SQLMesh table diff</a>.</p>
-    </div>
+    <p class="only__more"><a href="#compare">How this compares with lakeFS, Project Nessie and Iceberg on its own, including where they are stronger →</a></p>
   </div>
 </section>
 
@@ -860,6 +818,49 @@ VERSION AS OF
   </div>
 </section>
 
+<!-- HONEST COMPARISON -->
+<section class="section section--rime compare" id="compare" aria-labelledby="compare-title">
+  <div class="wrap">
+    <h2 id="compare-title">How IceAge compares</h2>
+    <p class="compare__lede">Branching and merging data isn't new. lakeFS and Project Nessie have done it for years, and Iceberg has per-table branches built in. Here is where IceAge is different, and where the others are stronger today.</p>
+
+    <div class="compare__scroll" role="region" aria-label="Comparison of IceAge, lakeFS, Project Nessie and Iceberg on its own" tabindex="0">
+      <table class="compare__table">
+        <caption class="visually-hidden">IceAge compared with lakeFS, Project Nessie and Apache Iceberg on its own</caption>
+        <thead>
+          <tr><th scope="col"></th><th scope="col">IceAge</th><th scope="col">lakeFS</th><th scope="col">Project Nessie</th><th scope="col">Iceberg on its own</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Where branches live</th><td>Iceberg's own per-table branches, in the catalog you already run</td><td>lakeFS repositories over your object storage; for Iceberg, the lakeFS Iceberg REST catalog</td><td>Nessie, which becomes your catalog</td><td>Per-table branches and tags</td></tr>
+          <tr><th scope="row">New layer to adopt</th><td>None: it sits beside your catalog</td><td>lakeFS in front of your bucket, or as your catalog</td><td>Nessie as your catalog</td><td>None</td></tr>
+          <tr><th scope="row">One commit across several tables</th><td>No: each table merges on its own</td><td>Yes</td><td>Yes</td><td>No</td></tr>
+          <tr><th scope="row">Keeps the code and inputs that built each snapshot</th><td>Yes: a signed bundle in a Puffin file, plus the pinned input snapshots</td><td>Not built in: code lives in your git repo and scheduler</td><td>Not built in</td><td>Not built in</td></tr>
+          <tr><th scope="row">Runs and schedules the builds</th><td>Yes: scheduled and pull request builds</td><td>No: use your orchestrator; hooks run on commit and merge</td><td>No</td><td>No</td></tr>
+          <tr><th scope="row">Review before merge</th><td>Pull requests with code, schema and row diffs, quality gates, and a second approver</td><td>Pull requests and pre-merge hooks</td><td>Not built in</td><td>Not built in</td></tr>
+          <tr><th scope="row">Undo</th><td>Revert the rows and the code together</td><td>Revert a commit</td><td>Move a branch back to an earlier commit</td><td>Roll a table back to an earlier snapshot</td></tr>
+          <tr><th scope="row">Readers still on an old version</th><td>LTS release channels, a consumer roster and sunset dates</td><td>Not built in</td><td>Not built in</td><td>Not built in</td></tr>
+          <tr><th scope="row">Formats</th><td>Iceberg only</td><td>Any files, plus Iceberg and other table formats</td><td>Iceberg tables and views</td><td>Iceberg</td></tr>
+          <tr><th scope="row">Maturity</th><td>Early: v0.1, one instance, built in public</td><td>Years in production, company-backed</td><td>Years in production, community-maintained</td><td>Apache project</td></tr>
+          <tr><th scope="row">Licence</th><td>Apache-2.0</td><td>Apache-2.0 core; the Iceberg REST catalog is in lakeFS Enterprise</td><td>Apache-2.0</td><td>Apache-2.0</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="compare__pick">
+      <div>
+        <h3>Pick lakeFS or Nessie if</h3>
+        <p>you need one atomic commit across many tables, versioning for files that aren't Iceberg, or a system with years in production today.</p>
+      </div>
+      <div>
+        <h3>Pick IceAge if</h3>
+        <p>you want review and undo on the catalog you already run, without moving your data behind a new layer, and you want every table to keep the code that built it.</p>
+      </div>
+    </div>
+    <p class="compare__also"><b>And dbt or SQLMesh?</b> They run transformations, and IceAge can sit next to them rather than replace them. dbt has <a href="https://docs.getdbt.com/docs/mesh/govern/model-versions">model versions</a> for refs inside a dbt project, and SQLMesh has virtual environments and a <a href="https://sqlmesh.readthedocs.io/en/latest/guides/tablediff/">table diff</a>. Neither keeps the code inside the Iceberg table or reverts data and code together.</p>
+    <p class="compare__note">Checked against their public documentation in December 2026: <a href="https://docs.lakefs.io/integrations/iceberg/">lakeFS and Iceberg</a>, <a href="https://docs.lakefs.io/guides/pull-requests/">lakeFS pull requests</a>, <a href="https://projectnessie.org/guides/introduction/">Project Nessie</a>. If we got something wrong, <a href="https://github.com/javaids33/iceage/issues">open an issue</a> and we'll fix it.</p>
+  </div>
+</section>
+
 <!-- FEATURES -->
 <div id="features" class="features">
 
@@ -935,7 +936,7 @@ VERSION AS OF 'release_v1_0';</code></pre>
         </dl>
         <p class="proof">In the companion <a href="https://github.com/javaids33/lakesail-whitepaper-demo">whitepaper demo</a>, the same transform written in SQL, Rust-WASM, Python, Node.js and Bash ran on five Iceberg branches with 0 row differences (<code>EXCEPT ALL</code>).</p>
         <h3 class="runs__sub">Where it runs today</h3>
-        <p>One container, as in the Docker Compose quickstart. Its scheduler runs cron builds for tables and materialized-view style tables inside the server, with a leader lease that guards against a second scheduler started by accident. v0.1 supports a single instance; running more than one is not supported yet. Kubernetes is <a href="#roadmap">on the roadmap</a>.</p>
+        <p>One container, as in the Docker Compose quickstart. Its scheduler runs each table's code on a cron schedule, or when an input table changes, inside the server, with a leader lease that guards against a second scheduler started by accident. v0.1 supports a single instance; running more than one is not supported yet. Kubernetes is <a href="#roadmap">on the roadmap</a>.</p>
       </div>
       <div class="feature__media">
         <figure class="frame">
@@ -950,7 +951,8 @@ VERSION AS OF 'release_v1_0';</code></pre>
     <div class="wrap feature__grid">
       <div class="feature__text">
         <h2 id="f-lts">Ship v2 without breaking v1 dashboards</h2>
-        <p>Release channels work like software release lines. <code>v2-current</code> follows <code>main</code>. <code>v1-lts</code> is a view over the same fresh data, limited to the columns v1 promised, so the dashboards that cannot migrate yet keep working and nobody has to edit them.</p>
+        <p>Software ships a long-term-support (LTS) version next to the current one, so people who can't upgrade yet aren't broken. A <b>release channel</b> does the same for a table. <code>v2-current</code> follows <code>main</code>. <code>v1-lts</code> is a view over the same fresh data, limited to the columns v1 promised, so the dashboards that cannot migrate yet keep working and nobody has to edit them. A <b>backport</b> refreshes the LTS line with new rows, but only in the old shape.</p>
+        <p>The <b>consumer roster</b> is the list of who reads each channel, such as a dashboard or a dbt model, and where each one is: still on LTS, reading both, migrated, or waived. Each channel has a tier (LTS, current, canary, deprecated or retired), a sunset date, and a sunset policy: warn only, stop new readers from registering, or, after the date, refuse the registered readers' check-ins so the owners hear about it. IceAge can't stop a query that goes straight to the catalog.</p>
         <div class="roster" role="region" aria-label="Who still reads v1-lts" tabindex="0">
           <table>
             <caption>Who still reads <code>v1-lts</code> (sunset 2027-06-01)</caption>
@@ -1230,7 +1232,7 @@ VERSION AS OF 'release_v1_0';</code></pre>
       <dt>IceAge container, one instance</dt><dd>API and web UI on port 18095, the scheduler, PR rules with the audit chain and lineage, a Wasmtime sandbox, state.db in SQLite and a local volume for keys, plugins and the git cache.</dd>
       <dt>Iceberg REST catalog</dt><dd>IceAge reads history, creates PR branches, fast-forwards main on merge and reverts through it. It stores data in MinIO or S3-compatible object storage.</dd>
       <dt>LakeSail (Spark Connect), optional</dt><dd>Used for SQL transforms, SQL gates and SQL preview. Without it, IceAge writes data files and commits through the catalog's REST API itself; that path was tested on Cloudflare Basin.</dd>
-      <dt>Your engines, unchanged</dt><dd>Spark, Trino, Flink, PyIceberg and BI tools read the catalog directly. IceAge is not in the read path.</dd>
+      <dt>Your engines, unchanged</dt><dd>Spark, Trino, Flink, PyIceberg and BI tools read the catalog directly. IceAge is not in the read path. Tested so far with PyIceberg 0.12 and Spark Connect via LakeSail 0.8.0; JVM Spark, Trino and Flink are not tested yet.</dd>
       <dt>Optional connections</dt><dd>A Docker daemon for a container sandbox, a git server, sources such as Postgres, MySQL and HTTP APIs, and webhooks.</dd>
     </dl>
 
@@ -1346,7 +1348,7 @@ docker compose -f docker-compose.quickstart.yml exec iceage \
   <div class="wrap footer__inner">
     <div class="footer__brand">
       <img src="assets/iceage-logo.svg" alt="IceAge" width="168" height="38" loading="lazy">
-      <p>Commit history for data engineers. Open source under the Apache License 2.0.</p>
+      <p>Code-aware change control for Apache Iceberg™ tables. Open source under the Apache License 2.0.</p>
     </div>
     <ul class="footer__links">
       <li><a href="https://github.com/javaids33/iceage">GitHub</a></li>
