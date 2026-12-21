@@ -6,7 +6,10 @@ materialized views?" (short answer: no, and IceAge has no real materialized view
 
 - Section 2 is read from the code at commit `66e6e2c` (v0.1.1+), with file and line references.
 - Section 3 is **measured**: a live run on 2026-12-21, 19:36–20:00 UTC.
-- Sections 4 and 5 are bugs and gaps found by reading and running.
+- Sections 4 and 5 are bugs and gaps found by reading and running. Section 4 now has a **Status**
+  column for branch `fix/scheduler-safety`, which fixes B1–B4, B7, B8, B10 and B13 and part of B9.
+- Section 3.14 is **measured**: the same kind of live run repeated on that branch on 2026-12-21,
+  21:14–21:30 UTC. Sections 1 to 3.13 still describe `66e6e2c`, before the fixes.
 - Sections 6 and 7 are **ideas only**: nothing there is built.
 
 ## 1. Short answer
@@ -34,7 +37,7 @@ Iceberg tables rebuilt by IceAge. IceAge does not create, read or refresh Iceber
 materialized views, and it ignores view properties (section 6).
 
 **Things people may expect to be scheduled but are not:** auto-backports to LTS channels (the flag
-is stored and never read), table maintenance (no snapshot expiry, compaction or orphan cleanup),
+is stored and never read at `66e6e2c`; `fix/scheduler-safety` makes it run, see B1), table maintenance (no snapshot expiry, compaction or orphan cleanup),
 branch expiry (old branches raise an alert but are never dropped), consumer staleness, git polling,
 plugin hooks on a timer, cron in workflow YAML, and retention of IceAge's own tables.
 
@@ -54,7 +57,7 @@ Verdict key: **works** (ran it, did what it says), **partly** (runs, with the pr
 | 7 | Asset health scoring | every tick, every table, view and integration | in process; reads up to 10 000 rows per gated table (`health.rs:410-415`) | one `asset_health_snapshots` row per asset per tick, never pruned (`health.rs:106`, `db.rs:2017-2031`); alerts | alerts deduplicated against OPEN alerts (`alerts.rs:179-196`) | — | Asset Health tab, `/api/asset-health` | `health.rs:1278`, `1506` | **partly** |
 | 8 | Branch age | part of 7: any non-`main` ref older than `max_branch_age_hours` (`health.rs:449-489`) | in process | alert + score only | — | — | health issues | `health.rs:1278` | **alert only**; nothing is ever dropped |
 | 9 | Table maintenance (expire snapshots, compaction, orphan files) | — | — | — | health says "snapshot expiration/compaction recommended" when >25 snapshots (`health.rs:493-505`) | — | health issue | — | **no** |
-| 10 | Auto-backport to LTS channels | none. `auto_backport` is stored (`channels.rs:73`, `377`; `db.rs:781`) and never read | — | — | — | — | UI shows "auto-backport on" (`web/src/pages/ReleaseChannelsTab.tsx:436-437`) | backport tests call it by hand (`channels.rs:1302`, `1400`) | **no** (manual backport works) |
+| 10 | Auto-backport to LTS channels | none. `auto_backport` is stored (`channels.rs:73`, `377`; `db.rs:781`) and never read | — | — | — | — | UI shows "auto-backport on" (`web/src/pages/ReleaseChannelsTab.tsx:436-437`) | backport tests call it by hand (`channels.rs:1302`, `1400`) | **no** (manual backport works). Fixed on `fix/scheduler-safety` (B1) |
 | 11 | LTS compatibility view refresh | only inside a manual backport (`channels.rs:745-764`) | in process; REST `create_view` | Iceberg view | backport row `FAILED` | — | channel detail, backports list | `channels.rs:1213` | **manual only** |
 | 12 | Migration sunset alerts | every tick (`background.rs:224-230`) | in process | alerts | — | — | alerts | `migrations.rs:545-581` | **works**; the warning title contains the days left, so it re-alerts daily by design (`migrations.rs:345-348`) |
 | 13 | Release-channel sunset | computed when a channel is read (`channels.rs:246-270`) | — | — | `sunset_policy` is not enforced | — | channel detail | — | **no** background job |
@@ -231,27 +234,83 @@ Postgres, MySQL and HTTP connectors (only object store); `sql` bundles and Spark
 `docker` sandbox mode; webhooks that succeed; two IceAge instances sharing one `state.db`;
 migration sunsets; Kubernetes.
 
-## 4. Bugs (with suggested fixes, not applied)
+### 3.14 Re-run on `fix/scheduler-safety` (measured)
 
-| # | Bug | Where | Seen live | Suggested fix |
-|---|---|---|---|---|
-| B1 | `auto_backport` is never read; UI and `DEPLOYMENT.md` ("Scheduler (cron, auto-backports)") and the pause hint ("auto-backports will not run") say it runs | `channels.rs:73`, `377`; `docs/DEPLOYMENT.md:26`; `web/src/utils/humanQueue.ts:177` | yes (3.10) | after each successful fast-forward in the scheduler, integrations and PR merge, call `backport_to_lts` for `auto_backport` LTS channels of that table; or remove the flag and fix the wording |
-| B2 | Downstream rebuild leaves `integ_*` branches when the build, a workflow, the fast-forward or a post-merge rule fails (all `?`) | `integrations.rs:583-606`, `632-636`, `649-652`, `665-679` | yes (13 branches) | drop the branch on every exit path, as the scheduler does (`scheduler.rs:283-285`) |
-| B3 | A downstream failure marks the whole sync `FAILED` with `rows_ingested=0`, `snapshot_id=None` and leaves `last_run_at` unchanged, although the ingest already committed to `main`; a scheduled sync then re-runs every tick | `integrations.rs:366-401`, `446` | yes (3.4, 3.5) | record ingest and downstream separately (`ingest_status`, `downstream_errors`), set `last_run_at` once the ingest commits, and alert per failed dependent |
-| B4 | Failures re-fire every tick, with no backoff, and the scheduler and integration alerts use `emit` (no dedup) | `scheduler.rs:275-297`, `286`; `integrations.rs:386` | yes (11 + 12 alerts in 3.5 min) | store `failures`, `next_attempt_at` per table/integration (exponential backoff, cap); use `emit_and_deliver_dedup`; resolve the alert on the next success |
-| B5 | Health judges freshness by `main`'s snapshot time, but an unchanged scheduled run does not move `main` | `health.rs:371-381` vs `scheduler.rs:180-187` | yes (3.11) | use `max(main snapshot time, kv marker checked_at_ms)` as health does for the scheduler |
-| B6 | Every scheduled run writes a snapshot (and Parquet + Puffin) before it knows whether it will commit; failed and unchanged runs leave the snapshot in table metadata forever, and IceAge has no expiry | `runner.rs:300-327`; `scheduler.rs:376-391` | yes (`flaky` 46 snapshots, `steady` 3 for 1 commit) | compare output with `main` before writing for the unchanged case; add `remove-snapshots` for snapshots IceAge created on dropped `sched_*`/`integ_*` branches |
-| B7 | A refused fast-forward is not alerted and not logged (the tick log lists only successes) | `scheduler.rs:393-404`; `background.rs:149-167` | yes (3.6) | alert "scheduled result discarded: main moved"; log `report.errors` at `warn` |
-| B8 | Concurrent writes to one table fail with `sequence number … older than last sequence number` and are not retried | `iceberg.rs:1460-1618` (no requirement, `1598`) | yes (3.6) | per-table mutex in the process; retry the commit by reloading metadata and recomputing the sequence number; add `assert-ref-snapshot-id` for writes to `main` |
-| B9 | Integrations write `main` directly: no branch, gates or hold check; the commit asserts nothing, so it can overwrite a concurrent commit | `integrations.rs:452-502`; `iceberg.rs:1598` | partly (no gate on `raw_orders`) | write to a branch, run integration-level checks, honour `table-code.hold`, fast-forward with assertion |
-| B10 | Post-merge auto-rollback sets `main` without asserting it is still the merged snapshot, so it can discard a write that landed in between | `hooks.rs:345-351`; `iceberg.rs:877-901` | no | add `assert-ref-snapshot-id = head` to the rollback commit |
-| B11 | `manifest.triggers` (`on_input_change`, `on_cron`, `workflows`) is parsed and ignored | `bundle.rs:98-105` | — | honour it in `scheduler.rs:149-199`, or reject it in `Manifest::validate` |
-| B12 | `on: schedule` workflows run for every scheduled build of every table and their result is ignored; a cron under `on.schedule` is silently dropped | `scheduler.rs:300-329`; `workflows.rs:75-98` | — | filter by target; fail the run when a required workflow fails; reject or implement `on.schedule.cron` |
-| B13 | Killing the server leaves the transform subprocess running and its temp folder (with input rows) on disk | `polyglot.rs` (host and container modes) | yes (3.9) | kill-on-drop for the child, clean temp folders at start-up, `--rm` plus a run label for containers |
-| B14 | Fencing token is stored but never checked on writes | `state.rs:147-155` | — | pass the token into commits (snapshot summary `iceage.fencing-token`) and refuse when the lease moved, or document that the lease is advisory |
-| B15 | Object-store sync re-reads every file under the prefix on every run; with `append` the same rows are added again | `integrations.rs:794-831`, `480-496` | not run | keep a per-integration set of ingested object keys/ETags |
+Same machine, a separate `apache/iceberg-rest-fixture` container used only for this run, the
+existing MinIO, IceAge on `127.0.0.1:18160` with `--bg-interval 15`, namespace `schedfix_demo`,
+Python in dev mode. Tables: `flag` (HTTP integration, every minute, triggers downstream), `flaky`
+(reads `flag`; its `not_null(v)` gate fails while `flag = 1`), `slow` (sleeps 20 s, every
+minute), and an integration `deadsrc` whose URL refuses connections. Times are UTC.
+
+- **Sync whose downstream rebuild fails (B3, B2).** With `flag = 1`, the 21:16:39 sync is recorded
+  `SUCCEEDED` with its snapshot, `downstream_status: FAILED` and the error
+  `schedfix_demo.flaky: Quality gate failed: ["not_null(v)"]`. `last_run_at` moved on every run
+  (21:17:03, 21:18:03, …), so the sync ran once a minute, not every tick. Next syncs record
+  `downstream_status: SKIPPED` while `flaky` waits out its backoff. `flaky` had no `integ_*` ref
+  afterwards.
+- **Backoff and one alert per streak (B4).** `flaky` failed at 21:16:43, 21:17:51 and 21:19:58
+  (gaps of 1 then 2 minutes; the next attempt was set for 21:23:58, 4 minutes on). One alert,
+  "Scheduled refresh failed on schedfix_demo.flaky", for all three. After `flag` went back to 0 the
+  21:24:01 rebuild succeeded, raised one "Scheduled refresh recovered … following 3 failed
+  attempt(s)" alert and resolved the failure alert. `GET /api/scheduler/runs` showed the streak
+  (`failures`, `next_attempt_at`, `last_error`) while it lasted and `null` after. The dead
+  integration ran at 21:20:03, 21:21:39 and 21:23:44 instead of every minute, with one
+  "Integration 'deadsrc' failed" alert (health scoring raised its own separate "health critical"
+  alert, as before).
+- **Fast-forward refused because `main` moved (B7).** A script moved `main` of `slow` at 21:18:34
+  while its 20 s transform ran. At 21:18:35 the run was recorded `SKIPPED_MAIN_MOVED`, logged at
+  `warn` (`main_moved=["schedfix_demo.slow"]`) and alerted once; the next tick (21:19:04) built
+  and committed on top of the new `main`, and the alert was resolved.
+- **Revert when `main` moved (B10).** A `pre-rollback` hook moved `main` of `flaky` during
+  `iceage revert`. Both the local CLI and `POST …/revert` refused with
+  `rollback refused: main on schedfix_demo.flaky moved since the rollback was planned (expected
+  snapshot …, main is now …); nothing was changed`; the API returned 409 and wrote audit event
+  `table.revert` / `REFUSED` / 409. `main` stayed where the other writer put it. (The local CLI
+  writes no audit events at all, refused or not; that is unchanged.)
+- **Revert default target.** After PR #3 was merged on `flaky` and two runs landed on top,
+  `iceage revert schedfix_demo.flaky --dry-run` printed "snapshot 3563856854587034121 is main as it
+  was just before PR #3 ("flaky v1.1.0") was merged at 21:21:20…; restoring it undoes the PR and
+  the 2 commit(s) made on top of it since", which matched the snapshot chain. The real revert
+  (through the API) printed the same reason and the hold note; `POST …/hold {"hold": false}`
+  cleared the hold. With only the PR that created the table left, the default was refused: "PR #1
+  created schedfix_demo.flaky, so there is no pre-merge snapshot to restore; pass --snapshot".
+- **Bundle that reads its own target.** `iceage pr open` with `inputs.me = schedfix_demo.flaky`
+  on a bundle writing `schedfix_demo.flaky` was refused: "input "me" reads schedfix_demo.flaky,
+  which this bundle writes: a bundle cannot read its own target …".
+- **Hard kill (B13, Windows).** `Stop-Process -Force` on the server while `slow`'s transform ran:
+  the Python child (its own pid) was gone 2 s later. The staging folder stayed; start-up removes
+  such folders only once they are older than twice the transform timeout (at least 10 minutes),
+  so the immediate restart logged `stale_exec_dirs_removed=0`.
+
+Not re-run live: B1 auto-backport and B8 retries (unit tests only), and Linux/macOS hard kill.
+
+## 4. Bugs (with suggested fixes; status on `fix/scheduler-safety`)
+
+| # | Bug | Where | Seen live | Suggested fix | Status |
+|---|---|---|---|---|---|
+| B1 | `auto_backport` is never read; UI and `DEPLOYMENT.md` ("Scheduler (cron, auto-backports)") and the pause hint ("auto-backports will not run") say it runs | `channels.rs:73`, `377`; `docs/DEPLOYMENT.md:26`; `web/src/utils/humanQueue.ts:177` | yes (3.10) | after each successful fast-forward in the scheduler, integrations and PR merge, call `backport_to_lts` for `auto_backport` LTS channels of that table; or remove the flag and fix the wording | Fixed: after a scheduled run, an integration rebuild or a PR merge, LTS channels with `auto_backport` whose CURRENT channel has that table are backported, with the same backoff/alerts as builds. Test `auto_backport_runs_after_a_merge_for_flagged_channels_only`; not run live |
+| B2 | Downstream rebuild leaves `integ_*` branches when the build, a workflow, the fast-forward or a post-merge rule fails (all `?`) | `integrations.rs:583-606`, `632-636`, `649-652`, `665-679` | yes (13 branches) | drop the branch on every exit path, as the scheduler does (`scheduler.rs:283-285`) | Fixed: the branch is dropped on every exit. Test `downstream_failure_keeps_ingest_record_drops_branch_and_backs_off`; live 3.14 |
+| B3 | A downstream failure marks the whole sync `FAILED` with `rows_ingested=0`, `snapshot_id=None` and leaves `last_run_at` unchanged, although the ingest already committed to `main`; a scheduled sync then re-runs every tick | `integrations.rs:366-401`, `446` | yes (3.4, 3.5) | record ingest and downstream separately (`ingest_status`, `downstream_errors`), set `last_run_at` once the ingest commits, and alert per failed dependent | Fixed: `downstream_status` / `downstream_errors` recorded separately; `last_run_at` set once the ingest commits. Same test; live 3.14 |
+| B4 | Failures re-fire every tick, with no backoff, and the scheduler and integration alerts use `emit` (no dedup) | `scheduler.rs:275-297`, `286`; `integrations.rs:386` | yes (11 + 12 alerts in 3.5 min) | store `failures`, `next_attempt_at` per table/integration (exponential backoff, cap); use `emit_and_deliver_dedup`; resolve the alert on the next success | Fixed: per-job streak in `kv_state` (`jobfail:<job>`), backoff 1 min doubling to 1 h, one alert per streak and one recovery alert; survives restart. Tests `backoff_doubles_from_one_minute_and_caps_at_an_hour`, `one_alert_per_streak_backoff_survives_reopen_and_recovery_alerts_once`, `failing_build_backs_off_alerts_once_and_recovers`; live 3.14 |
+| B5 | Health judges freshness by `main`'s snapshot time, but an unchanged scheduled run does not move `main` | `health.rs:371-381` vs `scheduler.rs:180-187` | yes (3.11) | use `max(main snapshot time, kv marker checked_at_ms)` as health does for the scheduler | Not fixed |
+| B6 | Every scheduled run writes a snapshot (and Parquet + Puffin) before it knows whether it will commit; failed and unchanged runs leave the snapshot in table metadata forever, and IceAge has no expiry | `runner.rs:300-327`; `scheduler.rs:376-391` | yes (`flaky` 46 snapshots, `steady` 3 for 1 commit) | compare output with `main` before writing for the unchanged case; add `remove-snapshots` for snapshots IceAge created on dropped `sched_*`/`integ_*` branches | Not fixed |
+| B7 | A refused fast-forward is not alerted and not logged (the tick log lists only successes) | `scheduler.rs:393-404`; `background.rs:149-167` | yes (3.6) | alert "scheduled result discarded: main moved"; log `report.errors` at `warn` | Fixed: run recorded `SKIPPED_MAIN_MOVED` (`GET /api/scheduler/runs`), one alert, `warn` log, retried next tick without backoff. Test `refused_fast_forward_is_recorded_and_alerted`; live 3.14 |
+| B8 | Concurrent writes to one table fail with `sequence number … older than last sequence number` and are not retried | `iceberg.rs:1460-1618` (no requirement, `1598`) | yes (3.6) | per-table mutex in the process; retry the commit by reloading metadata and recomputing the sequence number; add `assert-ref-snapshot-id` for writes to `main` | Fixed within one process: snapshot commits assert the ref and retry 3 times with jitter; per-table lock shared by scheduler (skips busy tables), PR build/merge and integration rebuilds. Tests `snapshot_write_retries_after_sequence_number_conflict`, `busy_table_is_skipped_until_the_lock_is_free`; not reproduced live. Two processes still rely on the assertion only |
+| B9 | Integrations write `main` directly: no branch, gates or hold check; the commit asserts nothing, so it can overwrite a concurrent commit | `integrations.rs:452-502`; `iceberg.rs:1598` | partly (no gate on `raw_orders`) | write to a branch, run integration-level checks, honour `table-code.hold`, fast-forward with assertion | Partly: appends assert `main` and retry; still no branch, gates or hold check |
+| B10 | Post-merge auto-rollback sets `main` without asserting it is still the merged snapshot, so it can discard a write that landed in between | `hooks.rs:345-351`; `iceberg.rs:877-901` | no | add `assert-ref-snapshot-id = head` to the rollback commit | Fixed: post-merge rollback and revert assert `main`; refusal is a 409 with an audit event. Tests `rollback_with_stale_main_is_refused`, `auto_rollback_is_refused_when_main_moved_after_the_merge`; live 3.14 |
+| B11 | `manifest.triggers` (`on_input_change`, `on_cron`, `workflows`) is parsed and ignored | `bundle.rs:98-105` | — | honour it in `scheduler.rs:149-199`, or reject it in `Manifest::validate` | Not fixed |
+| B12 | `on: schedule` workflows run for every scheduled build of every table and their result is ignored; a cron under `on.schedule` is silently dropped | `scheduler.rs:300-329`; `workflows.rs:75-98` | — | filter by target; fail the run when a required workflow fails; reject or implement `on.schedule.cron` | Not fixed |
+| B13 | Killing the server leaves the transform subprocess running and its temp folder (with input rows) on disk | `polyglot.rs` (host and container modes) | yes (3.9) | kill-on-drop for the child, clean temp folders at start-up, `--rm` plus a run label for containers | Fixed on Windows (job object kills children on a hard kill), stale `iceage_exec_*` folders removed at start-up, timed-out containers removed by name. Tests `hard_kill_of_the_server_kills_its_child_process`, `stale_exec_dirs_are_removed_and_others_kept`; live 3.14. Linux/macOS bare metal: a hard kill can still leave the child until its timeout |
+| B14 | Fencing token is stored but never checked on writes | `state.rs:147-155` | — | pass the token into commits (snapshot summary `iceage.fencing-token`) and refuse when the lease moved, or document that the lease is advisory | Not fixed |
+| B15 | Object-store sync re-reads every file under the prefix on every run; with `append` the same rows are added again | `integrations.rs:794-831`, `480-496` | not run | keep a per-integration set of ingested object keys/ETags | Not fixed |
+
+| B16 | A bundle that lists its own target as an input changes its own input on every run, so the input-change trigger rebuilds it on every tick | `bundle.rs` (`Manifest::validate`); `scheduler.rs` (input pins) | yes (found later) | reject at validation; never count a self-pin as a changed input | Fixed: rejected by `Manifest::validate` (PR open and the scheduler's bundle check) and the scheduler ignores self-pins. Tests `manifest_reading_its_own_target_is_rejected`, `own_target_listed_as_input_is_refused_not_rebuilt`; live 3.14 |
 
 ## 5. Gaps for production, ranked by risk
+
+Items 1–3 are largely addressed on `fix/scheduler-safety` (see the Status column in section 4):
+backoff and one alert per streak, a per-table lock and commit retries within one process, and
+`GET /api/scheduler/runs` with per-run status and the failure streak. "Next run" is not shown.
 
 1. **No retries, backoff or circuit breaker** (except the post-merge hold). A broken input pages
    every tick (B4) and re-ingests every tick (B3). Highest risk because it multiplies writes and
@@ -430,4 +489,8 @@ path, Python in dev mode, a private REST catalog.
 being ignored, rollback without assertion, fencing unused, append re-ingest, BFS order, webhook
 host validation, retention.
 
-**Idea only:** section 6.4, section 7, and every fix in section 4.
+**Measured on `fix/scheduler-safety`** (section 3.14): sync with a failing downstream rebuild,
+backoff and alert streaks for a table and an integration, a refused fast-forward, a refused
+revert, the revert default target, a self-reading bundle refused, a hard kill on Windows.
+
+**Idea only:** section 6.4, section 7, and the fixes in section 4 whose Status is "Not fixed".
