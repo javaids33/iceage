@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/javaids33/iceage/security/advisories/new
+    about: Report vulnerabilities privately through GitHub. Please do not open a public issue.
+  - name: Security policy
+    url: https://github.com/javaids33/iceage/security/policy
+    about: Supported versions and what happens after you report.
