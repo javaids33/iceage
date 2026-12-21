@@ -531,7 +531,7 @@ export const AccessAuditPanel: React.FC<AccessAuditPanelProps> = ({ onIdentityCh
       </div>
 
       {/* Audit log */}
-      <div className="panel" data-testid="audit-log-panel">
+      <div className="panel" data-testid="audit-log-panel" data-tour="audit-log">
         <div className="panel-header">
           <div className="flex-row">
             <ScrollText size={15} />

@@ -58,7 +58,16 @@ r = call(pg, "visitor", "GET", "/api/audit-events/verify");
 assert.strictEqual(r.body.valid, true);
 
 // Acme Corp: every challenge's Show me, in a second, independent instance.
+const acmeStarted = Date.now();
 const acme = new IceAgePlayground("acme");
+console.log(`seeded acme (six weeks of history) in ${Date.now() - acmeStarted} ms`);
+r = call(acme, "visitor", "GET", "/api/playground/history");
+assert.strictEqual(r.status, 200);
+assert.strictEqual(r.body.simulated, true);
+assert.ok(r.body.events.length > 60, `history has ${r.body.events.length} events`);
+const exportStarted = Date.now();
+const exported = acme.exportState();
+console.log(`exported acme state: ${exported.length} bytes in ${Date.now() - exportStarted} ms`);
 for (const id of ["ltv", "nulls", "self-approve", "rollback", "blast"]) {
   r = call(acme, "visitor", "POST", `/api/playground/challenges/${id}/show-me`);
   assert.strictEqual(r.status, 200, JSON.stringify(r.body));

@@ -145,6 +145,8 @@ impl Playground {
             "self-approve" => {
                 let pr = self.pr_by_branch("chore_roas_gate");
                 let n = pr.map(|p| p.number).unwrap_or(0);
+                // Only a refusal on this PR counts: the seeded history has one on another PR.
+                let pr_id = pr.map(|p| p.id.clone());
                 vec![
                     Item {
                         id: "see_weakening",
@@ -154,7 +156,7 @@ impl Playground {
                     Item {
                         id: "self_approve_refused",
                         label: format!("As bob, approve your own PR #{n}: IceAge refuses (self-approval forbidden)"),
-                        done: self.denied("pr.approve", None, |d| {
+                        done: self.denied("pr.approve", pr_id.as_deref(), |d| {
                             d["reason"].as_str().is_some_and(|r| r.contains("self-approval forbidden"))
                         }),
                     },

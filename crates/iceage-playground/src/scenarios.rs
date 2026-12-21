@@ -2,8 +2,9 @@
 //!
 //! - `starter`: the same tables, branches, channels and PRs as the product's
 //!   `POST /api/demo/seed-multibranch` (`crates/iceage-server/src/demo.rs`).
-//! - `acme`: "Acme Corp", a small company with four teams, 13 tables across raw, staging, marts,
-//!   finance, marketing and exec, a few days of history, and several changes in flight.
+//! - `acme`: "Acme Corp", six people (five who make changes, one who reads), 13 tables across
+//!   raw, staging, marts, finance, marketing and exec, six weeks of simulated history (see
+//!   `acme_history`), and several changes in flight.
 
 use std::collections::BTreeMap;
 
@@ -12,10 +13,11 @@ use serde_json::{json, Value};
 
 use iceage_core::guardrails::{guardrail_from_request, UpsertGuardrailRequest};
 use iceage_core::pr_rules::PR_READY;
-use iceage_core::rbac::Role;
 use iceage_core::{IceAgeError, Result};
 
+use crate::acme_history::{FIRST_DAY, ROAS_GROSS};
 use crate::engine::*;
+use crate::history::{ACME_BUILD_ORDER, ACME_CRON};
 use crate::model::*;
 
 pub const STARTER: &str = "starter";
@@ -33,7 +35,7 @@ pub fn scenario_list(current: &str) -> Value {
             {
                 "id": ACME,
                 "title": "Acme Corp",
-                "summary": "Four teams, 13 tables from raw to exec, a CFO dashboard on an LTS line, and five pull requests: one merged with a bug, one ready, one waiting on a breaking schema change, one blocked by a failing gate and one that removes a gate.",
+                "summary": "Six people, 13 tables from raw to exec and six weeks of history: concurrent PRs, a refused self-approval, a revert, an LTS backport and a write from another engine. Today: one PR merged with a bug, one ready, one waiting on a breaking schema change, one blocked by a failing gate and one that removes a gate.",
             }
         ]
     })
@@ -46,13 +48,6 @@ fn identity(subject: &str, role: &str, name: &str, title: &str, desc: &str) -> I
         display_name: name.into(),
         title: title.into(),
         description: desc.into(),
-    }
-}
-
-fn actor(subject: &str, role: Role) -> Actor {
-    Actor {
-        subject: subject.into(),
-        role,
     }
 }
 
@@ -101,6 +96,21 @@ fn guardrail(
 }
 
 type GuardrailRecordAlias = iceage_core::guardrails::GuardrailRecord;
+
+// ---- Acme SQL --------------------------------------------------------------------------------
+const ORDERS_CLEAN: &str = "SELECT order_id, order_day, SUBSTR(order_day, 1, 7) AS order_month, customer_id, product_id, region, qty, amount FROM {{orders}} WHERE status = 'paid' ORDER BY order_id";
+const CUSTOMERS_DEDUP: &str = "SELECT customer_id, name, email, region, signup_day FROM {{customers}} GROUP BY customer_id, name, email, region, signup_day ORDER BY customer_id";
+const ORDERS_REVENUE: &str = "SELECT o.order_day AS day, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS gross_revenue, CAST(SUM(COALESCE(r.amount, 0.0)) AS DOUBLE) AS refunds, CAST(SUM(o.amount - COALESCE(r.amount, 0.0)) AS DOUBLE) AS net_revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_day ORDER BY day";
+const ORDERS_REVENUE_BAD: &str = "SELECT o.order_day AS day, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS gross_revenue, CAST(SUM(r.amount) AS DOUBLE) AS refunds, CAST(SUM(o.amount) - SUM(r.amount) AS DOUBLE) AS net_revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_day ORDER BY day";
+const LTV_V1: &str = "SELECT c.customer_id AS customer_id, c.name AS name, c.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS lifetime_value FROM {{orders}} o JOIN {{customers}} c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.name, c.region ORDER BY customer_id";
+const LTV_V2: &str = "SELECT c.customer_id AS customer_id, c.name AS name, c.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS lifetime_value, CAST(ROUND(SUM(o.amount) / COUNT(*), 2) AS DOUBLE) AS avg_order_value FROM {{orders}} o JOIN {{customers}} c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.name, c.region ORDER BY customer_id";
+const MARGIN_V1: &str = "SELECT p.product_id AS product_id, p.name AS name, p.category AS category, SUM(o.qty) AS units, CAST(SUM(o.amount) AS DOUBLE) AS revenue, CAST(SUM(o.qty * p.unit_cost) AS DOUBLE) AS cost, CAST(SUM(o.amount) - SUM(o.qty * p.unit_cost) AS DOUBLE) AS margin FROM {{orders}} o JOIN {{products}} p ON p.product_id = o.product_id GROUP BY p.product_id, p.name, p.category ORDER BY product_id";
+const MARGIN_BAD: &str = "SELECT p.product_id AS product_id, p.name AS name, p.category AS category, SUM(o.qty) AS units, CAST(SUM(o.amount) AS DOUBLE) AS revenue, CAST(SUM(o.qty * p.unit_cost) AS DOUBLE) AS cost, CAST(SUM(o.amount) - SUM(p.unit_cost) AS DOUBLE) AS margin FROM {{orders}} o JOIN {{products}} p ON p.product_id = o.product_id GROUP BY p.product_id, p.name, p.category ORDER BY product_id";
+const MONTHLY_V1: &str = "SELECT o.order_month AS month, o.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount - COALESCE(r.amount, 0.0)) AS DOUBLE) AS revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_month, o.region ORDER BY month, region";
+const MONTHLY_V2: &str = "SELECT o.order_month AS month, o.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS gross_revenue, CAST(SUM(COALESCE(r.amount, 0.0)) AS DOUBLE) AS refunds, CAST(SUM(o.amount - COALESCE(r.amount, 0.0)) AS DOUBLE) AS net_revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_month, o.region ORDER BY month, region";
+/// marketing.roas from v1.0.1 on: ROAS on net revenue (v1.0.0 used gross; see `acme_history`).
+pub(crate) const ROAS: &str = "SELECT s.day AS day, CAST(SUM(s.spend) AS DOUBLE) AS spend, r.net_revenue AS net_revenue, CAST(ROUND(r.net_revenue / SUM(s.spend), 2) AS DOUBLE) AS roas FROM {{spend}} s JOIN {{revenue}} r ON r.day = s.day GROUP BY s.day, r.net_revenue ORDER BY day";
+const KPI: &str = "SELECT r.day AS day, r.orders AS orders, r.net_revenue AS net_revenue, m.spend AS spend, m.roas AS roas FROM {{revenue}} r JOIN {{roas}} m ON m.day = r.day ORDER BY day";
 
 impl Playground {
     /// A fresh playground seeded with `scenario`, using the system clock.
@@ -440,15 +450,36 @@ impl Playground {
                 "alice",
                 "engineer",
                 "Alice Moreno",
-                "Data engineer",
-                "Writes the pipelines. Can open PRs and backports; cannot approve or merge.",
+                "Data engineer, Revenue team",
+                "Owns staging, revenue, margin and finance tables. Can open PRs and backports; cannot approve or merge.",
+            ),
+            identity(
+                "ken",
+                "engineer",
+                "Ken Adebayo",
+                "Data engineer, Growth team",
+                "Owns marketing.roas. Can open PRs and backports; cannot approve or merge.",
+            ),
+            identity(
+                "mei",
+                "engineer",
+                "Mei Lindgren",
+                "Analytics engineer",
+                "Owns customer LTV and the exec KPIs. Can open PRs and backports; cannot approve or merge.",
             ),
             identity(
                 "bob",
                 "approver",
                 "Bob Okafor",
-                "Analytics lead",
+                "Analytics lead, reviewer",
                 "Reviews and merges. The rules never let him approve his own PR.",
+            ),
+            identity(
+                "dave",
+                "admin",
+                "Dave Lindqvist",
+                "Platform engineer, on call",
+                "Admin: guardrails, keys, reverts and the break-glass fast-forward.",
             ),
             identity(
                 "carol",
@@ -457,18 +488,12 @@ impl Playground {
                 "Finance analyst",
                 "Reads the CFO dashboard through the finance-v1 LTS line. Read-only.",
             ),
-            identity(
-                "dave",
-                "admin",
-                "Dave Lindqvist",
-                "Platform engineer",
-                "Admin: guardrails, keys and the break-glass fast-forward.",
-            ),
         ];
         let day_ms = 86_400_000;
         let hour = 3_600_000;
         let today0 = now_ms - now_ms.rem_euclid(day_ms);
-        let day_start = |k: i64| today0 - (7 - k) * day_ms; // k = 0..6, 6 = yesterday
+        // k = 0..6 is the last week (6 = yesterday); negative k is the history before it.
+        let day_start = |k: i64| today0 - (7 - k) * day_ms;
         let date = |k: i64| -> String {
             let d = Utc
                 .timestamp_millis_opt(day_start(k))
@@ -477,9 +502,8 @@ impl Playground {
                 .unwrap_or(NaiveDate::MIN);
             d.format("%Y-%m-%d").to_string()
         };
-        let (alice, bob) = (actor("alice", Role::Engineer), actor("bob", Role::Approver));
 
-        self.at(day_start(0) - 30 * day_ms);
+        self.at(day_start(FIRST_DAY) - day_ms + 16 * hour);
         self.register_demo_key("acme-ci", "platform@acme.example")?;
         let gid = self.new_id();
         let g = guardrail("catalog:acme", 168, &self.now_str(), gid)?;
@@ -526,10 +550,12 @@ impl Playground {
             (5, "Headlamp", "gear", 9.0, 29.0),
             (6, "Water Filter", "gear", 14.0, 39.0),
         ];
-        // Orders: four paid orders a day for seven days, plus two test orders the staging layer
-        // filters out.
-        let mut orders_by_day: Vec<Vec<Row>> = Vec::new();
-        for k in 0..7i64 {
+        // Orders: four paid orders a day, plus two test orders in the last week that the staging
+        // layer filters out. raw.orders keeps a rolling seven-day window (the landing zone's
+        // retention), so the last week's tables hold the same rows as before the history existed.
+        let first_order_day = FIRST_DAY - 6;
+        let mut orders_by_day: BTreeMap<i64, Vec<Row>> = BTreeMap::new();
+        for k in first_order_day..7i64 {
             let mut pool: Vec<i64> = (101..=108).collect();
             if k >= 5 {
                 pool.push(109);
@@ -540,10 +566,10 @@ impl Playground {
             let mut day_rows = Vec::new();
             for j in 0..4i64 {
                 let n = 4 * k + j;
-                let cid = pool[((n * 3 + k) as usize) % pool.len()];
+                let cid = pool[(n * 3 + k).rem_euclid(pool.len() as i64) as usize];
                 let nprod = if k >= 5 { 6 } else { 5 };
-                let pid = 1 + (n * 5 + j) % nprod;
-                let qty = 1 + (n * 7) % 3;
+                let pid = 1 + (n * 5 + j).rem_euclid(nprod);
+                let qty = 1 + (n * 7).rem_euclid(3);
                 let price = products[(pid - 1) as usize].4;
                 day_rows.push(vec![
                     i(5001 + n),
@@ -568,11 +594,11 @@ impl Playground {
                     s("test"),
                 ]);
             }
-            orders_by_day.push(day_rows);
+            orders_by_day.insert(k, day_rows);
         }
         let amount_of = |order_id: i64| -> f64 {
             orders_by_day
-                .iter()
+                .values()
                 .flatten()
                 .find(|r| r[0] == Cell::Int(order_id))
                 .and_then(|r| match r[6] {
@@ -581,19 +607,25 @@ impl Playground {
                 })
                 .unwrap_or(0.0)
         };
-        // Refunds (full refunds) for four orders, on days 1, 3, 3 and 6.
-        let refunds: Vec<(i64, i64, i64)> = vec![
+        // Refunds (full refunds): four in the last week, on days 2, 4, 4 and 6, and one every
+        // five days before that (refunding an order from the day before).
+        let mut refunds: Vec<(i64, i64, i64)> = (first_order_day + 1..0)
+            .filter(|d| d.rem_euclid(5) == 0)
+            .map(|d| (8100 + d - first_order_day, 5001 + 4 * (d - 1) + 1, d))
+            .collect();
+        refunds.extend([
             (9001, 5006, 2),
             (9002, 5013, 4),
             (9003, 5016, 4),
             (9004, 5026, 6),
-        ];
+        ]);
         let refund_row =
             |r: &(i64, i64, i64)| -> Row { vec![i(r.0), i(r.1), f(amount_of(r.1)), s(&date(r.2))] };
         let spend_rows = |k: i64| -> Vec<Row> {
+            let w = k.rem_euclid(7) as f64;
             vec![
-                vec![s(&date(k)), s("search"), f(120.0 + 10.0 * k as f64)],
-                vec![s(&date(k)), s("social"), f(80.0 + 5.0 * k as f64)],
+                vec![s(&date(k)), s("search"), f(120.0 + 10.0 * w)],
+                vec![s(&date(k)), s("social"), f(80.0 + 5.0 * w)],
                 vec![s(&date(k)), s("email"), f(15.0)],
             ]
         };
@@ -638,7 +670,7 @@ impl Playground {
         };
 
         // ---- code (v1.0.0 of every derived table) -------------------
-        let cron = Some("cron(0 6 * * ? *)");
+        let cron = Some(ACME_CRON);
         let bundle =
             |target: &str, version: &str, sql: &str, ins: &[(&str, &str)], gates: &[Value]| {
                 inline_bundle_files(
@@ -655,18 +687,6 @@ impl Playground {
                     gates,
                 )
             };
-        const ORDERS_CLEAN: &str = "SELECT order_id, order_day, SUBSTR(order_day, 1, 7) AS order_month, customer_id, product_id, region, qty, amount FROM {{orders}} WHERE status = 'paid' ORDER BY order_id";
-        const CUSTOMERS_DEDUP: &str = "SELECT customer_id, name, email, region, signup_day FROM {{customers}} GROUP BY customer_id, name, email, region, signup_day ORDER BY customer_id";
-        const ORDERS_REVENUE: &str = "SELECT o.order_day AS day, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS gross_revenue, CAST(SUM(COALESCE(r.amount, 0.0)) AS DOUBLE) AS refunds, CAST(SUM(o.amount - COALESCE(r.amount, 0.0)) AS DOUBLE) AS net_revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_day ORDER BY day";
-        const ORDERS_REVENUE_BAD: &str = "SELECT o.order_day AS day, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS gross_revenue, CAST(SUM(r.amount) AS DOUBLE) AS refunds, CAST(SUM(o.amount) - SUM(r.amount) AS DOUBLE) AS net_revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_day ORDER BY day";
-        const LTV_V1: &str = "SELECT c.customer_id AS customer_id, c.name AS name, c.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS lifetime_value FROM {{orders}} o JOIN {{customers}} c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.name, c.region ORDER BY customer_id";
-        const LTV_V2: &str = "SELECT c.customer_id AS customer_id, c.name AS name, c.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS lifetime_value, CAST(ROUND(SUM(o.amount) / COUNT(*), 2) AS DOUBLE) AS avg_order_value FROM {{orders}} o JOIN {{customers}} c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.name, c.region ORDER BY customer_id";
-        const MARGIN_V1: &str = "SELECT p.product_id AS product_id, p.name AS name, p.category AS category, SUM(o.qty) AS units, CAST(SUM(o.amount) AS DOUBLE) AS revenue, CAST(SUM(o.qty * p.unit_cost) AS DOUBLE) AS cost, CAST(SUM(o.amount) - SUM(o.qty * p.unit_cost) AS DOUBLE) AS margin FROM {{orders}} o JOIN {{products}} p ON p.product_id = o.product_id GROUP BY p.product_id, p.name, p.category ORDER BY product_id";
-        const MARGIN_BAD: &str = "SELECT p.product_id AS product_id, p.name AS name, p.category AS category, SUM(o.qty) AS units, CAST(SUM(o.amount) AS DOUBLE) AS revenue, CAST(SUM(o.qty * p.unit_cost) AS DOUBLE) AS cost, CAST(SUM(o.amount) - SUM(p.unit_cost) AS DOUBLE) AS margin FROM {{orders}} o JOIN {{products}} p ON p.product_id = o.product_id GROUP BY p.product_id, p.name, p.category ORDER BY product_id";
-        const MONTHLY_V1: &str = "SELECT o.order_month AS month, o.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount - COALESCE(r.amount, 0.0)) AS DOUBLE) AS revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_month, o.region ORDER BY month, region";
-        const MONTHLY_V2: &str = "SELECT o.order_month AS month, o.region AS region, COUNT(*) AS orders, CAST(SUM(o.amount) AS DOUBLE) AS gross_revenue, CAST(SUM(COALESCE(r.amount, 0.0)) AS DOUBLE) AS refunds, CAST(SUM(o.amount - COALESCE(r.amount, 0.0)) AS DOUBLE) AS net_revenue FROM {{orders}} o LEFT JOIN {{refunds}} r ON r.order_id = o.order_id GROUP BY o.order_month, o.region ORDER BY month, region";
-        const ROAS: &str = "SELECT s.day AS day, CAST(SUM(s.spend) AS DOUBLE) AS spend, r.net_revenue AS net_revenue, CAST(ROUND(r.net_revenue / SUM(s.spend), 2) AS DOUBLE) AS roas FROM {{spend}} s JOIN {{revenue}} r ON r.day = s.day GROUP BY s.day, r.net_revenue ORDER BY day";
-        const KPI: &str = "SELECT r.day AS day, r.orders AS orders, r.net_revenue AS net_revenue, m.spend AS spend, m.roas AS roas FROM {{revenue}} r JOIN {{roas}} m ON m.day = r.day ORDER BY day";
 
         let derived: Vec<BTreeMap<String, String>> = vec![
             bundle(
@@ -726,7 +746,7 @@ impl Playground {
             bundle(
                 "marketing.roas",
                 "1.0.0",
-                ROAS,
+                ROAS_GROSS,
                 &[
                     ("spend", "raw.marketing_spend"),
                     ("revenue", "marts.orders_revenue"),
@@ -745,95 +765,135 @@ impl Playground {
             )?,
         ];
 
-        // ---- three daily loads (day 4, 5, 6), each followed by the scheduled builds ----------
-        // Raw loads append: each day's snapshot is the previous one plus that day's rows.
-        let op = "append";
-        for k in [4i64, 5, 6] {
+        // ---- six weeks of days: loads, the scheduled build, then the day's story -----------
+        let mut loaded_refunds: Vec<i64> = Vec::new();
+        for k in FIRST_DAY..=6i64 {
             let t0 = day_start(k) + 6 * hour;
+            let mut raw_loaded: Vec<&str> = Vec::new();
             self.at(t0);
-            let orders: Vec<Row> = orders_by_day[..=(k as usize)]
-                .iter()
-                .flatten()
-                .cloned()
+            let orders: Vec<Row> = (k - 6..=k)
+                .flat_map(|d| orders_by_day.get(&d).cloned().unwrap_or_default())
                 .collect();
             self.write_snapshot(
                 "raw.orders",
                 "main",
                 orders_cols.clone(),
                 orders,
-                op,
+                "overwrite",
                 BTreeMap::new(),
                 None,
             )?;
-            let mut cust: Vec<Row> = (0..8).map(customer_row).collect();
-            cust.insert(4, customer_row(3)); // Noah Kim ingested twice; staging dedupes him.
-            if k >= 5 {
-                cust.push(customer_row(8));
+            raw_loaded.push("raw.orders");
+            if k == FIRST_DAY || k >= 5 {
+                let mut cust: Vec<Row> = (0..8).map(customer_row).collect();
+                cust.insert(4, customer_row(3)); // Noah Kim ingested twice; staging dedupes him.
+                if k >= 5 {
+                    cust.push(customer_row(8));
+                }
+                if k >= 6 {
+                    cust.push(customer_row(9));
+                }
+                self.at(t0 + 60_000);
+                self.write_snapshot(
+                    "raw.customers",
+                    "main",
+                    customers_cols.clone(),
+                    cust,
+                    "append",
+                    BTreeMap::new(),
+                    None,
+                )?;
+                raw_loaded.push("raw.customers");
             }
-            if k >= 6 {
-                cust.push(customer_row(9));
-            }
-            self.at(t0 + 60_000);
-            self.write_snapshot(
-                "raw.customers",
-                "main",
-                customers_cols.clone(),
-                cust,
-                op,
-                BTreeMap::new(),
-                None,
-            )?;
-            if k <= 5 {
-                let n = if k == 4 { 5 } else { 6 };
+            if k == FIRST_DAY || k == 5 {
+                let n = if k == 5 { 6 } else { 5 };
                 self.at(t0 + 120_000);
                 self.write_snapshot(
                     "raw.products",
                     "main",
                     products_cols.clone(),
                     products[..n].iter().map(product_row).collect(),
-                    op,
+                    "append",
                     BTreeMap::new(),
                     None,
                 )?;
+                raw_loaded.push("raw.products");
             }
-            if k != 5 {
-                let upto: Vec<Row> = refunds
-                    .iter()
-                    .filter(|r| r.2 <= k)
-                    .map(refund_row)
-                    .collect();
+            let window: Vec<&(i64, i64, i64)> =
+                refunds.iter().filter(|r| r.2 > k - 7 && r.2 <= k).collect();
+            let ids: Vec<i64> = window.iter().map(|r| r.0).collect();
+            if ids != loaded_refunds {
                 self.at(t0 + 180_000);
                 self.write_snapshot(
                     "raw.refunds",
                     "main",
                     refunds_cols.clone(),
-                    upto,
-                    op,
+                    window.into_iter().map(refund_row).collect(),
+                    "overwrite",
                     BTreeMap::new(),
                     None,
                 )?;
+                loaded_refunds = ids;
+                raw_loaded.push("raw.refunds");
             }
-            let spend: Vec<Row> = (0..=k).flat_map(spend_rows).collect();
+            let spend: Vec<Row> = (k - 6..=k).flat_map(spend_rows).collect();
             self.at(t0 + 240_000);
             self.write_snapshot(
                 "raw.marketing_spend",
                 "main",
                 spend_cols.clone(),
                 spend,
-                op,
+                "overwrite",
                 BTreeMap::new(),
                 None,
             )?;
-            for (n, files) in derived.iter().enumerate() {
-                self.at(t0 + 30 * 60_000 + n as i64 * 60_000);
-                self.signed_build_main(files)?;
+            raw_loaded.push("raw.marketing_spend");
+
+            if k == FIRST_DAY {
+                // Go-live: the scenario starts with every derived table built on main from its
+                // signed v1.0.0 bundle.
+                let go_live = day_start(k) + 9 * hour;
+                for (n, files) in derived.iter().enumerate() {
+                    self.at(go_live + n as i64 * 60_000);
+                    self.signed_build_main(files)?;
+                }
+                self.at(go_live);
+                let mut ev = self.event(
+                    "bootstrap",
+                    "main",
+                    "dave",
+                    "Go-live: 8 tables built on main from signed v1.0.0 bundles",
+                    "Where this simulated history starts. dave registered the signing key and the catalog guardrail; every derived table was then built on main from its signed bundle. alice owns staging, revenue, margin and finance; ken owns marketing.roas; mei owns customer LTV and the exec KPIs.",
+                );
+                ev.tables = ACME_BUILD_ORDER
+                    .iter()
+                    .map(|t| self.main_touch(t))
+                    .collect();
+                self.record(ev);
+            } else {
+                self.at(t0 + 30 * 60_000);
+                self.scheduled_run(&ACME_BUILD_ORDER, &raw_loaded)?;
+            }
+            if k < 0 {
+                self.acme_story(k, day_start(k))?;
             }
             if k == 4 {
                 let snap = self
                     .table("finance.monthly_revenue")?
                     .ref_snapshot_id("main")
                     .expect("built");
+                self.at(t0 + 45 * 60_000);
                 self.create_ref("finance.monthly_revenue", "lts_v1", "branch", snap)?;
+                let mut ev = self.event(
+                    "lts_cut",
+                    "lts_v1",
+                    "alice",
+                    "Branch lts_v1 cut on finance.monthly_revenue",
+                    "alice pinned finance v1 on branch lts_v1 before the v2 work starts. The finance-v1 LTS channel and carol's CFO dashboard read v1 through it.",
+                );
+                ev.from_lane = Some("main".into());
+                ev.tables = vec![self.ref_touch("finance.monthly_revenue", "lts_v1")];
+                self.record(ev);
             }
         }
 
@@ -847,6 +907,15 @@ impl Playground {
         // `fy2026_close`, not `fy2026-close`: IceAge validates ref names as identifiers, and the
         // product would refuse the hyphen too.
         self.create_ref("finance.monthly_revenue", "fy2026_close", "tag", close_snap)?;
+        let mut ev = self.event(
+            "tag",
+            "main",
+            "alice",
+            "Tag fy2026_close on finance.monthly_revenue",
+            "The year-end close used this snapshot, so alice tagged it. A tag never moves: IceAge refuses writes to it.",
+        );
+        ev.tables = vec![self.ref_touch("finance.monthly_revenue", "fy2026_close")];
+        self.record(ev);
         let sunset = Utc
             .timestamp_millis_opt(today0 + 180 * day_ms)
             .single()
@@ -923,36 +992,37 @@ impl Playground {
         }
 
         // ---- yesterday afternoon: a margin "simplification" ships with a bug ----------------
+        let margin_in = [
+            ("orders", "staging.orders_clean"),
+            ("products", "raw.products"),
+        ];
         self.at(day_start(6) + 14 * hour);
-        let margin_bad = bundle(
+        let pr1 = self.story_open_pr(
+            "alice",
+            "fix_margin_join",
             "marts.product_margin",
             "1.1.0",
             MARGIN_BAD,
-            &[
-                ("orders", "staging.orders_clean"),
-                ("products", "raw.products"),
-            ],
-            &[gate_not_null("margin"), gate_min_rows(1)],
+            &margin_in,
+            vec![gate_not_null("margin"), gate_min_rows(1)],
+            "perf(marts.product_margin): simplify the cost join",
+            "Folds the cost calculation into one aggregate. Same output, fewer passes.",
+            "alice simplifies the margin query.",
         )?;
-        let pr1 = self.open_pr(OpenPrRequest {
-            title: "perf(marts.product_margin): simplify the cost join".into(),
-            description:
-                "Folds the cost calculation into one aggregate. Same output, fewer passes.".into(),
-            author: "alice".into(),
-            files: margin_bad,
-            branch_name: Some("fix_margin_join".into()),
-        })?;
-        self.seed_audit(&alice, "pr.open", &pr1);
         self.at(day_start(6) + 15 * hour);
-        let pr1 = self.approve_pr(&pr1.id, "bob")?;
-        self.seed_audit(&bob, "pr.approve", &pr1);
+        self.story_approve("bob", pr1, "bob approves: every gate passes.")?;
         self.at(day_start(6) + 15 * hour + 10 * 60_000);
-        let pr1 = self.merge_pr(&pr1.id)?;
-        self.seed_audit(&bob, "pr.merge", &pr1);
+        self.story_merge(
+            "bob",
+            pr1,
+            "It passes its gates, but cost is under-counted. Reverting it is one of the challenges.",
+        )?;
 
         // ---- this morning: four PRs in flight ----------------------------------------------
         self.at(now_ms - 4 * hour);
-        let ltv_v2 = bundle(
+        let pr2 = self.story_open_pr(
+            "mei",
+            "feat_ltv_v2",
             "marts.customer_ltv",
             "2.0.0",
             LTV_V2,
@@ -960,21 +1030,16 @@ impl Playground {
                 ("orders", "staging.orders_clean"),
                 ("customers", "staging.customers_dedup"),
             ],
-            &[gate_not_null("customer_id"), gate_min_rows(1)],
+            vec![gate_not_null("customer_id"), gate_min_rows(1)],
+            "feat(marts.customer_ltv): v2 adds avg_order_value",
+            "Adds a nullable avg_order_value column for the retention dashboard. Additive only.",
+            "mei adds a column for the retention dashboard.",
         )?;
-        let pr2 = self.open_pr(OpenPrRequest {
-            title: "feat(marts.customer_ltv): v2 adds avg_order_value".into(),
-            description:
-                "Adds a nullable avg_order_value column for the retention dashboard. Additive only."
-                    .into(),
-            author: "alice".into(),
-            files: ltv_v2,
-            branch_name: Some("feat_ltv_v2".into()),
-        })?;
-        self.seed_audit(&alice, "pr.open", &pr2);
 
         self.at(now_ms - 3 * hour);
-        let monthly_v2 = bundle(
+        self.story_open_pr(
+            "alice",
+            "feat_finance_v2",
             "finance.monthly_revenue",
             "2.0.0",
             MONTHLY_V2,
@@ -982,19 +1047,16 @@ impl Playground {
                 ("orders", "staging.orders_clean"),
                 ("refunds", "raw.refunds"),
             ],
-            &[gate_not_null("net_revenue"), gate_min_rows(1)],
+            vec![gate_not_null("net_revenue"), gate_min_rows(1)],
+            "feat(finance.monthly_revenue)!: v2 splits revenue into gross, refunds and net",
+            "Renames revenue to net_revenue and adds gross_revenue and refunds. Breaking for anyone reading revenue: the CFO dashboard reads it through the finance-v1 LTS line.",
+            "alice starts finance v2, a breaking change.",
         )?;
-        let pr3 = self.open_pr(OpenPrRequest {
-            title: "feat(finance.monthly_revenue)!: v2 splits revenue into gross, refunds and net".into(),
-            description: "Renames revenue to net_revenue and adds gross_revenue and refunds. Breaking for anyone reading revenue: the CFO dashboard reads it through the finance-v1 LTS line.".into(),
-            author: "alice".into(),
-            files: monthly_v2,
-            branch_name: Some("feat_finance_v2".into()),
-        })?;
-        self.seed_audit(&alice, "pr.open", &pr3);
 
         self.at(now_ms - 2 * hour);
-        let revenue_bad = bundle(
+        self.story_open_pr(
+            "alice",
+            "fix_refunds_by_day",
             "marts.orders_revenue",
             "1.0.1",
             ORDERS_REVENUE_BAD,
@@ -1002,22 +1064,16 @@ impl Playground {
                 ("orders", "staging.orders_clean"),
                 ("refunds", "raw.refunds"),
             ],
-            &[gate_not_null("net_revenue"), gate_min_rows(1)],
+            vec![gate_not_null("net_revenue"), gate_min_rows(1)],
+            "fix(marts.orders_revenue): subtract refunds per day",
+            "Computes net revenue as gross minus the day's refunds instead of per order.",
+            "alice changes how refunds are netted. The build writes NULLs, and not_null(net_revenue) catches them.",
         )?;
-        let pr4 =
-            self.open_pr(OpenPrRequest {
-                title: "fix(marts.orders_revenue): subtract refunds per day".into(),
-                description:
-                    "Computes net revenue as gross minus the day's refunds instead of per order."
-                        .into(),
-                author: "alice".into(),
-                files: revenue_bad,
-                branch_name: Some("fix_refunds_by_day".into()),
-            })?;
-        self.seed_audit(&alice, "pr.open", &pr4);
 
         self.at(now_ms - 90 * 60_000);
-        let roas_no_gate = bundle(
+        self.story_open_pr(
+            "bob",
+            "chore_roas_gate",
             "marketing.roas",
             "1.1.0",
             ROAS,
@@ -1025,20 +1081,21 @@ impl Playground {
                 ("spend", "raw.marketing_spend"),
                 ("revenue", "marts.orders_revenue"),
             ],
-            &[gate_min_rows(1)],
+            vec![gate_min_rows(1)],
+            "chore(marketing.roas): drop the noisy not_null(roas) gate",
+            "The gate fires on days with no spend. Removing it so the nightly build stops paging.",
+            "bob opens a PR that removes a gate, so check_weakening flags it.",
         )?;
-        let pr5 = self.open_pr(OpenPrRequest {
-            title: "chore(marketing.roas): drop the noisy not_null(roas) gate".into(),
-            description: "The gate fires on days with no spend. Removing it so the nightly build stops paging.".into(),
-            author: "bob".into(),
-            files: roas_no_gate,
-            branch_name: Some("chore_roas_gate".into()),
-        })?;
-        self.seed_audit(&bob, "pr.open", &pr5);
 
         self.at(now_ms - 30 * 60_000);
-        let pr2 = self.approve_pr(&pr2.id, "bob")?;
-        self.seed_audit(&bob, "pr.approve", &pr2);
+        self.story_approve(
+            "bob",
+            pr2,
+            "bob approves mei's additive change. It is ready to merge.",
+        )?;
+
+        // Everything after this point in the audit log is the visitor's doing.
+        self.state.history_audit_mark = self.state.audit.len();
 
         let prs: Vec<Value> = self
             .state
@@ -1052,35 +1109,10 @@ impl Playground {
             "catalog_id": "acme",
             "tables": self.state.tables.keys().collect::<Vec<_>>(),
             "views": self.state.views.keys().collect::<Vec<_>>(),
-            "channels": ["finance.monthly_revenue:finance-v1", "finance.monthly_revenue:finance-current"],
+            "channels": self.state.channels.iter().map(|c| format!("{}:{}", c.logical_asset, c.channel_name)).collect::<Vec<_>>(),
             "prs": prs,
             "identities": self.state.identities,
             "playground": true,
         }))
-    }
-
-    fn seed_audit(&mut self, who: &Actor, action: &str, pr: &PullRequest) {
-        let mut details = json!({"pr_number": pr.number, "status": pr.status, "seeded": true});
-        match action {
-            "pr.open" => {
-                details["title"] = json!(pr.title);
-                details["author"] = json!(pr.author);
-                details["targets"] = json!(pr.targets);
-            }
-            "pr.approve" => details["approver"] = json!(who.subject),
-            "pr.merge" => details["branch"] = json!(pr.branch_name),
-            _ => {}
-        }
-        let cat = Some(self.state.catalog.id.clone());
-        self.audit(
-            who,
-            action,
-            "pull_request",
-            Some(pr.id.clone()),
-            cat,
-            "SUCCESS",
-            200,
-            details,
-        );
     }
 }

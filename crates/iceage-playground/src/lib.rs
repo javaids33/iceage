@@ -9,9 +9,11 @@
 //! its own instance; nothing is shared between visitors. Exported state is a copy, so a share
 //! link built from it forks a new playground for whoever opens it.
 
+mod acme_history;
 pub mod api;
 pub mod challenges;
 pub mod engine;
+pub mod history;
 pub mod model;
 pub mod scenarios;
 pub mod sql;

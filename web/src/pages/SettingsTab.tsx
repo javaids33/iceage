@@ -313,6 +313,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             key={t.id}
             type="button"
             data-testid={`settings-subtab-${t.id}`}
+            data-tour={`settings-${t.id}`}
             className={`subtab-btn ${subTab === t.id ? 'active' : ''}`}
             onClick={() => setSubTab(t.id)}
           >
