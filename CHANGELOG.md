@@ -54,6 +54,13 @@
   will restore and why before reverting (`--dry-run` prints only, also with `--api-url`), and the
   API returns it as `explanation` (`"dry_run": true` in the request body changes nothing). Both say
   that the revert set `table-code.hold=true` and how to clear it.
+- **Health no longer reports a false freshness breach for a table whose scheduled runs found
+  nothing to change (B5).** Freshness now uses the later of `main`'s snapshot time and the last
+  scheduled run that compared equal to that same `main`.
+- **Pausing the scheduler survives a restart.** `POST /api/scheduler/pause` / `resume` store the
+  flag in `kv_state` (`scheduler:paused`); on start-up a paused server logs that it is paused and
+  how to resume. It is still per process while running: another instance sharing the database
+  picks the flag up only when it starts.
 - **CLI errors show their cause.** `error: loading bundle from …` now continues with the reason
   (for example a bundle that reads its own target); before, only the outer message was printed.
 - **Stopping or killing the server no longer orphans transform processes or staged inputs (B13).**

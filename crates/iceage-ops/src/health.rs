@@ -369,7 +369,14 @@ async fn evaluate_table_asset(
     let mut freshness_score: i64 = 100;
     if let Some(ref m) = manifest_opt {
         if let Some(ref sched_expr) = m.schedule {
-            let last_ms = metadata.current_snapshot().map(|s| s.timestamp_ms);
+            // A scheduled run that found nothing to change is as fresh as a commit (B5).
+            let main = metadata.current_snapshot();
+            let last_ms = main.map(|s| s.timestamp_ms).max(unchanged_run_ms(
+                &ctx.db,
+                ctx.catalog_id,
+                fqn,
+                main.map(|s| s.snapshot_id),
+            ));
             freshness_score = evaluate_schedule_freshness(
                 fqn,
                 sched_expr,
@@ -675,6 +682,23 @@ fn filter_health_gates(gates: &[serde_json::Value], has_sail: bool) -> Vec<serde
         })
         .cloned()
         .collect()
+}
+
+/// When the scheduler last ran this table and found its output equal to `main`, provided `main`
+/// is still the snapshot it compared against.
+fn unchanged_run_ms(
+    db: &StateDb,
+    catalog_id: &str,
+    fqn: &str,
+    main_snapshot: Option<i64>,
+) -> Option<i64> {
+    let v = db
+        .get_kv(&iceage_cicd::scheduler::sched_key(catalog_id, fqn))
+        .ok()??;
+    if v.get("main_snapshot").and_then(|x| x.as_i64()) != main_snapshot {
+        return None;
+    }
+    v.get("checked_at_ms")?.as_i64()
 }
 
 fn evaluate_schedule_freshness(
@@ -1476,6 +1500,46 @@ mod tests {
         assert!(categories.contains("quality"), "cats={categories:?}");
         assert!(categories.contains("unsigned_write"), "cats={categories:?}");
         assert!(categories.contains("drift"), "cats={categories:?}");
+    }
+
+    /// B5: a scheduled run that found nothing to change counts as fresh while `main` is unchanged.
+    #[test]
+    fn unchanged_scheduled_run_counts_as_fresh_until_main_moves() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now();
+        let old_commit_ms = now.timestamp_millis() - 10 * 60_000;
+        let checked_ms = now.timestamp_millis() - 20_000;
+        let fresh = |last: Option<i64>| {
+            let (mut issues, mut alerts) = (Vec::new(), Vec::new());
+            let score = evaluate_schedule_freshness(
+                "ns.t",
+                "* * * * *",
+                last,
+                now,
+                "site-a",
+                &mut issues,
+                &mut alerts,
+            );
+            (score, alerts.len())
+        };
+
+        // Without a marker, a 10-minute-old commit on a per-minute schedule is a breach.
+        assert_eq!(unchanged_run_ms(&db, "site-a", "ns.t", Some(7)), None);
+        let (score, alerts) = fresh(Some(old_commit_ms));
+        assert!(score < 100 && alerts == 1, "score={score} alerts={alerts}");
+
+        db.put_kv(
+            &iceage_cicd::scheduler::sched_key("site-a", "ns.t"),
+            &serde_json::json!({ "main_snapshot": 7, "checked_at_ms": checked_ms, "pins": {} }),
+        )
+        .unwrap();
+        let last = Some(old_commit_ms).max(unchanged_run_ms(&db, "site-a", "ns.t", Some(7)));
+        assert_eq!(last, Some(checked_ms));
+        assert_eq!(fresh(last), (100, 0));
+
+        // Once main moves, the marker no longer speaks for it.
+        assert_eq!(unchanged_run_ms(&db, "site-a", "ns.t", Some(8)), None);
+        assert_eq!(unchanged_run_ms(&db, "site-b", "ns.t", Some(7)), None);
     }
 
     #[test]

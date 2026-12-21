@@ -7,7 +7,8 @@ materialized views?" (short answer: no, and IceAge has no real materialized view
 - Section 2 is read from the code at commit `66e6e2c` (v0.1.1+), with file and line references.
 - Section 3 is **measured**: a live run on 2026-12-21, 19:36–20:00 UTC.
 - Sections 4 and 5 are bugs and gaps found by reading and running. Section 4 now has a **Status**
-  column for branch `fix/scheduler-safety`, which fixes B1–B4, B7, B8, B10 and B13 and part of B9.
+  column for branch `fix/scheduler-safety`, which fixes B1–B5, B7, B8, B10 and B13 and part of B9,
+  and makes a scheduler pause survive restarts (inventory item 21).
 - Section 3.14 is **measured**: the same kind of live run repeated on that branch on 2026-12-21,
   21:14–21:30 UTC. Sections 1 to 3.13 still describe `66e6e2c`, before the fixes.
 - Sections 6 and 7 are **ideas only**: nothing there is built.
@@ -68,7 +69,7 @@ Verdict key: **works** (ran it, did what it says), **partly** (runs, with the pr
 | 18 | Git repository sync | on request only: opening a PR or `run --from-git` (`git_repo.rs:190-215`) | `git` host binary | local checkout | — | — | — | `git_repo.rs:741+` | **no** schedule, no push webhook |
 | 19 | Plugin hooks on a timer | none; plugins run as PR/merge hooks and gates only (`plugins.rs`) | — | — | — | — | — | — | **no** |
 | 20 | Audit / retention jobs | none. `audit_events`, `alerts`, `asset_health_snapshots`, `webhook_deliveries`, `integration_runs`, `kv_state` all grow without limit | — | — | — | — | `iceage audit verify` checks the hash chain | — | **no** |
-| 21 | Pause / resume | `POST /api/scheduler/pause` / `resume`, Admin only (`routes.rs:4539-4577`) | in-memory flag (`state.rs:113`, `135-141`) | audit event | pause does not stop a tick already running; **not persisted**; the paused node stops renewing the lease, so another node would take over | — | status `paused` | pause endpoint tests (`crates/iceage-server/src/lib.rs:859`, `917`) | **partly** |
+| 21 | Pause / resume | `POST /api/scheduler/pause` / `resume`, Admin only (`routes.rs:4539-4577`) | in-memory flag (`state.rs:113`, `135-141`) | audit event | pause does not stop a tick already running; **not persisted**; the paused node stops renewing the lease, so another node would take over | — | status `paused` | pause endpoint tests (`crates/iceage-server/src/lib.rs:859`, `917`) | **partly**. On `fix/scheduler-safety` the flag is stored in `kv_state` and survives a restart (measured, 3.14) |
 
 ## 3. Live run (measured)
 
@@ -280,7 +281,17 @@ minute), and an integration `deadsrc` whose URL refuses connections. Times are U
 - **Hard kill (B13, Windows).** `Stop-Process -Force` on the server while `slow`'s transform ran:
   the Python child (its own pid) was gone 2 s later. The staging folder stayed; start-up removes
   such folders only once they are older than twice the transform timeout (at least 10 minutes),
-  so the immediate restart logged `stale_exec_dirs_removed=0`.
+  so the immediate restart logged `stale_exec_dirs_removed=0`; the restart at 21:40:41, 12.5
+  minutes after the kill, logged `stale_exec_dirs_removed=1` and the folder was gone.
+
+- **Freshness of an unchanged table (B5).** `steady` (same two rows every run, every minute) was
+  merged at 21:40:36; the scheduler found it unchanged at 21:41:33, 21:42:36 and 21:43:28. At
+  21:43:59 its health was `freshness_score 100` with no issue and no alert (at `66e6e2c` the same
+  setup breached after 151 s, section 3.11). Each unchanged run still leaves a snapshot (4 by
+  then; B6 is not fixed).
+- **Pause across a restart.** `POST /api/scheduler/pause`, then the server was killed and started
+  again: it logged "scheduler is paused (set before this restart)" and `GET /api/scheduler/status`
+  returned `paused: true` until `POST /api/scheduler/resume`.
 
 Not re-run live: B1 auto-backport and B8 retries (unit tests only), and Linux/macOS hard kill.
 
@@ -292,7 +303,7 @@ Not re-run live: B1 auto-backport and B8 retries (unit tests only), and Linux/ma
 | B2 | Downstream rebuild leaves `integ_*` branches when the build, a workflow, the fast-forward or a post-merge rule fails (all `?`) | `integrations.rs:583-606`, `632-636`, `649-652`, `665-679` | yes (13 branches) | drop the branch on every exit path, as the scheduler does (`scheduler.rs:283-285`) | Fixed: the branch is dropped on every exit. Test `downstream_failure_keeps_ingest_record_drops_branch_and_backs_off`; live 3.14 |
 | B3 | A downstream failure marks the whole sync `FAILED` with `rows_ingested=0`, `snapshot_id=None` and leaves `last_run_at` unchanged, although the ingest already committed to `main`; a scheduled sync then re-runs every tick | `integrations.rs:366-401`, `446` | yes (3.4, 3.5) | record ingest and downstream separately (`ingest_status`, `downstream_errors`), set `last_run_at` once the ingest commits, and alert per failed dependent | Fixed: `downstream_status` / `downstream_errors` recorded separately; `last_run_at` set once the ingest commits. Same test; live 3.14 |
 | B4 | Failures re-fire every tick, with no backoff, and the scheduler and integration alerts use `emit` (no dedup) | `scheduler.rs:275-297`, `286`; `integrations.rs:386` | yes (11 + 12 alerts in 3.5 min) | store `failures`, `next_attempt_at` per table/integration (exponential backoff, cap); use `emit_and_deliver_dedup`; resolve the alert on the next success | Fixed: per-job streak in `kv_state` (`jobfail:<job>`), backoff 1 min doubling to 1 h, one alert per streak and one recovery alert; survives restart. Tests `backoff_doubles_from_one_minute_and_caps_at_an_hour`, `one_alert_per_streak_backoff_survives_reopen_and_recovery_alerts_once`, `failing_build_backs_off_alerts_once_and_recovers`; live 3.14 |
-| B5 | Health judges freshness by `main`'s snapshot time, but an unchanged scheduled run does not move `main` | `health.rs:371-381` vs `scheduler.rs:180-187` | yes (3.11) | use `max(main snapshot time, kv marker checked_at_ms)` as health does for the scheduler | Not fixed |
+| B5 | Health judges freshness by `main`'s snapshot time, but an unchanged scheduled run does not move `main` | `health.rs:371-381` vs `scheduler.rs:180-187` | yes (3.11) | use `max(main snapshot time, kv marker checked_at_ms)` as health does for the scheduler | Fixed as suggested. Test `unchanged_scheduled_run_counts_as_fresh_until_main_moves`; live 3.14 |
 | B6 | Every scheduled run writes a snapshot (and Parquet + Puffin) before it knows whether it will commit; failed and unchanged runs leave the snapshot in table metadata forever, and IceAge has no expiry | `runner.rs:300-327`; `scheduler.rs:376-391` | yes (`flaky` 46 snapshots, `steady` 3 for 1 commit) | compare output with `main` before writing for the unchanged case; add `remove-snapshots` for snapshots IceAge created on dropped `sched_*`/`integ_*` branches | Not fixed |
 | B7 | A refused fast-forward is not alerted and not logged (the tick log lists only successes) | `scheduler.rs:393-404`; `background.rs:149-167` | yes (3.6) | alert "scheduled result discarded: main moved"; log `report.errors` at `warn` | Fixed: run recorded `SKIPPED_MAIN_MOVED` (`GET /api/scheduler/runs`), one alert, `warn` log, retried next tick without backoff. Test `refused_fast_forward_is_recorded_and_alerted`; live 3.14 |
 | B8 | Concurrent writes to one table fail with `sequence number … older than last sequence number` and are not retried | `iceberg.rs:1460-1618` (no requirement, `1598`) | yes (3.6) | per-table mutex in the process; retry the commit by reloading metadata and recomputing the sequence number; add `assert-ref-snapshot-id` for writes to `main` | Fixed within one process: snapshot commits assert the ref and retry 3 times with jitter; per-table lock shared by scheduler (skips busy tables), PR build/merge and integration rebuilds. Tests `snapshot_write_retries_after_sequence_number_conflict`, `busy_table_is_skipped_until_the_lock_is_free`; not reproduced live. Two processes still rely on the assertion only |
@@ -491,6 +502,7 @@ host validation, retention.
 
 **Measured on `fix/scheduler-safety`** (section 3.14): sync with a failing downstream rebuild,
 backoff and alert streaks for a table and an integration, a refused fast-forward, a refused
-revert, the revert default target, a self-reading bundle refused, a hard kill on Windows.
+revert, the revert default target, a self-reading bundle refused, a hard kill on Windows,
+freshness of an unchanged table, and a pause kept across a restart.
 
 **Idea only:** section 6.4, section 7, and the fixes in section 4 whose Status is "Not fixed".

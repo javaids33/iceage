@@ -4643,7 +4643,7 @@ async fn scheduler_pause_handler(
     user: AuthenticatedUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require(Role::Admin, "scheduler.pause")?;
-    state.scheduler.set_paused(true);
+    state.set_scheduler_paused(true, user.subject())?;
     record_audit(
         &state,
         &user,
@@ -4663,7 +4663,7 @@ async fn scheduler_resume_handler(
     user: AuthenticatedUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require(Role::Admin, "scheduler.resume")?;
-    state.scheduler.set_paused(false);
+    state.set_scheduler_paused(false, user.subject())?;
     record_audit(
         &state,
         &user,

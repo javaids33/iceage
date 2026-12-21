@@ -66,7 +66,9 @@ pub const RUN_FAILED: &str = "FAILED";
 pub const RUN_ROLLED_BACK: &str = "ROLLED_BACK";
 pub const RUN_SKIPPED_MAIN_MOVED: &str = "SKIPPED_MAIN_MOVED";
 
-fn sched_key(catalog_id: &str, fqn: &str) -> String {
+/// `kv_state` key the scheduler writes when a scheduled run found nothing to commit
+/// (`main_snapshot`, `checked_at_ms`, `pins`). Health reads it to judge freshness.
+pub fn sched_key(catalog_id: &str, fqn: &str) -> String {
     format!("sched:{catalog_id}:{fqn}")
 }
 

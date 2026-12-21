@@ -859,7 +859,7 @@ mod tests {
 
     #[tokio::test]
     async fn enterprise_auth_rbac_audit_scheduler_channels_and_gitops_routes() {
-        let (base, state, _tmp) = spawn_test_server().await;
+        let (base, state, tmp) = spawn_test_server().await;
         let client = reqwest::Client::new();
 
         // 1. RBAC: viewer header rejected (403) on admin endpoints (create token, pause scheduler)
@@ -941,6 +941,9 @@ mod tests {
             .unwrap();
         assert_eq!(sched_st["paused"], true);
         assert_eq!(sched_st["db_backend"], "sqlite");
+        // The pause survives a restart (a new AppState on the same data dir).
+        let restarted = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        assert!(restarted.scheduler.is_paused());
         let resumed: serde_json::Value = client
             .post(format!("{base}/api/scheduler/resume"))
             .json(&serde_json::json!({}))
@@ -951,6 +954,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed["paused"], false);
+        let restarted = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        assert!(!restarted.scheduler.is_paused());
 
         // 4. Register external HashiCorp Vault KMS key
         let mut kr = iceage_core::keyring::Keyring::default();
