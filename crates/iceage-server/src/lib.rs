@@ -36,6 +36,14 @@ pub async fn serve(
 
     let mut state = AppState::init(data_dir, state_db)?;
     state.auth_config.dev_auth_network_exposed = dev_auth_exposed;
+    // Transform processes must not outlive the server, and a hard kill must not leave staged
+    // input rows on disk.
+    let (bound, removed) = iceage_exec::child_procs::prepare_host(&state.polyglot);
+    tracing::info!(
+        children_die_with_server = bound,
+        stale_exec_dirs_removed = removed,
+        "transform process hygiene"
+    );
     if dev_auth_exposed {
         warn_insecure_dev_auth(&addr);
     }

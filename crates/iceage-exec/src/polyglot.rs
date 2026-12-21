@@ -277,10 +277,21 @@ async fn run_in_container(
     let code_mount = format!("{}:/code:ro", code_dir.display());
     let entry_in_container = format!("/code/{}", entry_name.trim_start_matches('/'));
 
+    // A name, so a timed-out run's container can be removed: killing the `docker run` client
+    // does not stop the container.
+    let container_name = format!(
+        "{}{}",
+        crate::child_procs::EXEC_DIR_PREFIX,
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
     let mut cmd = Command::new(&config.docker_command);
     cmd.args([
         "run",
         "--rm",
+        "--name",
+        &container_name,
+        "--label",
+        "iceage.exec=1",
         "--network=none",
         "--read-only",
         "--cap-drop=ALL",
@@ -304,7 +315,18 @@ async fn run_in_container(
     cmd.arg(&entry_in_container);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    run_child_with_timeout(cmd, config.timeout_secs, runtime).await
+    let res = run_child_with_timeout(cmd, config.timeout_secs, runtime).await;
+    if let Err(IceAgeError::TransformFailed(msg)) = &res {
+        if msg.contains("timed out") {
+            let _ = Command::new(&config.docker_command)
+                .args(["rm", "-f", &container_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    res
 }
 
 async fn run_dev_fallback(

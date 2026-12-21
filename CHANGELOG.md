@@ -53,6 +53,14 @@
   such PR it falls back to the previous IceAge-written snapshot. The CLI prints which snapshot it
   will restore and why before reverting (`--dry-run` prints only), and the API returns it as
   `explanation`. Both say that the revert set `table-code.hold=true` and how to clear it.
+- **Stopping or killing the server no longer orphans transform processes or staged inputs (B13).**
+  On Windows the server puts itself in a job object, so a hard kill (`Stop-Process`, a crash) also
+  ends the Python/Node/Bash child it started. At start-up the server removes `iceage_exec_*` staging
+  folders (which hold copies of input rows) older than twice the transform timeout (at least 10
+  minutes). Container runs get a name and label (`iceage.exec=1`) and are removed with
+  `docker rm -f` when they time out. On Linux and macOS a hard kill of a bare-metal server can
+  still leave the child running until it ends or times out; in the container image stopping the
+  container stops it.
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
   commit landing in between could be overwritten. Merges now always go through one REST commit that
