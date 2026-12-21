@@ -128,6 +128,11 @@ impl From<IceAgeError> for ApiError {
                 code: "GIT_ERROR".to_string(),
                 message: msg,
             },
+            IceAgeError::UnsupportedTable(_) => Self {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "UNSUPPORTED_TABLE".to_string(),
+                message: msg,
+            },
             IceAgeError::SandboxUnavailable(_) => Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "SANDBOX_UNAVAILABLE".to_string(),

@@ -22,7 +22,9 @@ use uuid::Uuid;
 
 use iceage_core::security::{validate_alias, validate_identifier};
 use iceage_core::{IceAgeError, Result};
-use iceage_storage::iceberg::{scan_table, write_arrow_snapshot, IcebergRestClient};
+use iceage_storage::iceberg::{
+    scan_table, snapshot_has_delete_files, write_arrow_snapshot, IcebergRestClient, TableMetadata,
+};
 use iceage_storage::routes::StorageRouter;
 
 /// Minimal vendored Spark Connect 4.1.4 / LakeSail 0.8.0 protobuf definitions.
@@ -1194,7 +1196,16 @@ impl<'a> CatalogBridge<'a> {
         if let Some(sail) = self.sail {
             // Brand-new tables (0 snapshots) cannot execute ALTER TABLE ... CREATE BRANCH on Sail;
             // only fall back to REST + Parquet/Avro when writing onto a named branch of a 0-snapshot table.
-            if loaded.metadata.snapshots.is_empty() && branch.is_some() {
+            // LakeSail 0.8 also refuses to overwrite a snapshot with live delete files
+            // (merge-on-read). The native writer replaces every row of the branch, so the rows
+            // written are exactly `aligned` and no deleted row comes back.
+            let base_has_deletes = self.base_has_delete_files(&loaded.metadata, branch).await;
+            if base_has_deletes {
+                tracing::info!(
+                    "{fqn}: the snapshot this write replaces has delete files; writing natively instead of through LakeSail"
+                );
+            }
+            if base_has_deletes || (loaded.metadata.snapshots.is_empty() && branch.is_some()) {
                 return write_arrow_snapshot(
                     self.rest,
                     self.router,
@@ -1245,6 +1256,37 @@ impl<'a> CatalogBridge<'a> {
                 snapshot_props,
             )
             .await
+        }
+    }
+
+    /// Whether the snapshot a write to `branch` replaces (the branch's head, or `main`'s when the
+    /// branch does not exist yet) has live delete files. Uses the snapshot summary when it has
+    /// the delete totals, else reads the manifests; unknown counts as no.
+    async fn base_has_delete_files(&self, metadata: &TableMetadata, branch: Option<&str>) -> bool {
+        let snap = match branch.and_then(|b| metadata.refs.get(b)) {
+            Some(r) => metadata.snapshot_by_id(r.snapshot_id),
+            None => metadata.current_snapshot(),
+        };
+        let Some(snap) = snap else {
+            return false;
+        };
+        let props = &snap.summary.additional_properties;
+        let total = |k: &str| props.get(k).and_then(|v| v.parse::<i64>().ok());
+        let keys = [
+            "total-delete-files",
+            "total-position-deletes",
+            "total-equality-deletes",
+        ];
+        if keys.iter().any(|k| total(k).is_some()) {
+            return keys.iter().any(|k| total(k).unwrap_or(0) > 0);
+        }
+        let snap_id = snap.snapshot_id.to_string();
+        match snapshot_has_delete_files(self.router, metadata, Some(&snap_id)).await {
+            Ok(has) => has,
+            Err(e) => {
+                tracing::debug!("could not list delete files of snapshot {snap_id}: {e}");
+                false
+            }
         }
     }
 

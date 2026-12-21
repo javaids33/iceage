@@ -28,6 +28,12 @@ pub enum IceAgeError {
     #[error("Iceberg catalog/metadata error: {0}")]
     Iceberg(String),
 
+    /// The table uses a layout IceAge's native Iceberg reader or writer cannot handle correctly
+    /// (equality deletes, deletion vectors, an unsupported partition transform, ...). Refused
+    /// instead of returning or writing wrong data.
+    #[error("Unsupported table layout: {0}")]
+    UnsupportedTable(String),
+
     #[error("LakeSail is not configured for catalog '{0}'")]
     SailNotConfigured(String),
 

@@ -1270,6 +1270,7 @@ mod tests {
             snapshots,
             properties: BTreeMap::new(),
             refs,
+            partitioning: Default::default(),
             statistics,
         }
     }
@@ -1415,6 +1416,7 @@ mod tests {
                         max_ref_age_ms: None,
                     },
                 )]),
+                partitioning: Default::default(),
                 statistics: vec![],
             },
         );

@@ -2282,6 +2282,7 @@ dependencies = [
 name = "iceage-exec"
 version = "0.1.1"
 dependencies = [
+ "apache-avro",
  "arrow",
  "arrow-ipc",
  "bytes",

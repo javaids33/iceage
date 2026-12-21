@@ -2011,6 +2011,7 @@ mod tests {
                 snapshots: vec![],
                 properties: req.properties,
                 refs: BTreeMap::new(),
+                partitioning: Default::default(),
                 statistics: vec![],
             };
             guard.insert(fqn, meta.clone());

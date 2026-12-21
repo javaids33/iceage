@@ -57,7 +57,8 @@ use iceage_storage::db::{
     RoleBindingRecord, WorkflowRecord, WorkflowRunRecord, WorkflowStepRecord,
 };
 use iceage_storage::iceberg::{
-    find_code, read_blobs_for_snapshot, scan_table, HOLD_PROPERTY, SUMMARY_SHA, SUMMARY_VERSION,
+    find_code, live_record_count, read_blobs_for_snapshot, scan_table, HOLD_PROPERTY, SUMMARY_SHA,
+    SUMMARY_VERSION,
 };
 use iceage_storage::lineage::{
     BlastRadiusReport, LineageGraph, LineageIntegrationInput, LineageMigrationInput,
@@ -661,12 +662,8 @@ async fn get_catalog_tree(
             let meta = loaded.metadata;
             let cur_snap = meta.current_snapshot();
             let cur_snap_id = cur_snap.map(|s| s.snapshot_id);
-            let total_records = cur_snap.and_then(|s| {
-                s.summary
-                    .additional_properties
-                    .get("total-records")
-                    .and_then(|v| v.parse::<i64>().ok())
-            });
+            let total_records =
+                cur_snap.and_then(|s| live_record_count(&s.summary.additional_properties));
             let branches: Vec<String> = meta.refs.keys().cloned().collect();
 
             let mut code_status = "NONE";
@@ -884,6 +881,10 @@ struct TableDetailDto {
     git_commits: Vec<GitCommitInfo>,
     cron_status: Option<CronStatusDto>,
     preview: Option<QueryResultDto>,
+    /// Why there is no preview, when the table could not be read (for example delete files the
+    /// native reader cannot apply, or no storage route for the table's location).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_error: Option<String>,
     properties: BTreeMap<String, String>,
 }
 
@@ -1074,6 +1075,7 @@ async fn get_table_detail(
     });
 
     // Scan up to 50 rows for immediate data preview
+    let mut preview_error = None;
     let preview = if meta.current_snapshot().is_some() {
         let t0 = Instant::now();
         match scan_table(&router, meta, None, Some(50)).await {
@@ -1097,7 +1099,10 @@ async fn get_table_detail(
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                 })
             }
-            Err(_) => None,
+            Err(e) => {
+                preview_error = Some(redact_secrets(&e.to_string()));
+                None
+            }
         }
     } else {
         None
@@ -1147,6 +1152,7 @@ async fn get_table_detail(
         git_commits,
         cron_status,
         preview,
+        preview_error,
         properties: meta.properties.clone(),
     }))
 }
@@ -1212,6 +1218,7 @@ fn view_detail_dto(catalog_id: &str, fqn: &str, view_val: &serde_json::Value) ->
         git_commits: Vec::new(),
         cron_status: None,
         preview: None,
+        preview_error: None,
         properties: BTreeMap::new(),
     }
 }

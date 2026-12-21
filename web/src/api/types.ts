@@ -253,6 +253,8 @@ export interface TableDetailResponse {
   git_provenance?: GitProvenance | null;
   cron_status?: CronStatus | null;
   preview?: QueryResult | null;
+  /** Why the table could not be previewed (for example delete files IceAge cannot apply). */
+  preview_error?: string | null;
   properties?: Record<string, string>;
 }
 

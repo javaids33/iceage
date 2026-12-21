@@ -18,7 +18,8 @@ use iceage_exec::runner::{
 use iceage_exec::sail::{CatalogBridge, DiffPreview, SailClient};
 use iceage_storage::db::{PullRequestRecord, StateDb};
 use iceage_storage::iceberg::{
-    find_code, IcebergRestClient, TableMetadata, HOLD_PROPERTY, SUMMARY_RUN, SUMMARY_SHA,
+    find_code, live_record_count, IcebergRestClient, TableMetadata, HOLD_PROPERTY, SUMMARY_RUN,
+    SUMMARY_SHA,
 };
 use iceage_storage::lineage::{BlastRadiusReport, LineageGraph, LineageTableInput};
 use iceage_storage::routes::StorageRouter;
@@ -218,11 +219,8 @@ async fn load_base_state(ctx: &CicdContext<'_>, target: &str) -> Result<BaseStat
         return Ok(st);
     };
     st.snapshot = Some(snap.snapshot_id);
-    st.rows = snap
-        .summary
-        .additional_properties
-        .get("total-records")
-        .and_then(|v| v.parse::<i64>().ok());
+    // Live rows (position deletes subtracted; unknown with equality deletes).
+    st.rows = live_record_count(&snap.summary.additional_properties);
     if let Ok(Ok(code)) = find_code(ctx.router, &loaded.metadata, Some(snap.snapshot_id)).await {
         st.pins = read_pins_prop(&code.properties).ok();
         if let Ok(b) = Bundle::unpack(&code.payload) {
@@ -232,6 +230,33 @@ async fn load_base_state(ctx: &CicdContext<'_>, target: &str) -> Result<BaseStat
         st.payload = Some(code.payload);
     }
     Ok(st)
+}
+
+/// Drop `branch` from each target of `bundle` that has it, after a failed PR build, so a failed
+/// build does not leave a half-built `pr_*` branch on the tables.
+async fn drop_failed_candidate_branch(ctx: &CicdContext<'_>, bundle: &Bundle, branch: &str) {
+    if branch == "main" {
+        return;
+    }
+    let Ok(manifest) = bundle.manifest() else {
+        return;
+    };
+    let bridge = ctx.bridge();
+    for t in manifest.targets() {
+        let has_branch = match ctx.rest.load_table_fqn(&t).await {
+            Ok(l) => l.metadata.refs.contains_key(branch),
+            Err(_) => false,
+        };
+        if !has_branch {
+            continue;
+        }
+        match bridge.drop_branch(&t, branch).await {
+            Ok(()) => tracing::info!("PR build failed: dropped branch {branch} from {t}"),
+            Err(e) => tracing::warn!(
+                "PR build failed and branch {branch} could not be dropped from {t}; drop it by hand: {e}"
+            ),
+        }
+    }
 }
 
 fn main_snapshot_info(
@@ -664,7 +689,7 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
     };
 
     let now = Utc::now();
-    let out = build_and_evaluate(
+    let built = build_and_evaluate(
         ctx,
         CandidateSpec {
             pr_id: &pr_id,
@@ -679,7 +704,18 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             lineage_override: req.lineage_override,
         },
     )
-    .await?;
+    .await;
+    let out = match built {
+        Ok(out) => out,
+        Err(e) => {
+            // The branch name was generated for this PR, so nothing else uses it: remove what
+            // the failed build left. A caller-named branch is left alone.
+            if req.branch_name.is_none() || req.is_ab_trial {
+                drop_failed_candidate_branch(ctx, &verified.bundle, &branch_name).await;
+            }
+            return Err(e);
+        }
+    };
 
     let policy = resolve_guardrail(&ctx.db, ctx.catalog_id, &out.targets)?;
     let expires_at = (now + Duration::hours(policy.max_branch_age_hours.max(1))).to_rfc3339();
@@ -954,7 +990,7 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
     }
 
     let now = Utc::now();
-    let out = build_and_evaluate(
+    let built = build_and_evaluate(
         ctx,
         CandidateSpec {
             pr_id: &pr.id,
@@ -969,7 +1005,17 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
             lineage_override: None,
         },
     )
-    .await?;
+    .await;
+    let out = match built {
+        Ok(out) => out,
+        Err(e) => {
+            // The old branch was dropped above; remove whatever the failed rebuild left.
+            if let Ok(bundle) = Bundle::unpack(&code.payload) {
+                drop_failed_candidate_branch(ctx, &bundle, &pr.branch_name).await;
+            }
+            return Err(e);
+        }
+    };
 
     let policy = resolve_guardrail(&ctx.db, ctx.catalog_id, &out.targets)?;
     pr.status = out.status.to_string();
