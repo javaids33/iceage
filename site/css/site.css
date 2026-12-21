@@ -309,13 +309,14 @@ p code, li code, td code { white-space: nowrap; }
 .brand { display: flex; flex: none; }
 .brand img { width: 168px; height: auto; }
 
-.nav { display: flex; align-items: center; gap: 22px; margin-left: auto; }
+.nav { display: flex; align-items: center; gap: 16px; margin-left: auto; }
 .nav__list { display: flex; gap: 4px; list-style: none; margin: 0; padding: 0; }
 .nav__list a {
   display: block;
-  padding: 8px 12px;
+  padding: 8px 9px;
   color: #cfe6f6;
-  font-size: 0.95rem;
+  font-size: 0.93rem;
+  white-space: nowrap;
   font-weight: 500;
   text-decoration: none;
 }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>IceAge: code-aware change control for Apache Iceberg™</title>
-  <meta name="description" content="IceAge is an open-source server for Apache Iceberg tables. Every change is reviewed before it lands, tied to the code and inputs that built it, and undone together with that code. It runs on the catalog you already have, in one Rust binary.">
+  <meta name="description" content="IceAge is an open-source server for Apache Iceberg tables. Every change goes on a branch and through checks before it lands, is tied to the code and inputs that built it, and undone together with that code. It runs on the catalog you already have, in one Rust binary.">
   <meta name="theme-color" content="#0b2545">
   <link rel="canonical" href="https://iceage-git.pages.dev/">
   <meta property="og:site_name" content="IceAge">
@@ -22,9 +22,9 @@
   <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/og-card.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
-  <script src="js/theme.js?v=20261221-14"></script>
-  <link rel="stylesheet" href="css/site.css?v=20261221-14">
-  <script src="js/site.js?v=20261221-14" defer></script>
+  <script src="js/theme.js?v=20261221-15"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-15">
+  <script src="js/site.js?v=20261221-15" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -79,7 +79,7 @@
   <div class="hero__copy wrap">
     <p class="hero__kicker"><span class="hero__kicker-gem" aria-hidden="true"></span>Open source, for Apache Iceberg™ tables. By a data engineer, for data engineers.</p>
     <h1 id="hero-title" class="hero__title">Tables that remember the code that made them.</h1>
-    <p class="hero__lede">Every change to a table is reviewed before it lands, tied to the exact code and input snapshots that built it, and undone together with that code if it turns out wrong. IceAge runs on the Iceberg catalog you already have, so your engines keep working the way they do today.</p>
+    <p class="hero__lede">Every change to a table goes on a branch and passes its checks, and if you want, someone else&#8217;s review, before it lands. It is tied to the exact code and input snapshots that built it, and can be undone together with that code if it turns out wrong. IceAge runs on the Iceberg catalog you already have, so your engines keep working the way they do today.</p>
     <div class="hero__actions">
       <a class="btn btn--ice" href="demo/">Watch the guided demo</a>
       <a class="btn btn--glass" href="play/?scenario=acme">Open the playground</a>
