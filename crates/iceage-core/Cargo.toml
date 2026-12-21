@@ -23,6 +23,7 @@ reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+sqlparser = { version = "0.52", features = ["visitor"] }
 tar = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

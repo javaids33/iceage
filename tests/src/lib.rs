@@ -82,16 +82,28 @@ pub fn live_router() -> StorageRouter {
     StorageRouter::new(routes)
 }
 
+/// Prefix of the namespaces the live tests create and may drop: `iceage_test` unless
+/// `ICEAGE_TEST_NAMESPACE_PREFIX` sets another (letters, digits and `_` only), so a run against a
+/// shared catalog can keep to a namespace family agreed with its owners.
+pub fn test_namespace_prefix() -> String {
+    std::env::var("ICEAGE_TEST_NAMESPACE_PREFIX")
+        .ok()
+        .map(|p| p.trim().trim_end_matches('_').to_string())
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or_else(|| "iceage_test".to_string())
+}
+
+/// A fresh namespace name: `<prefix>_<8 hex>`.
 pub fn unique_test_namespace() -> String {
     let short = Uuid::new_v4().simple().to_string();
-    format!("iceage_test_{}", &short[..8])
+    format!("{}_{}", test_namespace_prefix(), &short[..8])
 }
 
 /// Drops all tables and views inside `ns`, then drops `ns`. Safe to call on partially
 /// populated ephemeral namespaces.
 pub async fn cleanup_ephemeral_namespace(client: &IcebergRestClient, ns: &str) -> Result<()> {
     assert!(
-        ns.starts_with("iceage_test_"),
+        ns.starts_with(&format!("{}_", test_namespace_prefix())),
         "refusing to clean up non-test namespace {ns:?}"
     );
     if let Ok(tables) = client.list_tables(ns).await {

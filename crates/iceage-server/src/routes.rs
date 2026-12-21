@@ -8,7 +8,7 @@ use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
-use tower_http::cors::CorsLayer;
+use sha2::{Digest, Sha256};
 
 use iceage_cicd::alerts::UpsertWebhookRequest;
 use iceage_cicd::channels::{
@@ -251,11 +251,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/plugins/{id}/toggle", post(toggle_plugin_handler))
         .route("/api/plugins/{id}/execute", post(execute_plugin_handler))
         .fallback(static_or_spa_fallback)
+        // Role check and audit for every state-changing route (see `guard::ROUTE_POLICIES`).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::guard::enforce_route_policy,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::auth::require_auth_when_enforced,
         ))
-        .layer(CorsLayer::permissive())
+        // Same-origin only unless ICEAGE_CORS_ALLOWED_ORIGINS lists more (see `guard::cors_layer`).
+        .layer(crate::guard::cors_layer(
+            &crate::guard::allowed_origins_from_env(),
+        ))
         .with_state(state)
 }
 
@@ -1898,27 +1906,73 @@ struct SqlInput {
 
 async fn run_sql_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     headers: HeaderMap,
-    Path((catalog_id, _fqn)): Path<(String, String)>,
+    Path((catalog_id, fqn)): Path<(String, String)>,
     Json(req): Json<SqlInput>,
 ) -> ApiResult<Json<QueryResultDto>> {
+    user.require(Role::Viewer, "table.sql")?;
     let trimmed = req.sql.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::bad_request("SQL query cannot be empty"));
+    // Every query is audited: who, which catalog, a hash and a short prefix of the text, and
+    // whether it ran.
+    let sql_digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
+    let sql_prefix: String = redact_secrets(trimmed).chars().take(200).collect();
+    let audit = |outcome: &str, status: u16, extra: serde_json::Value| {
+        let mut details = serde_json::json!({
+            "fqn": fqn,
+            "sql_sha256": sql_digest,
+            "sql_prefix": sql_prefix,
+            "sql_bytes": trimmed.len(),
+        });
+        if let (Some(d), Some(e)) = (details.as_object_mut(), extra.as_object()) {
+            d.extend(e.clone());
+        }
+        record_audit(
+            &state,
+            &user,
+            "table.sql",
+            "table",
+            Some(fqn.clone()),
+            Some(catalog_id.clone()),
+            outcome,
+            status as i64,
+            details,
+        );
+    };
+    // Viewers may call this route and the engine writes straight to `main`, so only a single
+    // read-only query may reach it (see `iceage_core::sql_guard`).
+    if let Err(e) = iceage_core::sql_guard::validate_read_only_query(trimmed) {
+        let err = ApiError::from(e);
+        audit("DENIED", 400, serde_json::json!({ "reason": err.message }));
+        return Err(err);
     }
-    let upper = trimmed.to_ascii_uppercase();
-    if !(upper.starts_with("SELECT ")
-        || upper.starts_with("WITH ")
-        || upper.starts_with("SHOW ")
-        || upper.starts_with("DESCRIBE ")
-        || upper.starts_with("EXPLAIN "))
-    {
-        return Err(ApiError::bad_request(
-            "SQL preview only allows SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN queries",
-        ));
+    match run_sql_preview(&state, &headers, &catalog_id, trimmed).await {
+        Ok(res) => {
+            audit(
+                "SUCCESS",
+                200,
+                serde_json::json!({ "row_count": res.row_count, "elapsed_ms": res.elapsed_ms }),
+            );
+            Ok(Json(res))
+        }
+        Err(err) => {
+            audit(
+                "FAILED",
+                err.status.as_u16(),
+                serde_json::json!({ "reason": err.message }),
+            );
+            Err(err)
+        }
     }
+}
 
-    let cat = state.catalog_record(&catalog_id)?;
+async fn run_sql_preview(
+    state: &AppState,
+    headers: &HeaderMap,
+    catalog_id: &str,
+    trimmed: &str,
+) -> ApiResult<QueryResultDto> {
+    let cat = state.catalog_record(catalog_id)?;
     let sail = state
         .sail_client(&cat)?
         .ok_or_else(|| IceAgeError::SailNotConfigured(cat.id.clone()))?;
@@ -1952,12 +2006,12 @@ async fn run_sql_handler(
         row_count as i64,
     );
 
-    Ok(Json(QueryResultDto {
+    Ok(QueryResultDto {
         columns,
         rows,
         row_count,
         elapsed_ms: t0.elapsed().as_millis() as u64,
-    }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3578,9 +3632,28 @@ struct OpenPrFromGitInput {
 
 async fn open_pr_from_git(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
     Json(req): Json<OpenPrFromGitInput>,
 ) -> ApiResult<Json<PullRequestDto>> {
+    user.require(Role::Engineer, "pr.open_from_git")?;
+    // The author is always the caller. Naming someone else would let the caller approve their
+    // own change under `require_independent_approver`, so a different name is refused.
+    if let Some(named) = req
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if named != user.subject() {
+            return Err(ApiError::forbidden(format!(
+                "author {named:?} does not match the authenticated identity {:?}; \
+                 pull requests are opened under the caller",
+                user.subject()
+            )));
+        }
+    }
+    let author = user.subject().to_string();
     if let Some(ref t) = req.target {
         validate_identifier(t, true)?;
     }
@@ -3649,10 +3722,7 @@ async fn open_pr_from_git(
                 .description
                 .or_else(|| packaged.provenance.message.clone())
                 .unwrap_or_default(),
-            author: req
-                .author
-                .or_else(|| packaged.provenance.author.clone())
-                .unwrap_or_else(|| "git-sync".to_string()),
+            author: author.clone(),
             payload: packaged.bundle.pack()?,
             signed_props: packaged.signed_props,
             branch_name: req.branch_name,
@@ -3665,6 +3735,25 @@ async fn open_pr_from_git(
         },
     )
     .await?;
+    record_audit(
+        &state,
+        &user,
+        "pr.open_from_git",
+        "pull_request",
+        Some(details.pr.id.clone()),
+        Some(cat.id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "pr_number": details.pr.number,
+            "author": author,
+            "git_repo_id": details.pr.git_repo_id,
+            "git_ref": details.pr.git_ref,
+            "git_commit_sha": details.pr.git_commit_sha,
+            "git_commit_author": packaged.provenance.author,
+            "status": details.pr.status,
+        }),
+    );
 
     let runs = map_workflow_runs_with_steps(details.workflow_runs, &wf_names);
     Ok(Json(map_pr_to_dto(details.pr, Some(runs))))
@@ -5604,7 +5693,7 @@ async fn seed_multibranch_handler(
     user: AuthenticatedUser,
     body: Option<Json<SeedDemoInput>>,
 ) -> ApiResult<Json<SeedMultibranchResponse>> {
-    user.require(Role::Engineer, "demo.seed_multibranch")?;
+    user.require(Role::Admin, "demo.seed_multibranch")?;
     let cat_id = body
         .and_then(|b| b.0.catalog_id)
         .filter(|s| !s.trim().is_empty())

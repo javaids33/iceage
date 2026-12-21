@@ -2270,6 +2270,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlparser",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -2284,6 +2285,7 @@ version = "0.1.1"
 dependencies = [
  "arrow",
  "arrow-ipc",
+ "axum 0.8.9",
  "bytes",
  "chrono",
  "ed25519-dalek",

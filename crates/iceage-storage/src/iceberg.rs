@@ -900,16 +900,31 @@ impl IcebergRestClient {
         self.commit_table(&ns, &table, &req).await
     }
 
-    pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<CommitTableResponse> {
-        validate_identifier(branch, false)?;
-        if branch == "main" {
-            return Err(IceAgeError::InvalidInput(
-                "cannot drop 'main' branch".into(),
-            ));
-        }
+    /// Loads `fqn` and checks that `branch` may be dropped: never `main`, never a tag. Returns the
+    /// ref's current snapshot, or `None` when the ref does not exist. Every drop path (REST and
+    /// Spark Connect) calls this first.
+    pub async fn check_branch_droppable(&self, fqn: &str, branch: &str) -> Result<Option<i64>> {
+        refuse_protected_ref_name(branch)?;
         let (ns, table) = TableIdent::parse(fqn)?;
+        let loaded = self.load_table(&ns, &table).await?;
+        droppable_branch_snapshot(&loaded.metadata, fqn, branch)
+    }
+
+    pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<CommitTableResponse> {
+        let current = self.check_branch_droppable(fqn, branch).await?;
+        let (ns, table) = TableIdent::parse(fqn)?;
+        // If the ref moved or was replaced since the check, the catalog rejects the commit.
+        let requirements = current
+            .map(|snap| {
+                vec![serde_json::json!({
+                    "type": "assert-ref-snapshot-id",
+                    "ref": branch,
+                    "snapshot-id": snap,
+                })]
+            })
+            .unwrap_or_default();
         let req = CommitTableRequest {
-            requirements: vec![],
+            requirements,
             updates: vec![serde_json::json!({
                 "action": "remove-snapshot-ref",
                 "ref-name": branch,
@@ -1228,6 +1243,34 @@ pub async fn read_blobs_for_snapshot(
 
 /// Find attached `rustlake-table-code-v1` code for `snapshot_id` (or `main`), walking
 /// `replace` compaction snapshots and classifying stripped stats / unmanaged writes.
+/// Refuses ref names that may never be dropped, before any catalog call.
+pub fn refuse_protected_ref_name(name: &str) -> Result<()> {
+    validate_identifier(name, false)?;
+    if name == "main" {
+        return Err(IceAgeError::InvalidInput(
+            "cannot drop 'main' branch".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The snapshot `name` points at, if it is a branch that may be dropped. Tags are immutable
+/// release markers, so dropping one through the branch endpoint is refused.
+pub fn droppable_branch_snapshot(
+    metadata: &TableMetadata,
+    fqn: &str,
+    name: &str,
+) -> Result<Option<i64>> {
+    refuse_protected_ref_name(name)?;
+    match metadata.refs.get(name) {
+        Some(r) if r.ref_type.eq_ignore_ascii_case("tag") => Err(IceAgeError::Conflict(format!(
+            "{name:?} on {fqn} is a tag; IceAge does not drop or move tags"
+        ))),
+        Some(r) => Ok(Some(r.snapshot_id)),
+        None => Ok(None),
+    }
+}
+
 pub async fn find_code(
     router: &StorageRouter,
     metadata: &TableMetadata,

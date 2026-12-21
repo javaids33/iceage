@@ -10,5 +10,6 @@ pub mod pr_rules;
 pub mod puffin;
 pub mod rbac;
 pub mod security;
+pub mod sql_guard;
 
 pub use error::{IceAgeError, Result};
