@@ -1,0 +1,7 @@
+{
+  "action": "notify",
+  "name": "refused at an undeclared hook point",
+  "context": {"hook_point": "pre-merge"},
+  "secrets": {"SLACK_WEBHOOK_URL": "{{capture_url}}/services/T000/B000/XXXXXXXX"},
+  "expect": {"error_contains": "not permitted to run at hook point"}
+}

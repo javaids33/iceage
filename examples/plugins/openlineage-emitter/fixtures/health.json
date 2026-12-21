@@ -1,0 +1,5 @@
+{
+  "action": "health_check",
+  "secrets": {"OPENLINEAGE_URL": "{{capture_url}}/api/v1/lineage"},
+  "expect": {"status": "passed"}
+}

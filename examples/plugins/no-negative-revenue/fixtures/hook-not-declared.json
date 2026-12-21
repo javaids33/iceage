@@ -1,0 +1,7 @@
+{
+  "action": "check",
+  "name": "refused at an undeclared hook point",
+  "inputs": {"data": {"rows": []}},
+  "context": {"hook_point": "post-merge"},
+  "expect": {"error_contains": "not permitted to run at hook point"}
+}

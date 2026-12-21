@@ -1,0 +1,15 @@
+{
+  "action": "check",
+  "name": "clean branch passes",
+  "inputs": {
+    "column": "revenue",
+    "max_change_pct": 50,
+    "data": {
+      "rows": [{"order_id": 1, "revenue": 10.5}, {"order_id": 2, "revenue": 0}],
+      "branch_count": [{"n": 2}],
+      "main_count": [{"n": 2}]
+    }
+  },
+  "context": {"hook_point": "pre-merge", "targets": "plugins_demo.orders"},
+  "expect": {"status": "passed"}
+}

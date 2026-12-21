@@ -1,0 +1,54 @@
+# Emits an OpenLineage RunEvent (spec 2-0-2) after a merge or revert, so Marquez, DataHub,
+# OpenMetadata or any OpenLineage HTTP endpoint sees which Iceberg tables IceAge changed.
+# Spec: https://openlineage.io/spec/2-0-2/OpenLineage.json  (RunEvent requires eventTime,
+# producer, schemaURL, run.runId (UUID), job.namespace/name; datasets need namespace/name.)
+api_version: 1
+id: openlineage-emitter
+name: OpenLineage Emitter
+version: 0.1.0
+description: Posts an OpenLineage RunEvent for every merged or reverted Data PR.
+kind: http
+entrypoint: "${secret:OPENLINEAGE_URL}"   # e.g. http://marquez:5000/api/v1/lineage
+license: Apache-2.0
+capabilities:
+  - workflow_action
+permissions:
+  network: ["secret:OPENLINEAGE_URL"]
+  secrets: [OPENLINEAGE_URL]
+  hooks: [post-merge, post-rollback]
+  filesystem: none
+http:
+  protocol: webhook
+  method: POST
+  body:
+    eventType: COMPLETE
+    eventTime: "{{now}}"
+    producer: "https://github.com/javaids33/iceage/tree/main/examples/plugins/openlineage-emitter"
+    schemaURL: "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent"
+    run:
+      runId: "{{run_id}}"
+      facets:
+        iceage:
+          _producer: "https://github.com/javaids33/iceage/tree/main/examples/plugins/openlineage-emitter"
+          _schemaURL: "https://github.com/javaids33/iceage/blob/main/docs/PLUGINS.md#openlineage-facet"
+          event: "{{context.event}}"
+          contextId: "{{context.context_id}}"
+          prNumber: "{{context.pr_number}}"
+          prTitle: "{{context.pr_title}}"
+          branch: "{{context.branch}}"
+    job:
+      namespace: "iceage://{{context.catalog_id}}"
+      name: "{{context.hook_point}}:{{context.targets}}"
+    inputs: []
+    outputs:
+      $each: targets
+      $template:
+        namespace: "iceage://{{context.catalog_id}}"
+        name: "{{item}}"
+actions:
+  - name: emit
+    description: Post one RunEvent describing the tables the merge or revert changed
+    inputs_schema: {}
+  - name: health_check
+    description: Checks OPENLINEAGE_URL is set and allowed; sends nothing
+    inputs_schema: {}

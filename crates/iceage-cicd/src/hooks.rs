@@ -28,10 +28,13 @@ use iceage_storage::routes::StorageRouter;
 
 use crate::alerts::{AlertCategory, AlertEngine, AlertSeverity, NewAlert};
 
+/// `merge-blocked` is notify-only: it fires when guardrails or a critical `pre-merge` hook refuse a
+/// merge, and its own failures never change the outcome.
 pub const HOOK_POINTS: &[&str] = &[
     "pre-build",
     "pre-merge",
     "post-merge",
+    "merge-blocked",
     "pre-rollback",
     "post-rollback",
 ];
@@ -106,6 +109,128 @@ pub fn hook_scope_matches(scope: &str, catalog_id: &str, targets: &[String]) -> 
     false
 }
 
+/// Split a plugin hook reference: `plugin/<id>/<action>` optionally followed by whitespace and a
+/// JSON object of inputs, e.g. `plugin/no-negative-revenue/check {"column":"revenue"}`.
+pub fn parse_plugin_hook_ref(raw: &str) -> Result<(String, String, serde_json::Value)> {
+    let trimmed = raw.trim();
+    let (head, rest) = match trimmed.find(char::is_whitespace) {
+        Some(i) => (&trimmed[..i], trimmed[i..].trim()),
+        None => (trimmed, ""),
+    };
+    let head = head.strip_prefix("plugin/").unwrap_or(head);
+    let (plugin_id, action) = head.split_once('/').ok_or_else(|| {
+        IceAgeError::InvalidInput(format!(
+            "plugin hook ref must be 'plugin/<plugin_id>/<action> [json inputs]', got {raw:?}"
+        ))
+    })?;
+    if plugin_id.is_empty() || action.is_empty() || action.contains('/') {
+        return Err(IceAgeError::InvalidInput(format!(
+            "plugin hook ref must be 'plugin/<plugin_id>/<action> [json inputs]', got {raw:?}"
+        )));
+    }
+    let inputs = if rest.is_empty() {
+        serde_json::json!({})
+    } else {
+        let v: serde_json::Value = serde_json::from_str(rest).map_err(|e| {
+            IceAgeError::InvalidInput(format!("plugin hook inputs must be a JSON object: {e}"))
+        })?;
+        if !v.is_object() {
+            return Err(IceAgeError::InvalidInput(
+                "plugin hook inputs must be a JSON object".into(),
+            ));
+        }
+        v
+    };
+    Ok((plugin_id.to_string(), action.to_string(), inputs))
+}
+
+/// Machine event name passed to plugins as `context.event`.
+pub fn hook_event_name(point: &str) -> &'static str {
+    match point {
+        "pre-build" => "pr.building",
+        "pre-merge" => "pr.merging",
+        "post-merge" => "pr.merged",
+        "merge-blocked" => "pr.blocked",
+        "pre-rollback" => "table.reverting",
+        "post-rollback" => "table.reverted",
+        _ => "hook",
+    }
+}
+
+fn hook_event_label(point: &str) -> &'static str {
+    match point {
+        "pre-build" => "is building",
+        "pre-merge" => "is about to merge",
+        "post-merge" => "merged",
+        "merge-blocked" => "was blocked",
+        "pre-rollback" => "is being reverted",
+        "post-rollback" => "reverted",
+        _ => "hook",
+    }
+}
+
+const DATA_INPUT_DEFAULT_LIMIT: usize = 10_000;
+const DATA_INPUT_MAX_LIMIT: usize = 100_000;
+
+/// Run a plugin's declared `data` queries on Sail for the hook's primary target and return
+/// `{name: [rows...]}`. `{{table}}` is the target on the hook's branch, `{{main_table}}` on main.
+async fn fetch_plugin_data_inputs(
+    info: &iceage_core::plugin::PluginInfo,
+    ctx: &HookContext<'_>,
+) -> Result<serde_json::Value> {
+    let sail = ctx.sail.ok_or_else(|| {
+        IceAgeError::Plugin(format!(
+            "plugin {} declares data inputs but no Sail engine is configured for catalog {}",
+            info.id, ctx.catalog_id
+        ))
+    })?;
+    let primary = ctx.targets.first().ok_or_else(|| {
+        IceAgeError::Plugin(format!(
+            "plugin {} declares data inputs but the hook has no target table",
+            info.id
+        ))
+    })?;
+    validate_identifier(primary, true)?;
+    let table_ref = match ctx.branch {
+        Some(b) if b != "main" => {
+            validate_identifier(b, false)?;
+            format!("{primary}.branch_{b}")
+        }
+        _ => primary.clone(),
+    };
+    let mut out = serde_json::Map::new();
+    for d in &info.data_inputs {
+        let sql = d
+            .sql
+            .replace("{{table}}", &table_ref)
+            .replace("{{main_table}}", primary);
+        let t = sql.trim().trim_end_matches(';').trim().to_string();
+        let upper = t.to_ascii_uppercase();
+        if !(upper.starts_with("SELECT ") || upper.starts_with("WITH ")) || t.contains(';') {
+            return Err(IceAgeError::Plugin(format!(
+                "plugin {} data input {:?} is not a single read-only query",
+                info.id, d.name
+            )));
+        }
+        let limit = d
+            .limit
+            .unwrap_or(DATA_INPUT_DEFAULT_LIMIT)
+            .min(DATA_INPUT_MAX_LIMIT);
+        let batches = sail.sql_query(&t).await.map_err(|e| {
+            IceAgeError::Plugin(format!(
+                "plugin {} data input {:?} query failed: {e}",
+                info.id, d.name
+            ))
+        })?;
+        let rows = iceage_exec::sail::batches_to_json_rows(&batches, limit);
+        out.insert(
+            d.name.clone(),
+            serde_json::Value::Array(rows.into_iter().map(serde_json::Value::Object).collect()),
+        );
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
 pub struct HookContext<'a> {
     pub context_id: &'a str,
     pub catalog_id: &'a str,
@@ -153,6 +278,9 @@ impl HookEngine {
             return Err(IceAgeError::InvalidInput(
                 "hook timeout_sec must be > 0".into(),
             ));
+        }
+        if req.kind == "plugin" {
+            parse_plugin_hook_ref(&req.command_or_ref)?;
         }
         let id = req.id.unwrap_or_else(StateDb::new_id);
         let existing = self.db.list_hooks(None)?.into_iter().find(|h| h.id == id);
@@ -212,7 +340,7 @@ impl HookEngine {
             self.db.insert_hook_execution(&rec)?;
             records.push(rec.clone());
 
-            if !ok && h.critical && point != "post-merge" {
+            if !ok && h.critical && point != "post-merge" && point != "merge-blocked" {
                 return Err(IceAgeError::HookFailed {
                     hook: h.name,
                     message: rec.output_text,
@@ -417,13 +545,23 @@ impl HookEngine {
         hook: &HookRecord,
         ctx: &HookContext<'_>,
     ) -> (bool, String, i64) {
+        self.execute_single_hook_with(hook, ctx, &BTreeMap::new())
+            .await
+    }
+
+    async fn execute_single_hook_with(
+        &self,
+        hook: &HookRecord,
+        ctx: &HookContext<'_>,
+        extra: &BTreeMap<String, String>,
+    ) -> (bool, String, i64) {
         let start = Instant::now();
         let timeout = Duration::from_secs(hook.timeout_sec.max(1) as u64);
 
         let res = match hook.kind.as_str() {
             "sql" => self.exec_sql_hook(hook, ctx).await,
             "exec" => self.exec_shell_hook(hook, ctx, timeout).await,
-            "plugin" => self.exec_plugin_hook(hook, ctx).await,
+            "plugin" => self.exec_plugin_hook(hook, ctx, extra).await,
             "http" => self.exec_http_hook(hook, ctx, timeout).await,
             other => Err(IceAgeError::InvalidInput(format!(
                 "unknown hook kind {other:?}"
@@ -558,48 +696,142 @@ impl HookEngine {
         }
     }
 
-    async fn exec_plugin_hook(&self, hook: &HookRecord, ctx: &HookContext<'_>) -> Result<String> {
+    async fn exec_plugin_hook(
+        &self,
+        hook: &HookRecord,
+        ctx: &HookContext<'_>,
+        extra: &BTreeMap<String, String>,
+    ) -> Result<String> {
         let exec = ctx
             .plugins
             .as_deref()
             .ok_or_else(|| IceAgeError::Plugin("plugin hook requires PluginExecutor".into()))?;
-        let trimmed = hook
-            .command_or_ref
-            .trim()
-            .strip_prefix("plugin/")
-            .unwrap_or(hook.command_or_ref.trim());
-        let (plugin_id, action) = trimmed.split_once('/').ok_or_else(|| {
-            IceAgeError::InvalidInput(format!(
-                "plugin hook ref must be '<plugin_id>/<action>', got {:?}",
-                hook.command_or_ref
-            ))
-        })?;
+        let (plugin_id, action, mut inputs) = parse_plugin_hook_ref(&hook.command_or_ref)?;
+        let mut context = self.plugin_hook_context(hook, ctx, extra);
+
+        // Host-run read-only queries the plugin declared (`data:` in its manifest).
+        let info = exec
+            .list_plugins()
+            .await?
+            .into_iter()
+            .find(|p| p.id == plugin_id);
+        if let Some(info) = info.as_ref().filter(|i| !i.data_inputs.is_empty()) {
+            let data = fetch_plugin_data_inputs(info, ctx).await?;
+            if let serde_json::Value::Object(ref mut m) = inputs {
+                m.insert("data".into(), data);
+            }
+            context.insert("data_inputs".into(), info.data_inputs.len().to_string());
+        }
+
+        let resp = exec
+            .execute_action(PluginActionRequest {
+                plugin_id: plugin_id.clone(),
+                action: action.clone(),
+                inputs,
+                context,
+            })
+            .await?;
+
+        let failed_checks: Vec<String> = resp
+            .checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| {
+                if c.detail.is_empty() {
+                    c.name.clone()
+                } else {
+                    format!("{}: {}", c.name, c.detail)
+                }
+            })
+            .collect();
+        if resp.status == "passed" {
+            Ok(resp.logs.join("\n"))
+        } else {
+            let mut parts = resp.logs.clone();
+            parts.extend(failed_checks);
+            Err(IceAgeError::Plugin(format!(
+                "plugin {plugin_id}/{action} failed: {}",
+                parts.join("; ")
+            )))
+        }
+    }
+
+    /// Context every plugin hook receives: where it runs, what happened, and a one-line summary.
+    fn plugin_hook_context(
+        &self,
+        hook: &HookRecord,
+        ctx: &HookContext<'_>,
+        extra: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
         let mut context = BTreeMap::new();
         context.insert("hook_point".into(), hook.point.clone());
+        context.insert("hook_name".into(), hook.name.clone());
+        context.insert("event".into(), hook_event_name(&hook.point).to_string());
         context.insert("context_id".into(), ctx.context_id.to_string());
         context.insert("catalog_id".into(), ctx.catalog_id.to_string());
         context.insert("targets".into(), ctx.targets.join(","));
         if let Some(b) = ctx.branch {
             context.insert("branch".into(), b.to_string());
         }
-
-        let resp = exec
-            .execute_action(PluginActionRequest {
-                plugin_id: plugin_id.to_string(),
-                action: action.to_string(),
-                inputs: serde_json::json!({}),
-                context,
-            })
-            .await?;
-
-        if resp.status == "passed" {
-            Ok(resp.logs.join("\n"))
-        } else {
-            Err(IceAgeError::Plugin(format!(
-                "plugin {plugin_id}/{action} failed: {}",
-                resp.logs.join("; ")
-            )))
+        let mut subject = String::new();
+        if let Ok(Some(pr)) = self.db.get_pull_request(ctx.context_id) {
+            if pr.id == ctx.context_id {
+                context.insert("pr_number".into(), pr.number.to_string());
+                context.insert("pr_title".into(), pr.title.clone());
+                context.insert("pr_author".into(), pr.author.clone());
+                context.insert("pr_branch".into(), pr.branch_name.clone());
+                subject = format!("PR #{} \"{}\" by {}", pr.number, pr.title, pr.author);
+            }
         }
+        for (k, v) in extra {
+            context.insert(k.clone(), v.clone());
+        }
+        let label = hook_event_label(&hook.point);
+        let targets = ctx.targets.join(", ");
+        let mut summary = if subject.is_empty() {
+            format!("{label}: {targets}")
+        } else {
+            format!("{subject} {label}: {targets}")
+        };
+        if let Some(r) = extra.get("reason").filter(|r| !r.is_empty()) {
+            summary.push_str(&format!(" — {r}"));
+        }
+        context.insert("summary".into(), redact_secrets(&summary));
+        context
+    }
+
+    /// Run notify-only hooks (e.g. `merge-blocked`). Failures are recorded but never returned, so
+    /// a broken notifier cannot change the outcome it is reporting.
+    pub async fn notify_hooks(
+        &self,
+        point: &str,
+        ctx: &HookContext<'_>,
+        extra: &BTreeMap<String, String>,
+    ) -> Vec<HookExecutionRecord> {
+        let mut records = Vec::new();
+        let Ok(hooks) = self.db.list_hooks(Some(point)) else {
+            return records;
+        };
+        for h in hooks {
+            if !h.enabled || !hook_scope_matches(&h.scope, ctx.catalog_id, ctx.targets) {
+                continue;
+            }
+            let (ok, output, duration_ms) = self.execute_single_hook_with(&h, ctx, extra).await;
+            let rec = HookExecutionRecord {
+                id: StateDb::new_id(),
+                hook_id: h.id.clone(),
+                point: point.to_string(),
+                context_id: ctx.context_id.to_string(),
+                status: if ok { "PASSED" } else { "FAILED" }.to_string(),
+                auto_rolled_back: false,
+                output_text: redact_secrets(&output),
+                duration_ms,
+                executed_at: Utc::now().to_rfc3339(),
+            };
+            let _ = self.db.insert_hook_execution(&rec);
+            records.push(rec);
+        }
+        records
     }
 
     async fn exec_http_hook(

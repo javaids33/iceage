@@ -547,6 +547,77 @@ pub enum PluginCommands {
         #[arg(long)]
         table: Option<String>,
     },
+    /// Install a plugin from its author's release: github:org/repo@vX.Y.Z[#subdir],
+    /// git+URL@tag, an https .iceage-plugin.tar.gz URL, registry:<id>, or a local directory.
+    /// Shows the requested permissions; nothing is installed without --approve.
+    Install {
+        source: String,
+        /// Approve the permissions shown and install
+        #[arg(long)]
+        approve: bool,
+        /// Expected SHA-256 of the downloaded archive (URL sources)
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Expected package digest (sha256:<hex>)
+        #[arg(long)]
+        digest: Option<String>,
+        /// Require the package to be signed by this Ed25519 public key (hex)
+        #[arg(long)]
+        publisher_key: Option<String>,
+        /// Refuse unsigned packages
+        #[arg(long)]
+        require_signed: bool,
+    },
+    /// Show newer tags of an installed plugin, or move it to one (--to TAG --yes)
+    Update {
+        id: String,
+        /// Tag to move to; without it, lists available tags
+        #[arg(long)]
+        to: Option<String>,
+        /// Confirm the update
+        #[arg(long)]
+        yes: bool,
+        /// Approve permissions the new version adds
+        #[arg(long)]
+        approve: bool,
+        /// Accept a release signed by a different publisher key
+        #[arg(long)]
+        allow_publisher_change: bool,
+    },
+    /// Uninstall a plugin (refuses while hooks use it unless --force, which disables them)
+    Remove {
+        id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Conformance-test a plugin directory: manifest, health_check, each action vs fixtures
+    Test {
+        dir: PathBuf,
+        /// Fail actions that have no fixture
+        #[arg(long)]
+        strict: bool,
+        /// Fixture directory (default <dir>/fixtures)
+        #[arg(long)]
+        fixtures: Option<PathBuf>,
+    },
+    /// Build a release package: <id>-<version>.iceage-plugin.tar.gz + SHA256SUMS (+ signature)
+    Pack {
+        dir: PathBuf,
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+        /// File holding the publisher's Ed25519 private key (hex)
+        #[arg(long)]
+        signing_key_file: Option<PathBuf>,
+    },
+    /// Generate a publisher signing key (private key written to --out, public key printed)
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print the package digest of a plugin directory
+    Digest { dir: PathBuf },
+    /// Search the plugin registry index
+    Search { query: Option<String> },
 }
 
 #[derive(Debug, Subcommand)]

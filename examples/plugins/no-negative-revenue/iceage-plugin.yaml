@@ -1,0 +1,46 @@
+# IceAge plugin manifest (contract: docs/PLUGINS.md in the IceAge repo)
+api_version: 1
+id: no-negative-revenue
+name: No Negative Revenue
+version: 0.1.0
+description: >-
+  Pre-merge quality gate in WebAssembly. Blocks a Data PR whose branch has negative revenue,
+  or whose row count moved more than max_change_pct percent from main.
+kind: wasi
+entrypoint: ./plugin.wasm
+license: Apache-2.0
+capabilities:
+  - quality_check
+# Uncomment after `iceage plugins keygen --out publisher.key` and sign releases with
+# `iceage plugins pack . --signing-key-file publisher.key`.
+# publisher:
+#   name: Your Name
+#   key: <64 hex chars printed by keygen>
+permissions:
+  network: []            # WASI has no network; declaring hosts here is rejected
+  secrets: []
+  hooks: [pre-merge, pre-build]
+  filesystem: read_only_inputs   # rows below arrive as read-only files under /inputs
+data:
+  # IceAge runs these read-only queries on Sail and hands the rows to the module.
+  # {{table}} is the PR branch of the hook's target table; {{main_table}} is main.
+  - name: rows
+    sql: "SELECT * FROM {{table}}"
+    limit: 100000
+  - name: branch_count
+    sql: "SELECT COUNT(*) AS n FROM {{table}}"
+  - name: main_count
+    sql: "SELECT COUNT(*) AS n FROM {{main_table}}"
+actions:
+  - name: check
+    description: Fail on negative values in `column` or a row-count swing larger than max_change_pct
+    inputs_schema:
+      column: string
+      id_column: string
+      max_change_pct: number
+  - name: sandbox_probe
+    description: Try network, host files and writes from inside the module; passes when all are denied
+    inputs_schema: {}
+  - name: health_check
+    description: Module loads and answers
+    inputs_schema: {}

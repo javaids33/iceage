@@ -1,0 +1,11 @@
+{
+  "action": "check",
+  "name": "negative revenue fails",
+  "inputs": {
+    "data": {
+      "rows": [{"order_id": 1, "revenue": 10.5}, {"order_id": 7, "revenue": -3.25}]
+    }
+  },
+  "context": {"hook_point": "pre-merge"},
+  "expect": {"status": "failed"}
+}

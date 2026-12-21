@@ -2176,6 +2176,14 @@ jobs:
         Ok(())
     }
 
+    pub fn delete_plugin(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM plugins WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
     pub fn new_id() -> String {
         Uuid::new_v4().to_string()
     }

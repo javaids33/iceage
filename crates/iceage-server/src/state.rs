@@ -22,6 +22,7 @@ use iceage_core::rbac::AuthMode;
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::polyglot::PolyglotConfig;
 use iceage_exec::sail::SailClient;
+use iceage_ops::plugin_install::PluginInstaller;
 use iceage_ops::plugins::PluginRegistry;
 use iceage_storage::db::{CatalogRecord, StateDb};
 use iceage_storage::iceberg::IcebergRestClient;
@@ -176,6 +177,7 @@ impl Default for SchedulerRuntimeState {
 pub struct AppState {
     pub db: Arc<StateDb>,
     pub plugins: Arc<PluginRegistry>,
+    pub plugin_installer: Arc<PluginInstaller>,
     pub alerts: AlertEngine,
     pub hooks: HookEngine,
     pub workflows: WorkflowEngine,
@@ -215,6 +217,12 @@ impl AppState {
         let migrations = MigrationEngine::new(db.clone());
         let channels = ChannelEngine::new(db.clone());
         let plugins = Arc::new(PluginRegistry::new(db.clone()));
+        // Content-addressed plugin store next to the state DB: <.iceage>/plugins/sha256-<digest>/
+        let plugin_store = keys_dir
+            .parent()
+            .map(|p| p.join("plugins"))
+            .unwrap_or_else(|| data_dir.join(".iceage").join("plugins"));
+        let plugin_installer = Arc::new(PluginInstaller::new(plugins.clone(), plugin_store));
         let polyglot = PolyglotConfig::from_env(true);
         let auth_config = AuthConfig::from_env();
         let scheduler = SchedulerRuntimeState::new();
@@ -222,6 +230,7 @@ impl AppState {
         let state = Self {
             db,
             plugins,
+            plugin_installer,
             alerts,
             hooks,
             workflows,

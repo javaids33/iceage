@@ -18,6 +18,8 @@ use iceage_storage::db::{
 };
 use iceage_storage::routes::StorageRouteConfig;
 
+use crate::plugin_install::{export_pins_from_db, PinRestoreResult, PluginPinDoc};
+
 pub const DEPLOYMENT_FILE: &str = "iceage-deployment.yaml";
 pub const SECRETS_TEMPLATE_FILE: &str = "SECRETS_TEMPLATE.env.example";
 pub const TABLE_REFS_FILE: &str = "inventory/table-refs.yaml";
@@ -35,6 +37,8 @@ pub struct GitOpsSummary {
     pub webhooks: usize,
     pub role_bindings: usize,
     pub trusted_keys: usize,
+    #[serde(default)]
+    pub plugins: usize,
     pub manifests: usize,
     pub secret_placeholders: usize,
 }
@@ -63,6 +67,10 @@ pub struct GitOpsDeploymentDoc {
     pub role_bindings: Vec<RoleBindingRecord>,
     #[serde(default)]
     pub trusted_keys: Vec<TrustedKey>,
+    /// Installed plugin pins (source, tag, digest, publisher key, approved permissions). Import
+    /// restores them byte-identically or fails; see `PluginInstaller::restore_pins`.
+    #[serde(default)]
+    pub plugins: Vec<PluginPinDoc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +121,9 @@ pub struct GitOpsImportResult {
     pub applied: bool,
     pub dry_run: bool,
     pub plan: GitOpsPlan,
+    /// Filled by callers that run `PluginInstaller::restore_pins` after applying.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_restores: Vec<PinRestoreResult>,
 }
 
 fn slugify(s: &str) -> String {
@@ -228,6 +239,7 @@ pub fn export_deployment_snapshot(
     }
 
     let workflows = db.list_workflows()?;
+    let plugins = export_pins_from_db(db)?;
 
     let doc = GitOpsDeploymentDoc {
         version: 1,
@@ -242,6 +254,7 @@ pub fn export_deployment_snapshot(
         webhooks,
         role_bindings,
         trusted_keys,
+        plugins,
     };
 
     let mut files = BTreeMap::new();
@@ -295,6 +308,7 @@ pub fn export_deployment_snapshot(
         webhooks: doc.webhooks.len(),
         role_bindings: doc.role_bindings.len(),
         trusted_keys: doc.trusted_keys.len(),
+        plugins: doc.plugins.len(),
         manifests: table_manifests.len(),
         secret_placeholders: secret_placeholders.len(),
     };
@@ -776,6 +790,24 @@ pub fn plan_gitops_import(
         });
     }
 
+    let existing_pins: BTreeMap<String, PluginPinDoc> = export_pins_from_db(db)?
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+    for p in &doc.plugins {
+        let act = match existing_pins.get(&p.id) {
+            None => "create",
+            Some(ex) if ex.digest == p.digest && ex.enabled == p.enabled => "unchanged",
+            Some(_) => "update",
+        };
+        actions.push(GitOpsDiffItem {
+            resource_type: "plugin".into(),
+            resource_id: p.id.clone(),
+            action: act.into(),
+            detail: format!("{} ({})", p.source, p.digest),
+        });
+    }
+
     let mut summary = GitOpsPlanSummary::default();
     for a in &actions {
         match a.action.as_str() {
@@ -813,6 +845,7 @@ pub fn apply_gitops_import(
             applied: false,
             dry_run: true,
             plan,
+            plugin_restores: Vec::new(),
         });
     }
 
@@ -973,7 +1006,13 @@ pub fn apply_gitops_import(
         applied: true,
         dry_run: false,
         plan,
+        plugin_restores: Vec::new(),
     })
+}
+
+/// Plugin pins declared in a GitOps bundle (empty when the bundle predates plugin pins).
+pub fn plugin_pins_from_files(files: &BTreeMap<String, String>) -> Result<Vec<PluginPinDoc>> {
+    Ok(parse_deployment_doc(files)?.plugins)
 }
 
 #[cfg(test)]

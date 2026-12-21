@@ -245,6 +245,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/plugins/discover", post(discover_plugins_handler))
         .route("/api/plugins/{id}/toggle", post(toggle_plugin_handler))
         .route("/api/plugins/{id}/execute", post(execute_plugin_handler))
+        .route("/api/plugins/install", post(install_plugin_handler))
+        .route("/api/plugins/registry", get(plugin_registry_handler))
+        .route(
+            "/api/plugins/{id}/updates",
+            get(plugin_updates_handler).post(update_plugin_handler),
+        )
+        .route("/api/plugins/{id}", delete(remove_plugin_handler))
         .fallback(static_or_spa_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -3968,6 +3975,13 @@ async fn create_hook(
     Json(req): Json<UpsertHookRequest>,
 ) -> ApiResult<Json<HookRecord>> {
     user.require(Role::Admin, "hook.upsert")?;
+    if req.kind == "plugin" {
+        iceage_ops::plugins::check_plugin_hook_permission(
+            &state.plugins,
+            &req.point,
+            &req.command_or_ref,
+        )?;
+    }
     let hook = state.hooks.upsert_hook(req)?;
     record_audit(
         &state,
@@ -4468,10 +4482,120 @@ struct TogglePluginInput {
 
 async fn toggle_plugin_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
     Json(req): Json<TogglePluginInput>,
 ) -> ApiResult<Json<PluginInfo>> {
-    Ok(Json(state.plugins.set_enabled(&id, req.enabled)?))
+    user.require(Role::Admin, "plugin.toggle")?;
+    let info = state.plugins.set_enabled(&id, req.enabled)?;
+    record_audit(
+        &state,
+        &user,
+        "plugin.toggle",
+        "plugin",
+        Some(id),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "enabled": req.enabled }),
+    );
+    Ok(Json(info))
+}
+
+fn installer_actor(user: &AuthenticatedUser) -> iceage_ops::plugin_install::AuditActor {
+    iceage_ops::plugin_install::AuditActor {
+        subject: user.subject.clone(),
+        role: user.role.as_str().to_string(),
+        auth_method: user.auth_method.clone(),
+    }
+}
+
+#[derive(Deserialize)]
+struct InstallPluginInput {
+    source: String,
+    #[serde(flatten)]
+    options: iceage_ops::plugin_install::InstallOptions,
+}
+
+/// `POST /api/plugins/install` — without `approve: true` returns the plan (permissions, digest,
+/// publisher) with `status: "approval_required"` and installs nothing.
+async fn install_plugin_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(req): Json<InstallPluginInput>,
+) -> ApiResult<Json<iceage_ops::plugin_install::InstallOutcome>> {
+    if let Err(e) = user.require(Role::Admin, "plugin.install") {
+        crate::auth::audit_refusal(&state, &user, "plugin.install", "plugin", None, &e);
+        return Err(e);
+    }
+    let out = state
+        .plugin_installer
+        .install(&req.source, req.options, &installer_actor(&user))
+        .await?;
+    Ok(Json(out))
+}
+
+async fn plugin_registry_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<iceage_ops::plugin_install::RegistryIndex>> {
+    Ok(Json(state.plugin_installer.load_index().await?))
+}
+
+async fn plugin_updates_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<iceage_ops::plugin_install::UpdateCheck>> {
+    Ok(Json(state.plugin_installer.check_updates(&id).await?))
+}
+
+#[derive(Deserialize)]
+struct UpdatePluginInput {
+    to: String,
+    /// Explicit confirmation; without it the plan is returned and nothing changes.
+    #[serde(default)]
+    confirm: bool,
+    #[serde(flatten)]
+    options: iceage_ops::plugin_install::InstallOptions,
+}
+
+async fn update_plugin_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdatePluginInput>,
+) -> ApiResult<Json<iceage_ops::plugin_install::InstallOutcome>> {
+    if let Err(e) = user.require(Role::Admin, "plugin.update") {
+        crate::auth::audit_refusal(&state, &user, "plugin.update", "plugin", Some(id), &e);
+        return Err(e);
+    }
+    let out = state
+        .plugin_installer
+        .update(&id, &req.to, req.confirm, req.options, &installer_actor(&user))
+        .await?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct RemovePluginQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn remove_plugin_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    Query(q): Query<RemovePluginQuery>,
+) -> ApiResult<Json<iceage_ops::plugin_install::RemoveOutcome>> {
+    if let Err(e) = user.require(Role::Admin, "plugin.remove") {
+        crate::auth::audit_refusal(&state, &user, "plugin.remove", "plugin", Some(id), &e);
+        return Err(e);
+    }
+    Ok(Json(state.plugin_installer.remove(
+        &id,
+        q.force,
+        &installer_actor(&user),
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -4485,9 +4609,11 @@ struct ExecutePluginInput {
 
 async fn execute_plugin_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
     Json(req): Json<ExecutePluginInput>,
 ) -> ApiResult<Json<iceage_core::plugin::PluginActionResponse>> {
+    user.require(Role::Engineer, "plugin.execute")?;
     let resp = state
         .plugins
         .execute_action(PluginActionRequest {
@@ -5412,8 +5538,15 @@ async fn gitops_import_handler(
     user.require(Role::Admin, "gitops.import")?;
     let files = resolve_gitops_input_files(&state, &req).await?;
     let dry_run = req.dry_run.unwrap_or(false);
-    let result = apply_gitops_import(&state.db, &files, &req.env_overrides, dry_run)?;
+    let mut result = apply_gitops_import(&state.db, &files, &req.env_overrides, dry_run)?;
     if !dry_run {
+        let pins = iceage_ops::gitops::plugin_pins_from_files(&files)?;
+        if !pins.is_empty() {
+            result.plugin_restores = state
+                .plugin_installer
+                .restore_pins(&pins, &installer_actor(&user))
+                .await;
+        }
         record_audit(
             &state,
             &user,

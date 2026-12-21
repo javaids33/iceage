@@ -1,0 +1,13 @@
+{
+  "action": "check",
+  "name": "row count swing fails",
+  "inputs": {
+    "max_change_pct": 10,
+    "data": {
+      "rows": [{"order_id": 1, "revenue": 1}],
+      "branch_count": [{"n": 1}],
+      "main_count": [{"n": 40}]
+    }
+  },
+  "expect": {"status": "failed"}
+}
