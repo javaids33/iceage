@@ -539,10 +539,17 @@ impl IcebergRestClient {
             // prefix, as IceAge did before the handshake existed. Auth failures (401/403) and
             // server errors still fail loudly.
             if matches!(code, 400 | 404 | 405 | 501) {
+                // Keep the server's reason: Cloudflare Basin Catalog, for example, answers 400
+                // "Warehouse name missing" when no warehouse is configured.
+                let reason: String = iceage_core::security::redact_secrets(text.trim())
+                    .chars()
+                    .take(300)
+                    .collect();
                 tracing::warn!(
                     uri = %self.base_url,
                     status = code,
-                    "Iceberg REST GET /v1/config is not available; continuing without a catalog prefix"
+                    reason = %reason,
+                    "Iceberg REST GET /v1/config failed; continuing without a catalog prefix"
                 );
                 return Ok(ResolvedCatalogConfig {
                     base_url: self.base_url.clone(),
