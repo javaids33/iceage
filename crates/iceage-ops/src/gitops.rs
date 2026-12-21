@@ -285,6 +285,14 @@ pub fn export_deployment_snapshot(
     .map_err(|e| IceAgeError::Execution(format!("failed serializing table refs YAML: {e}")))?;
     files.insert(TABLE_REFS_FILE.to_string(), refs_yaml);
 
+    // Plugins read their declared secrets from ICEAGE_SECRET_<NAME> on the IceAge host.
+    for pin in &doc.plugins {
+        for name in &pin.permissions.secrets {
+            secret_vars
+                .entry(format!("ICEAGE_SECRET_{name}"))
+                .or_insert_with(|| format!("Secret {name} declared by plugin {}", pin.id));
+        }
+    }
     let env_template = format_secrets_env_template(&secret_vars);
     files.insert(SECRETS_TEMPLATE_FILE.to_string(), env_template);
 

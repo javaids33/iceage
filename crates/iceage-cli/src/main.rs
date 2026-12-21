@@ -1190,7 +1190,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                             p["version"].as_str().unwrap_or(""),
                             p["kind"].as_str().unwrap_or(""),
                             p["enabled"],
-                            pin_label(&p["pin"]),
+                            if p["pin"].is_null() && p["api_version"].as_u64().unwrap_or(0) == 0 {
+                                "[local, legacy manifest]".to_string()
+                            } else {
+                                pin_label(&p["pin"])
+                            },
                         );
                     }
                 });
@@ -1283,6 +1287,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &res, || print_install_outcome(&res));
+                exit_if_not_applied(&res);
                 Ok(true)
             }
             PluginCommands::Update {
@@ -1314,6 +1319,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                         print_install_outcome(&res)
                     }
                 });
+                exit_if_not_applied(&res);
                 Ok(true)
             }
             PluginCommands::Remove { id, force } => {
@@ -3115,6 +3121,7 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
                 .await?;
             let val = serde_json::to_value(&out)?;
             print_out(cli.json, &val, || print_install_outcome(&val));
+            exit_if_not_applied(&val);
         }
         PluginCommands::Update {
             id,
@@ -3145,6 +3152,7 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
                     .await?;
                 let val = serde_json::to_value(&out)?;
                 print_out(cli.json, &val, || print_install_outcome(&val));
+            exit_if_not_applied(&val);
             }
         },
         PluginCommands::Remove { id, force } => {
@@ -3275,7 +3283,7 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
 
 fn pin_label(pin: &Value) -> String {
     if pin.is_null() {
-        return String::new();
+        return "[local]".into();
     }
     format!(
         "[{} {} {}{}]",
@@ -3297,6 +3305,17 @@ fn pin_label(pin: &Value) -> String {
             ""
         }
     )
+}
+
+/// `install` without `--approve` and `update --to` without `--yes` only show a plan. Exit 2 so
+/// scripts cannot mistake the plan for an install.
+fn exit_if_not_applied(v: &Value) {
+    if matches!(
+        v["status"].as_str(),
+        Some("approval_required") | Some("confirmation_required")
+    ) {
+        std::process::exit(2);
+    }
 }
 
 fn print_install_outcome(v: &Value) {
@@ -3332,7 +3351,12 @@ fn print_install_outcome(v: &Value) {
         println!("    {}", l.as_str().unwrap_or(""));
     }
     if let Some(added) = plan.get("added_permissions").filter(|a| !a.is_null()) {
-        println!("  new since installed version: {}", added);
+        println!("  new since the installed version (needs --approve):");
+        if let Ok(p) = serde_json::from_value::<iceage_core::plugin::PluginPermissions>(added.clone()) {
+            for l in p.summary_lines() {
+                println!("    {l}");
+            }
+        }
     }
     for w in plan["warnings"].as_array().into_iter().flatten() {
         println!("  warning: {}", w.as_str().unwrap_or(""));

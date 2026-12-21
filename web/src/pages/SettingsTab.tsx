@@ -498,6 +498,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     <option value="pre-build">pre-build</option>
                     <option value="pre-merge">pre-merge</option>
                     <option value="post-merge">post-merge (auto-rollback if critical)</option>
+                    <option value="merge-blocked">merge-blocked (notify only)</option>
                     <option value="pre-rollback">pre-rollback</option>
                     <option value="post-rollback">post-rollback</option>
                   </select>

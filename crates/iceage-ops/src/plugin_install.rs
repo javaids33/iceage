@@ -910,7 +910,9 @@ impl PluginInstaller {
         }
 
         let permissions = manifest.effective_permissions();
-        let added = previous.map(|p| permissions.added_since(&p.permissions));
+        let added = previous
+            .map(|p| permissions.added_since(&p.permissions))
+            .filter(|a| !a.is_empty());
         let plan = InstallPlan {
             plugin_id: manifest.id.clone(),
             name: manifest.name.clone(),

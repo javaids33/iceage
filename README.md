@@ -247,10 +247,10 @@ Global flags: `--catalog <id>`, `--json`, `--state-db <path>`, `--api-url <url>`
 | `iceage sync` / `iceage integrations <list\|add\|run\|history>` | Configure & run object-store, Postgres, MySQL, and HTTP connectors |
 | `iceage health [table_fqn] [--eval]` | Compute and inspect 0–100 Asset Health scores (freshness, quality, contract, maintenance) |
 | `iceage guardrails <list\|set\|check>` | Configure branch-protection policies (`require_signed_bundle`, `schema_change_policy`, etc.) |
-| `iceage hooks <list\|add\|remove\|test>` | Manage `pre-build`, `pre-merge`, `post-merge`, `pre-rollback`, `post-rollback` hooks |
+| `iceage hooks <list\|add\|remove\|test>` | Manage `pre-build`, `pre-merge`, `post-merge`, `merge-blocked`, `pre-rollback`, `post-rollback` hooks |
 | `iceage alerts <list\|ack\|resolve\|webhooks\|test-webhook>` | Inspect alerts and test HMAC-signed HTTP webhooks |
 | `iceage keys <list\|generate\|import\|trust\|rotate\|revoke\|export>` | Manage Ed25519 keyring (`ACTIVE`, `HISTORICAL_VERIFY_ONLY`, `REVOKED`) |
-| `iceage plugins <list\|discover\|enable\|disable\|run>` | Discover and execute plugins (`dbt-iceage`, custom extensions) |
+| `iceage plugins <install\|update\|remove\|list\|run\|test\|pack\|search>` | Install plugins from their authors' tagged releases (pinned by digest, signature-checked), run them, and conformance-test your own |
 | `iceage serve [--bind 127.0.0.1:18095]` | Launch Axum REST API + embedded React/TS Web UI + background scheduler |
 
 ---
@@ -325,14 +325,28 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
 
 ---
 
-## Plugin Ecosystem (`plugins/dbt-iceage/`)
+## Plugins
 
-IceAge supports external extensions via three transports:
-- `cli_jsonrpc` (1-line JSON-RPC 2.0 over `stdin`/`stdout`)
-- `wasi` (sandboxed `.wasm` module)
-- `http` (webhook microservice)
+Plugins live in their authors' own repositories. IceAge installs a tagged release, pins it by
+content digest, checks the publisher's Ed25519 signature when there is one, and asks you to
+approve the permissions it requests:
 
-See [`plugins/dbt-iceage/README.md`](plugins/dbt-iceage/README.md) for the full plugin specification and starter **dbt adapter** (`sample_project/` with `stg_orders` -> `mart_orders_summary` and schema tests compiled to IceAge SQL bundles and gates).
+```bash
+iceage plugins install github:acme/no-negative-revenue@v0.1.0            # shows the permissions
+iceage plugins install github:acme/no-negative-revenue@v0.1.0 --approve  # installs and pins
+iceage hooks add --name revenue-gate --point pre-merge --kind plugin \
+  --command 'plugin/no-negative-revenue/check {"column":"revenue"}'
+```
+
+Three kinds: `wasi` (WebAssembly, no network, read-only inputs), `http` (a JSON-RPC service, or a
+webhook declared entirely in the manifest) and `cli_jsonrpc` (a local process).
+
+- [docs/PLUGINS.md](docs/PLUGINS.md): the contract (`api_version: 1`), permissions and what each kind
+  enforces, sources, pinning, signing, the registry, and plugins worth building next.
+- [docs/PLUGINS_DEMO.md](docs/PLUGINS_DEMO.md): a recorded run in which a WebAssembly gate blocks a bad
+  Data PR, and Slack and OpenLineage notifications fire on block, merge and revert.
+- [templates/](templates/): starting points for a Rust WASI plugin and an HTTP plugin.
+- [examples/plugins/](examples/plugins/) and [plugins/dbt-iceage/](plugins/dbt-iceage/README.md): working plugins.
 
 ---
 
@@ -345,9 +359,8 @@ cargo test --workspace
 # Web UI build check
 cd web && npm run build
 
-# Starter plugin smoke test
-echo '{"jsonrpc":"2.0","id":"1","method":"execute_action","params":{"action":"compile_and_test","inputs":{},"context":{}}}' \
-  | python3 plugins/dbt-iceage/run.py --iceage-plugin
+# Plugin conformance (manifest, health_check, every action against its fixtures)
+iceage plugins test plugins/dbt-iceage --strict
 ```
 
 ## License
