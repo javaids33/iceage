@@ -128,24 +128,38 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 
 `POST /api/catalogs/{id}/tables/{fqn}/sql` sends SQL to the catalog's Spark Connect engine, which
 can write to `main` directly, so it accepts only a single read-only query
-(`iceage_core::sql_guard::validate_read_only_query`):
+(`iceage_core::sql_guard::validate_read_only_query`). The text is refused, before anything reaches
+the engine, unless it passes all three layers:
 
-- The text must parse as exactly one statement, and that statement must be a query. Every
-  statement nested in it must be a query too, so `WITH x AS (..) INSERT ..`, `MERGE`, an `INSERT`
-  in a subquery, a second statement, and `SET`, `USE`, `ADD`, `LOAD`, `CACHE`, `REFRESH`, `MSCK`,
-  `SHOW`, `DESCRIBE`, `EXPLAIN` and the like are refused. The parser reads quotes as Spark does
-  (backslash escapes, `"…"` as a string, backticks for identifiers). Text it cannot parse is
-  refused; there is no fallback to a looser dialect, because one that reads quotes differently
-  from Spark is how a write gets hidden.
-- The text must also not contain a write keyword (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`,
-  `DROP`, `ALTER`, `TRUNCATE`, `OVERWRITE`, `CALL`, `EXECUTE`, `CACHE`, `REFRESH`, `VACUUM`,
-  `OPTIMIZE`, `RESTORE`, `ANALYZE`, `MSCK`, `GRANT`, `REVOKE`, `COPY`, ...) as a whole word
-  anywhere, including in strings and comments. This catches tricks the parser reads differently
-  from the engine (for example Spark raw strings `r'…'`), at the cost of refusing a query that
-  merely mentions such a word in a literal.
-- Spark syntax the parser does not know (for example `VERSION AS OF`) is refused.
-- Every call is audited as `table.sql`: `DENIED` when refused, `SUCCESS` or `FAILED` otherwise, with
-  the SHA-256 of the text, its first 200 characters (redacted), its length and the row count.
+1. **Lexical rules.**
+   - No comments: `--`, `/*` and `*/` are refused anywhere in the text, even inside a string
+     literal, and `#` is refused outside string literals. Engines read comments differently (Sail
+     does not nest `/* */`; the parser IceAge uses does), and a payload built on that difference
+     ran a `REPLACE TABLE` that the parser saw as a comment.
+   - Every string literal and backtick identifier must be closed, read with Spark's rules
+     (backslash escapes, `"…"` as a string, `r'…'` raw strings).
+   - The first token must be `SELECT`, `WITH`, `VALUES` or `(`.
+2. **No statement verb anywhere in the text**, as a whole word in any case, even inside a string:
+   `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `UPSERT`, `REPLACE`, `CREATE`, `DROP`, `ALTER`,
+   `TRUNCATE`, `OVERWRITE`, `GRANT`, `REVOKE`, `CALL`, `EXECUTE`, `EXEC`, `MSCK`, `REPAIR`,
+   `ANALYZE`, `OPTIMIZE`, `VACUUM`, `RESTORE`, `CACHE`, `UNCACHE`, `CLEAR`, `REFRESH`, `COPY`, `SET`,
+   `UNSET`, `RESET`, `USE`, `ADD`, `LIST`, `LOAD`, `DECLARE`, `COMMENT`, `LOCK`, `UNLOCK`,
+   `CONVERT`, `CLONE`, `FSCK`, `GENERATE`, `REORG`, `SYNC`, `UNDROP`, `EXPORT`, `IMPORT`,
+   `INSTALL`, `ATTACH`, `DETACH`, `KILL`, `SHUTDOWN`. This also refuses harmless queries that use
+   one of these words, for example the `replace()` function (use `translate` or `regexp_replace`)
+   or a column named `comment` or `list`.
+3. **It parses as exactly one statement, and that statement is a query**, with every statement
+   nested in it also a query (so `WITH x AS (..) INSERT ..` or an `INSERT` in a subquery is
+   refused). The parser reads quotes as Spark does. Text it cannot parse is refused; there is no
+   fallback to a looser dialect. `SHOW`, `DESCRIBE`, `EXPLAIN` and Spark syntax the parser does not
+   know (for example `VERSION AS OF`) are refused.
+
+A text check cannot stop an engine function that has side effects (for example Spark's `reflect()`
+or a user-defined function, where the engine allows them); that depends on the engine's
+configuration.
+
+Every call is audited as `table.sql`: `DENIED` when refused, `SUCCESS` or `FAILED` otherwise, with
+the SHA-256 of the text, its first 200 characters (redacted), its length and the row count.
 
 ### Reads with side effects
 
@@ -169,7 +183,8 @@ These `GET` routes need only a valid token (any role) and are not audited:
   such a request would run as the local admin.
 - `ICEAGE_CORS_ALLOWED_ORIGINS` (comma-separated, for example
   `https://iceage.example.com,http://localhost:5173`) allows other origins, for both CORS and this
-  check. `*` and `null` are ignored. Behind a proxy that rewrites `Host`, list the public origin.
+  check. `*` and `null` are ignored. Behind a proxy that rewrites `Host` or changes the port (for
+  example TLS on 443 in front of 18095), list the public origin.
   For the Vite dev server (`npm run dev` in `web/`), list `http://localhost:5173`.
 
 ## What an audit event holds
@@ -190,6 +205,12 @@ request body).
 redaction as server logs (URI passwords, `Bearer` values, PEM keys). Bodies over 8 KiB after
 redaction are stored as their size and top-level keys. Raw API tokens are only in the response to
 `POST /api/auth/tokens`, which is never audited by body.
+
+**Repeated refusals are coalesced.** The guard's own refusals (role and cross-origin) are recorded
+once per caller, method, route and error code per minute; refusals in between still get their
+403, and the next recorded event carries their number as `suppressed_before`. Any valid token can
+trigger refusals, so without this it could fill the log. Refusals written by handlers (for example
+a self-approval) are not coalesced.
 
 **Not recorded:**
 
@@ -227,8 +248,9 @@ admin tool for the machine that runs IceAge, and restrict the data directory to 
 - appends an audit event for the approval or the refusal: actor = the OS user, auth method
   `local_cli`, details `mode: "local-cli"`, the approver and the PR author.
 
-With `--api-url` (and `--token` or `ICEAGE_API_TOKEN`), `iceage pr approve` calls the API and sends
-no approver name unless `--approver` is given, so the server records the token's identity.
+With `--api-url` (and `--token` or `ICEAGE_API_TOKEN`), `iceage pr approve` and `iceage pr open`
+call the API and send no approver or author name unless `--approver` / `--author` is given, so the
+server records the token's identity. In local mode both default to the OS user.
 
 ## Tags
 
@@ -250,9 +272,15 @@ access to the catalog can still move or drop tags.
   secrets redacted; SQL preview refuses writes and audits every query; an unlisted route is refused
   by default; a cross-origin preflight from `https://evil.example` gets no CORS grant and a
   cross-site `POST` in `dev_header` mode is refused.
-- `iceage_core::sql_guard` tests: CTE writes, backslash-escaped and double-quoted string tricks
-  (with the parser alone and with both checks), raw strings, multiple statements and every
-  non-query statement kind listed above.
+- `iceage_core::sql_guard` tests: the nested-comment payload that replaced a table on Sail, each
+  statement verb wrapped in that trick and in `--`, `#` and `;` variants, CTE writes,
+  backslash-escaped and double-quoted string tricks (with the parser alone and with all layers),
+  raw strings, the lexical rules, and every non-query statement kind listed above.
+- `guard::tests::build_router_registers_routes_only_with_route` fails if `build_router` uses
+  `.nest`, `.merge`, `.route_service`, `.nest_service` or a macro, which the coverage test could
+  not see. `denial_limiter_coalesces_per_window` and
+  `repeated_denials_are_coalesced_and_the_chain_stays_valid` cover coalescing.
+- `iceage-cli` `remote_pr_open_sends_no_default_author`.
 - `sail::drop_ref_tests` drops a tag and `main` through `CatalogBridge` with and without a Spark
   Connect engine and checks that nothing reaches the catalog. The live test
   `tests/tests/live_refs.rs` does the same against the quickstart REST catalog and Spark Connect

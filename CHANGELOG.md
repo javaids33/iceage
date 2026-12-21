@@ -23,6 +23,11 @@
   the request body (or the git commit), so a caller could open a PR under another name and then
   approve it, getting round `require_independent_approver`. It now records the caller, refuses a
   different `author`, needs Engineer, and is audited.
+- **Repeated guard refusals are coalesced in the audit log**: one event per caller, method, route
+  and code per minute, with the number of refusals in between recorded on the next event.
+- **`iceage pr open` and `pr ab` no longer send a default author (`cli-user`).** With `--api-url`
+  the server records the token's identity (`pr open --from-git` would otherwise get 403); locally
+  the author defaults to the OS user.
 - **Local `iceage pr approve` refuses the PR's author and is audited.** Without `--api-url` the CLI
   writes `state.db` directly; it now records an audit event (`local_cli`, with the OS user) for the
   approval or refusal, and defaults the approver to the OS user instead of `cli-reviewer`. With
@@ -33,11 +38,16 @@
   Spark Connect engine, and the REST drop asserts the ref's snapshot.
 - **SQL preview accepts only one read-only query, and is audited.** It checked only the first
   word, so `WITH … INSERT …` (also with a backslash-escaped quote such as `'\''`) could write to
-  `main` through the Spark Connect engine with any token. The text must now parse, with Spark's
-  quoting rules, as a single query with no statement nested in it, and must not contain a write
-  keyword; anything else, including text that does not parse, `SHOW`, `DESCRIBE` and `EXPLAIN`, is
-  refused. Every call is audited with a hash and prefix of the SQL. The check lives in
-  `iceage_core::sql_guard`.
+  `main` through the Spark Connect engine with any token. A query must now pass three layers
+  (`iceage_core::sql_guard`): no comments (`--`, `/*`, `*/` anywhere, `#` outside strings), closed
+  literals read with Spark's quoting rules and a first token of `SELECT`, `WITH`, `VALUES` or `(`;
+  no Spark, Delta or Iceberg statement verb anywhere in the text (`INSERT`, `REPLACE`, `SET`,
+  `USE`, `ADD`, `LOAD`, `COMMENT` and more, listed in `docs/SECURITY.md`); and it must parse as a
+  single query with no statement nested in it. Anything else, including text that does not parse,
+  `SHOW`, `DESCRIBE` and `EXPLAIN`, is refused before it reaches the engine. Harmless queries that
+  use one of those words (the `replace()` function, a column named `comment`) are refused too.
+  Engine functions with side effects cannot be blocked by a text check. Every call is audited with
+  a hash and prefix of the SQL.
 - **No cross-origin access by default.** The API used permissive CORS, and in `dev_header` mode a
   page on any site could send requests to `127.0.0.1:18095` that ran as the local admin. CORS now
   allows no other origin unless `ICEAGE_CORS_ALLOWED_ORIGINS` lists it, and a state-changing

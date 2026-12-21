@@ -232,45 +232,28 @@ pub async fn enforce_route_policy(
         .unwrap_or_default();
 
     if let Err(e) = user.require(policy.min_role, policy.action) {
-        let target = Target::new(&matched, &params, None);
-        record_audit(
+        record_guard_denial(
             &state,
             &user,
-            policy.action,
-            policy.resource_type,
-            target.resource_id,
-            target.catalog_id,
-            "DENIED",
-            e.status.as_u16() as i64,
-            serde_json::json!({
-                "method": method.as_str(),
-                "route": matched,
-                "code": e.code,
-                "reason": e.message,
-                "required_role": policy.min_role.as_str(),
-            }),
+            policy,
+            &matched,
+            &params,
+            &e,
+            serde_json::json!({ "required_role": policy.min_role.as_str() }),
         );
         return e.into_response();
     }
 
     if let Some(reason) = cross_origin_refusal(&parts.headers, &allowed_origins_from_env()) {
-        let target = Target::new(&matched, &params, None);
         let err = ApiError::new(StatusCode::FORBIDDEN, "CROSS_ORIGIN_REFUSED", &reason);
-        record_audit(
+        record_guard_denial(
             &state,
             &user,
-            policy.action,
-            policy.resource_type,
-            target.resource_id,
-            target.catalog_id,
-            "DENIED",
-            403,
-            serde_json::json!({
-                "method": method.as_str(),
-                "route": matched,
-                "code": err.code,
-                "reason": err.message,
-            }),
+            policy,
+            &matched,
+            &params,
+            &err,
+            serde_json::json!({}),
         );
         return err.into_response();
     }
@@ -440,6 +423,95 @@ pub fn cross_origin_refusal(headers: &axum::http::HeaderMap, allowed: &[String])
              from its own origin. To allow another origin, add it to {CORS_ALLOWED_ORIGINS_ENV}"
         )),
     }
+}
+
+/// How long repeated guard refusals of the same caller on the same route share one audit event.
+pub const DENIAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Coalesces the guard's own refusals so a caller with any valid token cannot fill the audit
+/// log: the first refusal per (server, subject, method, route, code) in each [`DENIAL_WINDOW`]
+/// is recorded; later ones in that window are counted, and the count is written on the next
+/// recorded refusal as `suppressed_before`. Every refusal still gets its 403.
+#[derive(Default)]
+pub struct DenialLimiter {
+    seen: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u64)>>,
+}
+
+impl DenialLimiter {
+    /// `Some(suppressed since the last recorded event)` when this refusal should be recorded,
+    /// `None` when it falls in the current window.
+    pub fn admit(&self, key: &str, now: std::time::Instant) -> Option<u64> {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() > 10_000 {
+            seen.retain(|_, (start, _)| now.duration_since(*start) < DENIAL_WINDOW);
+        }
+        match seen.get_mut(key) {
+            Some((start, suppressed)) if now.duration_since(*start) < DENIAL_WINDOW => {
+                *suppressed += 1;
+                None
+            }
+            Some(entry) => {
+                let before = entry.1;
+                *entry = (now, 0);
+                Some(before)
+            }
+            None => {
+                seen.insert(key.to_string(), (now, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
+static DENIALS: std::sync::OnceLock<DenialLimiter> = std::sync::OnceLock::new();
+
+fn record_guard_denial(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    policy: &RoutePolicy,
+    matched: &str,
+    params: &[(String, String)],
+    err: &ApiError,
+    extra: serde_json::Value,
+) {
+    let key = format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        state.data_dir.display(),
+        user.subject(),
+        policy.method,
+        matched,
+        err.code
+    );
+    let Some(suppressed) = DENIALS
+        .get_or_init(DenialLimiter::default)
+        .admit(&key, std::time::Instant::now())
+    else {
+        return;
+    };
+    let target = Target::new(matched, params, None);
+    let mut details = serde_json::json!({
+        "method": policy.method,
+        "route": matched,
+        "code": err.code,
+        "reason": err.message,
+    });
+    if let (Some(d), Some(e)) = (details.as_object_mut(), extra.as_object()) {
+        d.extend(e.clone());
+        if suppressed > 0 {
+            d.insert("suppressed_before".into(), suppressed.into());
+        }
+    }
+    record_audit(
+        state,
+        user,
+        policy.action,
+        policy.resource_type,
+        target.resource_id,
+        target.catalog_id,
+        "DENIED",
+        err.status.as_u16() as i64,
+        details,
+    );
 }
 
 fn is_refusal_status(status: StatusCode) -> bool {
@@ -640,6 +712,44 @@ mod tests {
             assert!(found, "could not read the methods of route {path:?}");
         }
         out
+    }
+
+    /// The coverage test reads `.route(..)` calls. Routes added any other way would not be seen,
+    /// so `build_router` must not use them.
+    #[test]
+    fn build_router_registers_routes_only_with_route() {
+        let src = include_str!("routes.rs");
+        let start = src.find("pub fn build_router").unwrap();
+        let end = start + src[start..].find(".with_state(state)").unwrap();
+        let body = &src[start..end];
+        for forbidden in [
+            ".nest(",
+            ".nest_service(",
+            ".merge(",
+            ".route_service(",
+            "!(",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "build_router uses {forbidden}: the route-policy coverage test cannot see routes \
+                 added that way; register them with .route(..) or extend the test"
+            );
+        }
+    }
+
+    #[test]
+    fn denial_limiter_coalesces_per_window() {
+        let lim = DenialLimiter::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(lim.admit("a", t0), Some(0));
+        assert_eq!(lim.admit("a", t0 + std::time::Duration::from_secs(1)), None);
+        assert_eq!(
+            lim.admit("a", t0 + std::time::Duration::from_secs(59)),
+            None
+        );
+        assert_eq!(lim.admit("b", t0), Some(0), "other keys are independent");
+        assert_eq!(lim.admit("a", t0 + DENIAL_WINDOW), Some(2));
+        assert_eq!(lim.admit("a", t0 + DENIAL_WINDOW), None);
     }
 
     #[test]
@@ -1007,6 +1117,44 @@ mod router_tests {
                 .any(|e| e.action == "pr.open_from_git" && e.outcome == "DENIED"),
             "{erin:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_denials_are_coalesced_and_the_chain_stays_valid() {
+        let srv = enforced_server().await;
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        for _ in 0..25 {
+            let (s, _) = srv
+                .send(
+                    "DELETE",
+                    "/api/catalogs/site-b",
+                    &viewer,
+                    serde_json::json!({}),
+                )
+                .await;
+            assert_eq!(s, S::FORBIDDEN);
+        }
+        let (s, _) = srv
+            .send("POST", "/api/catalogs", &viewer, serde_json::json!({}))
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        let events = srv.events("vera");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.action == "catalog.delete")
+                .count(),
+            1,
+            "{events:#?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.action == "catalog.create")
+                .count(),
+            1
+        );
+        assert!(srv.state.db.verify_audit_chain().unwrap().valid);
     }
 
     #[tokio::test]
