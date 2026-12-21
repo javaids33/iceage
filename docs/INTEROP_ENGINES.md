@@ -397,7 +397,10 @@ go through `decide_commit`, which is pure and unit-tested. For tables the policy
   - Update-branch is refused, because there is no code to rebuild.
   - Recheck re-runs the diffs on the existing branch.
 - *Signed code.* `require_signed_bundle` is satisfied by the independent approval rather than by a
-  signature. That is a policy choice for the owner to confirm.
+  signature. **Owner decision (2026-12-21): confirmed.** Writes from other engines are allowed, not
+  blocked: other workflows may already write to a table, and IceAge adds a review pattern without
+  breaking what is already in motion. `observe` stays the default mode; `enforce` and `redirect`
+  are opt-in per catalog.
 
 **Observer and consumer capture.**
 
