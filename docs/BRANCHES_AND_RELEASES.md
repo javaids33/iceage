@@ -179,6 +179,11 @@ So the CFO's Looker dashboard keeps working on fresh data without anyone editing
 ever drops or renames a v1 column, the backport fails and records the error instead of quietly
 changing the view. In the UI this is "Refresh LTS view".
 
+Backports are manual by default. A channel created with `--auto-backport true` is backported after
+each merge to `main` only when the server runs with `ICEAGE_AUTO_BACKPORT=1` (experimental). When
+upgrading from 0.1.x, existing channels have the flag cleared once (0.1.x set it on every channel
+without using it); set it again where you want it.
+
 ### Who still reads v1?
 
 IceAge knows about the readers you register. It does not discover them. Register them on the

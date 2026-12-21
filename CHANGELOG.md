@@ -122,7 +122,10 @@
   attempt (`SUCCESS`, `FAILED` or `SKIPPED`; actor `scheduler` or `pr-merge:#N`). A `dual_table`
   backport projects the rows to the LTS table's own columns and commits with an assertion on the
   LTS table's `main`; it is refused if that table has no columns. Without the switch, nothing runs
-  automatically and manual `iceage channel backport` is unchanged.
+  automatically and manual `iceage channel backport` is unchanged. **Upgrading:** 0.1.x stored
+  `auto_backport = 1` on every channel created through the CLI or API although it was never used,
+  so the first start of this version clears it once on existing channels (logged at `warn` with the
+  count). Set it again on the channels that should backport automatically.
 - **A bundle can no longer read the table it writes.** Such a manifest rebuilt itself on every
   tick after a merge (each run moved its own input). Manifest validation, PR open and the
   scheduler now refuse it: "a bundle cannot read its own target".
@@ -136,8 +139,12 @@
   `main`'s history, has been expired, the error says so and asks for `--snapshot`.
 - **A default revert no longer silently drops commits from other engines.** When `iceage revert`
   is run without `--snapshot` and the snapshots it would remove from `main` include ones IceAge did
-  not write (no `table-code.sha256` or `iceage.*` summary key), it lists them and refuses. Pass
-  `--snapshot <id>` or `--force` (API: `"force": true`) to go ahead.
+  not write, it lists them and refuses. Pass `--snapshot <id>` or `--force` (API: `"force": true`)
+  to go ahead. A snapshot counts as IceAge's if it has a `table-code.sha256` or `iceage.*` summary
+  key, or if its Puffin statistics file contains IceAge's code blob (`rustlake-table-code-v1`);
+  a statistics file from another engine (for example a Trino or Spark theta sketch) does not
+  count, and neither does one that cannot be read. The "previous IceAge-written snapshot" fallback
+  uses the same check on the code blob.
 - **New read-only preview: `GET /api/catalogs/{catalog}/tables/{fqn}/revert-plan[?snapshot_id=]`**
   (Approver). It returns the snapshot a revert would restore, why, the snapshots it would discard
   and which of those IceAge did not write. `iceage revert --dry-run` uses it with `--api-url`; a

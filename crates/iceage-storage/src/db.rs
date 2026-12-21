@@ -251,6 +251,9 @@ pub struct IntegrationRunRecord {
 }
 
 /// `scheduled_runs` keeps this many days of history...
+/// `kv_state` marker: the one-time reset of `auto_backport` on channels from 0.1.x has run.
+pub const AUTO_BACKPORT_RESET_KEY: &str = "migration:auto_backport_reset_0_1_2";
+
 pub const SCHEDULED_RUNS_KEEP_DAYS: i64 = 30;
 /// ...and at most this many rows.
 pub const SCHEDULED_RUNS_KEEP_ROWS: i64 = 10_000;
@@ -931,6 +934,46 @@ impl StateDb {
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(map_sql)?;
+        }
+
+        // Once per database: 0.1.x stored `auto_backport = 1` on every channel created through the
+        // CLI or the API (both defaulted to true) although nothing read it. Such a value is not a
+        // choice, so it is cleared; otherwise setting ICEAGE_AUTO_BACKPORT=1 later would start
+        // backporting every old channel. Channels set to true after this runs are kept. The marker
+        // is a kv_state key rather than a schema_migrations version so it cannot collide with a
+        // version number another branch adds.
+        let reset_done: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_state WHERE key = ?1",
+                params![AUTO_BACKPORT_RESET_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?;
+        if reset_done.is_none() {
+            let cleared = conn
+                .execute(
+                    "UPDATE release_channels SET auto_backport = 0 WHERE auto_backport != 0",
+                    [],
+                )
+                .map_err(map_sql)?;
+            conn.execute(
+                "INSERT INTO kv_state (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+                params![
+                    AUTO_BACKPORT_RESET_KEY,
+                    serde_json::json!({ "cleared": cleared }).to_string(),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .map_err(map_sql)?;
+            if cleared > 0 {
+                tracing::warn!(
+                    cleared,
+                    "auto_backport was cleared on channels created before 0.1.2 (it was never \
+                     used there); set it again per channel if wanted. It runs only with \
+                     ICEAGE_AUTO_BACKPORT=1"
+                );
+            }
         }
         Ok(())
     }
@@ -3305,6 +3348,54 @@ mod tests {
             .unwrap();
         assert_eq!(l2.holder_id, "node-2");
         assert_eq!(l2.fencing_token, 2);
+    }
+
+    /// A database from 0.1.x has `auto_backport = 1` on channels that never chose it; the first
+    /// open after upgrading clears it once, and a later explicit `true` is kept.
+    #[test]
+    fn auto_backport_from_0_1_x_is_cleared_once() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut ch = ReleaseChannelRecord {
+            id: "ch-1".into(),
+            catalog_id: "site-a".into(),
+            logical_asset: "orders".into(),
+            channel_name: "lts_v1".into(),
+            channel_tier: "LTS".into(),
+            backing_mode: "pinned_ref".into(),
+            target_fqn: "mart.orders".into(),
+            iceberg_ref: None,
+            schema_version: "v1".into(),
+            pinned_bundle_sha256: None,
+            migration_id: None,
+            auto_backport: true,
+            sunset_at: None,
+            sunset_policy: "WARN".into(),
+            last_published_snapshot_id: None,
+            last_published_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let stored = |db: &StateDb| {
+            db.get_release_channel("ch-1")
+                .unwrap()
+                .unwrap()
+                .auto_backport
+        };
+        // As a 0.1.x database: the row says true and the reset has never run.
+        db.upsert_release_channel(&ch).unwrap();
+        db.delete_kv(AUTO_BACKPORT_RESET_KEY).unwrap();
+        db.migrate().unwrap();
+        assert!(!stored(&db), "0.1.x value is cleared");
+        assert_eq!(
+            db.get_kv(AUTO_BACKPORT_RESET_KEY).unwrap().unwrap()["cleared"],
+            1
+        );
+        // Chosen after the upgrade: kept across later opens.
+        ch.auto_backport = true;
+        db.upsert_release_channel(&ch).unwrap();
+        db.migrate().unwrap();
+        assert!(stored(&db), "a choice made after the reset is kept");
     }
 
     #[test]

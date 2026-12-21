@@ -1901,7 +1901,8 @@ pub async fn commit_arrow_snapshot(
                     table = fqn,
                     branch = branch_name,
                     attempt,
-                    "commit refused, re-reading the table: {e}"
+                    "commit refused; re-checking the ref: if it moved, nothing is committed and \
+                     this returns Conflict, otherwise the snapshot is retried: {e}"
                 );
             }
             Err(e) => return Err(e),
