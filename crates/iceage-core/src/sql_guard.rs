@@ -19,6 +19,13 @@
 //!    `INSERT` in a subquery is refused). The parser reads quotes the way Spark does. Text it
 //!    cannot read is refused; there is no fallback to a looser dialect.
 //!
+//! Before any of that, the size is capped: at most [`MAX_SQL_PREVIEW_BYTES`] of text and
+//! [`MAX_SQL_TOKENS`] tokens. `sqlparser` builds `a + b + ...` and `.. UNION ALL ..` chains as
+//! left-deep trees with no depth limit, and parsing, visiting or dropping a deep enough tree
+//! overflows the stack, which aborts the whole server. The token cap bounds that depth, the
+//! parser's own recursion limit bounds nesting, and the parse runs on a thread with a known
+//! stack ([`PARSE_STACK_BYTES`]) that is several times what the cap needs.
+//!
 //! A text check cannot stop an engine function that has side effects (for example Spark's
 //! `reflect()` or a user-defined function); that depends on the engine's configuration.
 
@@ -27,8 +34,23 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{visit_statements, Statement};
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::error::{IceAgeError, Result};
+
+/// Longest SQL text the preview accepts.
+pub const MAX_SQL_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// Most tokens (whitespace not counted) the preview accepts. This bounds how deep a tree
+/// `sqlparser` can build from a chain of operators or `UNION`s; a query at the cap parses on a
+/// 2 MiB stack in a debug build.
+pub const MAX_SQL_TOKENS: usize = 3_000;
+
+/// How deeply the parser may recurse into nested expressions and subqueries.
+const PARSER_RECURSION_LIMIT: usize = 50;
+
+/// Stack of the thread the parse runs on.
+pub const PARSE_STACK_BYTES: usize = 8 << 20;
 
 /// Words that never appear in a read-only query: every Spark, Delta and Iceberg statement verb
 /// that is not `SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE` or `EXPLAIN`.
@@ -133,6 +155,12 @@ pub fn validate_read_only_query(sql: &str) -> Result<()> {
     if sql.trim().is_empty() {
         return refuse("the query is empty".into());
     }
+    if sql.len() > MAX_SQL_PREVIEW_BYTES {
+        return refuse(format!(
+            "the query is {} bytes, over the preview limit of {MAX_SQL_PREVIEW_BYTES}",
+            sql.len()
+        ));
+    }
     lexical_check(sql)
         .map_err(|why| IceAgeError::InvalidInput(format!("SQL is not read-only: {why}")))?;
     if let Some(word) = write_keyword(sql) {
@@ -197,10 +225,45 @@ fn lexical_check(sql: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Layer 3 on its own: one statement, a query, with no other statement nested in it.
+/// Layer 3: [`parse_check_here`] on a thread with a [`PARSE_STACK_BYTES`] stack, so the depth
+/// it can reach does not depend on the caller's stack (a tokio worker has 2 MiB). Fails closed if
+/// the thread cannot be started or panics.
 fn parse_check(sql: &str) -> std::result::Result<(), String> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("iceage-sql-guard".into())
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, || parse_check_here(sql))
+            .map_err(|e| format!("the query could not be checked ({e})"))?;
+        worker
+            .join()
+            .unwrap_or_else(|_| Err("the query could not be checked".into()))
+    })
+}
+
+/// Layer 3 on the current thread: at most [`MAX_SQL_TOKENS`] tokens, then one statement, a
+/// query, with no other statement nested in it.
+fn parse_check_here(sql: &str) -> std::result::Result<(), String> {
     let refuse = Err;
-    let statements = match Parser::parse_sql(&SparkSqlDialect, sql) {
+    let dialect = SparkSqlDialect;
+    let tokens = match Tokenizer::new(&dialect, sql).tokenize_with_location() {
+        Ok(t) => t,
+        Err(e) => return refuse(format!("it could not be parsed as a single query ({e})")),
+    };
+    let count = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .count();
+    if count > MAX_SQL_TOKENS {
+        return refuse(format!(
+            "the query has {count} tokens, over the preview limit of {MAX_SQL_TOKENS}; split it up, for example into CTEs"
+        ));
+    }
+    let statements = match Parser::new(&dialect)
+        .with_recursion_limit(PARSER_RECURSION_LIMIT)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+    {
         Ok(s) => s,
         Err(e) => return refuse(format!("it could not be parsed as a single query ({e})")),
     };
@@ -426,5 +489,117 @@ mod tests {
         ] {
             refused(sql);
         }
+    }
+
+    /// `SELECT 1 + 1 + ...`: 2 tokens, then 2 per extra term.
+    fn plus_chain(terms: usize) -> String {
+        format!("SELECT 1{}", " + 1".repeat(terms))
+    }
+
+    /// `SELECT 1 UNION ALL SELECT 1 ...`: 2 tokens, then 4 per extra branch.
+    fn union_chain(branches: usize) -> String {
+        format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(branches))
+    }
+
+    /// Run `f` on a thread with a 2 MiB stack, the size of a tokio worker's.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(f)
+            .expect("spawn")
+            .join()
+            .expect("no panic")
+    }
+
+    const OVERFLOW_CHILD_ENV: &str = "ICEAGE_SQL_GUARD_OVERFLOW_CHILD";
+    const OVERFLOW_TERMS: usize = 100_000;
+
+    /// The unguarded parse, run in a child process by
+    /// `uncapped_deep_chains_overflow_a_small_stack` (a stack overflow aborts the process).
+    #[test]
+    #[ignore = "run in a child process by uncapped_deep_chains_overflow_a_small_stack"]
+    fn overflow_child() {
+        let Ok(kind) = std::env::var(OVERFLOW_CHILD_ENV) else {
+            return;
+        };
+        let sql = if kind == "union" {
+            union_chain(OVERFLOW_TERMS)
+        } else {
+            plus_chain(OVERFLOW_TERMS)
+        };
+        on_small_stack(move || {
+            let parsed = Parser::parse_sql(&SparkSqlDialect, &sql);
+            if let Ok(statements) = &parsed {
+                let _ = visit_statements(statements, |_| ControlFlow::<()>::Continue(()));
+            }
+            drop(parsed);
+        });
+    }
+
+    /// Reproduces the crash the caps prevent: without them, one long chain from a Viewer would
+    /// abort the server.
+    #[test]
+    fn uncapped_deep_chains_overflow_a_small_stack() {
+        let exe = std::env::current_exe().expect("test binary");
+        for kind in ["plus", "union"] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "sql_guard::tests::overflow_child",
+                    "--test-threads=1",
+                ])
+                .env(OVERFLOW_CHILD_ENV, kind)
+                .output()
+                .expect("run child");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains("overflowed its stack"),
+                "{kind}: an uncapped parse of {OVERFLOW_TERMS} terms no longer overflows a 2 MiB \
+                 stack; the caps may be loosened, but check before changing them"
+            );
+        }
+    }
+
+    #[test]
+    fn chains_at_the_cap_pass_on_a_small_stack_and_longer_ones_are_refused() {
+        let cases = [
+            (
+                plus_chain((MAX_SQL_TOKENS - 2) / 2),
+                plus_chain((MAX_SQL_TOKENS - 2) / 2 + 1),
+            ),
+            (
+                union_chain((MAX_SQL_TOKENS - 2) / 4),
+                union_chain((MAX_SQL_TOKENS - 2) / 4 + 1),
+            ),
+        ];
+        for (at_cap, over) in cases {
+            let sql = at_cap.clone();
+            assert_eq!(on_small_stack(move || parse_check_here(&sql)), Ok(()));
+            let sql = at_cap.clone();
+            assert!(on_small_stack(move || validate_read_only_query(&sql)).is_ok());
+            let sql = over.clone();
+            let why = on_small_stack(move || parse_check_here(&sql)).unwrap_err();
+            assert!(why.contains("tokens"), "{why}");
+            assert!(validate_read_only_query(&over).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_and_deeply_nested_queries_are_refused_before_they_can_crash() {
+        // Longer than the byte cap: refused before tokenizing, even from a small stack.
+        let huge = plus_chain(OVERFLOW_TERMS);
+        let err = on_small_stack(move || validate_read_only_query(&huge))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bytes"), "{err}");
+        let long_string = format!("SELECT '{}' AS s", "a".repeat(MAX_SQL_PREVIEW_BYTES));
+        refused(&long_string);
+        // Nesting is bounded by the parser's recursion limit.
+        let nested = |n: usize| format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n));
+        ok(&nested(10));
+        let deep = nested(PARSER_RECURSION_LIMIT + 10);
+        let why = on_small_stack(move || parse_check_here(&deep)).unwrap_err();
+        assert!(why.contains("ecursion"), "{why}");
     }
 }

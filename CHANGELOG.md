@@ -48,6 +48,11 @@
   use one of those words (the `replace()` function, a column named `comment`) are refused too.
   Engine functions with side effects cannot be blocked by a text check. Every call is audited with
   a hash and prefix of the SQL.
+- **A long SQL preview cannot crash the server.** The parser builds `a + b + …` and `UNION ALL`
+  chains as trees with no depth limit, and a 100,000-term chain overflowed a 2 MiB stack, which
+  aborts the process. The preview now refuses more than 64 KiB of text or 3,000 tokens before
+  parsing, keeps the parser's recursion limit of 50, and parses on its own thread with an 8 MiB
+  stack. A query at the token cap parses on a 2 MiB stack in a debug build.
 - **No cross-origin access by default.** The API used permissive CORS, and in `dev_header` mode a
   page on any site could send requests to `127.0.0.1:18095` that ran as the local admin. CORS now
   allows no other origin unless `ICEAGE_CORS_ALLOWED_ORIGINS` lists it, and a state-changing

@@ -129,7 +129,17 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 `POST /api/catalogs/{id}/tables/{fqn}/sql` sends SQL to the catalog's Spark Connect engine, which
 can write to `main` directly, so it accepts only a single read-only query
 (`iceage_core::sql_guard::validate_read_only_query`). The text is refused, before anything reaches
-the engine, unless it passes all three layers:
+the engine, unless it fits the size limits and passes all three layers.
+
+**Size limits, checked before parsing.** At most 64 KiB of text and 3,000 tokens (whitespace not
+counted), and nesting at most 50 levels deep (the parser's recursion limit). The parser builds
+`a + b + …` and `UNION ALL` chains as trees with no depth limit; parsing, walking or dropping a deep
+enough tree overflows the stack and aborts the whole server, so one long query from a Viewer could
+take it down. The token cap bounds that depth, and the parse runs on its own thread with an 8 MiB
+stack, several times what a query at the cap needs (it parses on a 2 MiB stack in a debug build).
+Split a longer query up, for example into CTEs.
+
+The three layers:
 
 1. **Lexical rules.**
    - No comments: `--`, `/*` and `*/` are refused anywhere in the text, even inside a string
@@ -275,7 +285,10 @@ access to the catalog can still move or drop tags.
 - `iceage_core::sql_guard` tests: the nested-comment payload that replaced a table on Sail, each
   statement verb wrapped in that trick and in `--`, `#` and `;` variants, CTE writes,
   backslash-escaped and double-quoted string tricks (with the parser alone and with all layers),
-  raw strings, the lexical rules, and every non-query statement kind listed above.
+  raw strings, the lexical rules, and every non-query statement kind listed above. For the size
+  limits: a child process shows that an uncapped 100,000-term `+` or `UNION ALL` chain overflows a
+  2 MiB stack, chains just under the token cap pass on a 2 MiB stack and one more term is refused,
+  and oversized text and deep nesting are refused.
 - `guard::tests::build_router_registers_routes_only_with_route` fails if `build_router` uses
   `.nest`, `.merge`, `.route_service`, `.nest_service` or a macro, which the coverage test could
   not see. `denial_limiter_coalesces_per_window` and
