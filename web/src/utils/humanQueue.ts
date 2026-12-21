@@ -174,7 +174,7 @@ export function buildHumanQueue(input: HumanQueueInput): HumanQueueItem[] {
       kind: 'scheduler_paused',
       severity: 'info',
       title: 'Scheduler is paused',
-      detail: 'Cron rebuilds, integrations and auto-backports will not run until resumed.',
+      detail: 'Cron rebuilds, integrations and (if enabled) auto-backports will not run until resumed.',
       target: { tab: 'mission' },
     });
   }

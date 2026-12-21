@@ -11,6 +11,8 @@
 //!   `DENIED` after the handler runs, with the request body redacted.
 //!
 //! A unit test reads `build_router` and fails if a state-changing route has no policy here.
+//! A few reads are listed too (with [`AuditMode::ReadOnly`]); for those the guard checks the role
+//! and records refusals. Other reads pass through.
 
 use axum::body::Body;
 use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request, State};
@@ -82,12 +84,14 @@ const fn rule(
 use AuditMode::{Guard, Handler, HandlerSuccess, ReadOnly};
 use Role::{Admin, Approver, Engineer, Viewer};
 
-/// Every state-changing route in `build_router`. Keep in step with `docs/SECURITY.md`.
+/// Every state-changing route in `build_router`, plus the reads that need more than a valid token.
+/// Keep in step with `docs/SECURITY.md`.
 #[rustfmt::skip]
 pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     // Scheduler, tokens, role bindings
     rule("POST", "/api/scheduler/pause", Admin, "scheduler.pause", "scheduler", HandlerSuccess),
     rule("POST", "/api/scheduler/resume", Admin, "scheduler.resume", "scheduler", HandlerSuccess),
+    rule("GET", "/api/scheduler/runs", Viewer, "scheduler.runs", "scheduler", ReadOnly),
     rule("POST", "/api/auth/tokens", Admin, "token.create", "api_token", HandlerSuccess),
     rule("DELETE", "/api/auth/tokens/{id}", Admin, "token.revoke", "api_token", HandlerSuccess),
     rule("POST", "/api/auth/role-bindings", Admin, "role_binding.upsert", "role_binding", HandlerSuccess),
@@ -117,7 +121,9 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/branches/{branch}/fast-forward", Admin, "branch.fast_forward", "branch", Handler),
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/checkin", Engineer, "table.checkin", "table", HandlerSuccess),
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/reproduce", Engineer, "table.reproduce", "table", Guard),
-    rule("POST", "/api/catalogs/{id}/tables/{fqn}/revert", Approver, "table.revert", "table", HandlerSuccess),
+    // The handler audits SUCCESS, REFUSED (409), PARTIAL and FAILED itself.
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/revert", Approver, "table.revert", "table", Handler),
+    rule("GET", "/api/catalogs/{id}/tables/{fqn}/revert-plan", Approver, "table.revert_plan", "table", ReadOnly),
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/hold", Approver, "table.hold", "table", HandlerSuccess),
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/sql", Viewer, "table.sql", "table", Handler),
     // Migrations
@@ -191,9 +197,6 @@ pub async fn enforce_route_policy(
     req: Request,
     next: Next,
 ) -> Response {
-    if !is_state_changing(req.method()) {
-        return next.run(req).await;
-    }
     // No matched route means the fallback (static files or a JSON 404): nothing to guard.
     let Some(matched) = req
         .extensions()
@@ -203,6 +206,12 @@ pub async fn enforce_route_policy(
         return next.run(req).await;
     };
     let method = req.method().clone();
+    let state_changing = is_state_changing(&method);
+    // Reads pass through unless they are listed (a read listed here, such as the revert preview,
+    // gets the same role check and refusal audit as a state-changing route).
+    if !state_changing && policy_for(&method, &matched).is_none() {
+        return next.run(req).await;
+    }
     let Some(policy) = policy_for(&method, &matched) else {
         tracing::error!(%method, route = %matched, "state-changing route has no access policy; refusing");
         return ApiError::new(
@@ -242,6 +251,11 @@ pub async fn enforce_route_policy(
             serde_json::json!({ "required_role": policy.min_role.as_str() }),
         );
         return e.into_response();
+    }
+
+    if !state_changing {
+        // Only read-only reads are listed; the role check above is all they need.
+        return next.run(Request::from_parts(parts, body)).await;
     }
 
     if let Some(reason) = cross_origin_refusal(&parts.headers, &allowed_origins_from_env()) {
@@ -858,8 +872,8 @@ mod tests {
         assert_eq!(role("POST", "/api/git-repos/{id}/open-pr"), Role::Engineer);
         assert_eq!(role("POST", "/api/workflows/{id}/trigger"), Role::Engineer);
         assert_eq!(role("POST", "/api/prs/{id}/approve"), Role::Approver);
-        // Only routes that change nothing are open to viewers: the GitOps plan and the SQL
-        // preview (which refuses anything but a single read-only query).
+        // Only routes that change nothing are open to viewers: the scheduler run history, the
+        // GitOps plan and the SQL preview (which refuses anything but a single read-only query).
         let viewer_routes: Vec<&str> = ROUTE_POLICIES
             .iter()
             .filter(|p| p.min_role == Role::Viewer)
@@ -867,7 +881,11 @@ mod tests {
             .collect();
         assert_eq!(
             viewer_routes,
-            ["/api/gitops/plan", "/api/catalogs/{id}/tables/{fqn}/sql"]
+            [
+                "/api/scheduler/runs",
+                "/api/gitops/plan",
+                "/api/catalogs/{id}/tables/{fqn}/sql"
+            ]
         );
     }
 

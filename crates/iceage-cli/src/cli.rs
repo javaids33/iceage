@@ -283,7 +283,8 @@ pub struct PrAbArgs {
 pub struct RevertArgs {
     /// Table FQN (optional if --run is provided)
     pub table_fqn: Option<String>,
-    /// Target snapshot ID to revert to (defaults to prior code snapshot)
+    /// Target snapshot ID to revert to. Default: main as it was before the last merged PR in
+    /// main's history, or else the previous IceAge-written snapshot (printed before reverting)
     #[arg(long)]
     pub snapshot: Option<i64>,
     /// Revert all tables belonging to multi-table run ID
@@ -295,6 +296,13 @@ pub struct RevertArgs {
     /// Do not set table-code.hold=true after revert
     #[arg(long)]
     pub no_hold: bool,
+    /// Print which snapshot the revert would restore, why, and which commits it would drop;
+    /// change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Revert without --snapshot even if it drops commits that IceAge did not write
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -585,6 +593,10 @@ pub enum ChannelCommands {
         sunset_policy: String,
         #[arg(long)]
         create_compat_view: bool,
+        /// Backport to this LTS channel automatically after merges to its CURRENT table.
+        /// Experimental: only acted on by a server started with ICEAGE_AUTO_BACKPORT=1.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        auto_backport: bool,
     },
     /// Show detailed channel status, consumers, and backport history
     Show { id: String },

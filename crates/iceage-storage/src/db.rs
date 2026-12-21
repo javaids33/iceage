@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -240,6 +241,36 @@ pub struct IntegrationRunRecord {
     pub error: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// Outcome of the downstream rebuilds, separate from the ingest's `status`:
+    /// `SUCCEEDED`, `FAILED` (at least one dependent failed), `SKIPPED` or `None` (not run).
+    #[serde(default)]
+    pub downstream_status: Option<String>,
+    /// One line per dependent that failed or was skipped.
+    #[serde(default)]
+    pub downstream_errors_json: serde_json::Value,
+}
+
+/// `scheduled_runs` keeps this many days of history...
+/// `kv_state` marker: the one-time reset of `auto_backport` on channels from 0.1.x has run.
+pub const AUTO_BACKPORT_RESET_KEY: &str = "migration:auto_backport_reset_0_1_2";
+
+pub const SCHEDULED_RUNS_KEEP_DAYS: i64 = 30;
+/// ...and at most this many rows.
+pub const SCHEDULED_RUNS_KEEP_ROWS: i64 = 10_000;
+
+/// One scheduled (cron or input-triggered) build attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledRunRecord {
+    pub id: String,
+    pub catalog_id: String,
+    pub targets: Vec<String>,
+    pub reason: String,
+    /// `SUCCEEDED`, `UNCHANGED`, `FAILED`, `ROLLED_BACK` or `SKIPPED_MAIN_MOVED`.
+    pub status: String,
+    pub error: Option<String>,
+    pub snapshots: BTreeMap<String, String>,
+    pub started_at: String,
+    pub finished_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -675,6 +706,18 @@ impl StateDb {
                 finished_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS scheduled_runs (
+                id TEXT PRIMARY KEY,
+                catalog_id TEXT NOT NULL,
+                targets_json TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                snapshots_json TEXT NOT NULL DEFAULT '{}',
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS asset_health_snapshots (
                 id TEXT PRIMARY KEY,
                 catalog_id TEXT NOT NULL,
@@ -858,6 +901,20 @@ impl StateDb {
         )
         .map_err(map_sql)?;
 
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_scheduled_runs_catalog_finished
+                 ON scheduled_runs (catalog_id, finished_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_scheduled_runs_finished
+                 ON scheduled_runs (finished_at);",
+        )
+        .map_err(map_sql)?;
+        ensure_column(&conn, "integration_runs", "downstream_status", "TEXT")?;
+        ensure_column(
+            &conn,
+            "integration_runs",
+            "downstream_errors_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         ensure_column(
             &conn,
             "guardrails",
@@ -898,6 +955,54 @@ impl StateDb {
                 params![Utc::now().to_rfc3339()],
             )
             .map_err(map_sql)?;
+        }
+
+        // Once per database: 0.1.x stored `auto_backport = 1` on every channel created through the
+        // CLI or the API (both defaulted to true) although nothing read it. Such a value is not a
+        // choice, so it is cleared; otherwise setting ICEAGE_AUTO_BACKPORT=1 later would start
+        // backporting every old channel. Channels set to true after this runs are kept. The marker
+        // is a kv_state key rather than a schema_migrations version so it cannot collide with a
+        // version number another branch adds.
+        // One IMMEDIATE transaction for the check, the UPDATE and the marker: two processes
+        // opening the same 0.1.x database at once serialize here (the second waits on the busy
+        // timeout, then sees the marker), so neither fails start-up on the marker's key nor
+        // clears a flag the other process's user has set since.
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql)?;
+        let reset_done: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM kv_state WHERE key = ?1",
+                params![AUTO_BACKPORT_RESET_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?;
+        if reset_done.is_none() {
+            let cleared = tx
+                .execute(
+                    "UPDATE release_channels SET auto_backport = 0 WHERE auto_backport != 0",
+                    [],
+                )
+                .map_err(map_sql)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO kv_state (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+                params![
+                    AUTO_BACKPORT_RESET_KEY,
+                    serde_json::json!({ "cleared": cleared }).to_string(),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.commit().map_err(map_sql)?;
+            if cleared > 0 {
+                tracing::warn!(
+                    cleared,
+                    "auto_backport was cleared on channels created before 0.1.2 (it was never \
+                     used there); set it again per channel if wanted. It runs only with \
+                     ICEAGE_AUTO_BACKPORT=1"
+                );
+            }
         }
         Ok(())
     }
@@ -2016,14 +2121,17 @@ jobs:
     pub fn upsert_integration_run(&self, run: &IntegrationRunRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO integration_runs (id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO integration_runs (id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at, downstream_status, downstream_errors_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET
                 status=excluded.status, rows_ingested=excluded.rows_ingested, snapshot_id=excluded.snapshot_id,
-                downstream_triggered_json=excluded.downstream_triggered_json, error=excluded.error, finished_at=excluded.finished_at",
+                downstream_triggered_json=excluded.downstream_triggered_json, error=excluded.error, finished_at=excluded.finished_at,
+                downstream_status=excluded.downstream_status, downstream_errors_json=excluded.downstream_errors_json",
             params![
                 run.id, run.integration_id, run.status, run.rows_ingested, run.snapshot_id,
-                run.downstream_triggered_json.to_string(), run.error, run.started_at, run.finished_at
+                run.downstream_triggered_json.to_string(), run.error, run.started_at, run.finished_at,
+                run.downstream_status,
+                if run.downstream_errors_json.is_null() { "[]".to_string() } else { run.downstream_errors_json.to_string() }
             ],
         )
         .map_err(map_sql)?;
@@ -2033,7 +2141,7 @@ jobs:
     pub fn list_integration_runs(&self, integration_id: &str) -> Result<Vec<IntegrationRunRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at FROM integration_runs WHERE integration_id = ?1 ORDER BY started_at DESC LIMIT 50")
+            .prepare("SELECT id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at, downstream_status, downstream_errors_json FROM integration_runs WHERE integration_id = ?1 ORDER BY started_at DESC LIMIT 50")
             .map_err(map_sql)?;
         let rows = stmt
             .query_map(params![integration_id], |r| {
@@ -2048,6 +2156,9 @@ jobs:
                     error: r.get(6)?,
                     started_at: r.get(7)?,
                     finished_at: r.get(8)?,
+                    downstream_status: r.get(9)?,
+                    downstream_errors_json: serde_json::from_str(&r.get::<_, String>(10)?)
+                        .unwrap_or_default(),
                 })
             })
             .map_err(map_sql)?;
@@ -2818,6 +2929,91 @@ jobs:
         Ok(())
     }
 
+    pub fn delete_kv(&self, key: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM kv_state WHERE key = ?1", params![key])
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    // ---- Scheduled build history ----
+    /// Insert a run and prune old ones: runs older than [`SCHEDULED_RUNS_KEEP_DAYS`] days, and
+    /// all but the newest [`SCHEDULED_RUNS_KEEP_ROWS`] rows.
+    pub fn insert_scheduled_run(&self, run: &ScheduledRunRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff =
+            (chrono::Utc::now() - chrono::Duration::days(SCHEDULED_RUNS_KEEP_DAYS)).to_rfc3339();
+        conn.execute(
+            "DELETE FROM scheduled_runs WHERE finished_at < ?1",
+            params![cutoff],
+        )
+        .map_err(map_sql)?;
+        conn.execute(
+            "DELETE FROM scheduled_runs WHERE rowid <= (SELECT MAX(rowid) FROM scheduled_runs) - ?1",
+            params![SCHEDULED_RUNS_KEEP_ROWS - 1],
+        )
+        .map_err(map_sql)?;
+        conn.execute(
+            "INSERT INTO scheduled_runs (id, catalog_id, targets_json, reason, status, error, snapshots_json, started_at, finished_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                run.id,
+                run.catalog_id,
+                serde_json::to_string(&run.targets)?,
+                run.reason,
+                run.status,
+                run.error,
+                serde_json::to_string(&run.snapshots)?,
+                run.started_at,
+                run.finished_at
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    /// Most recent first. `target` keeps runs whose targets include that table (exact name).
+    pub fn list_scheduled_runs(
+        &self,
+        catalog_id: Option<&str>,
+        target: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduledRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        // Served by idx_scheduled_runs_catalog_finished; the table is pruned on insert.
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, catalog_id, targets_json, reason, status, error, snapshots_json, started_at, finished_at
+                 FROM scheduled_runs
+                 WHERE (?1 IS NULL OR catalog_id = ?1)
+                   AND (?2 IS NULL OR EXISTS (SELECT 1 FROM json_each(scheduled_runs.targets_json) WHERE value = ?2))
+                 ORDER BY finished_at DESC, rowid DESC
+                 LIMIT ?3",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![catalog_id, target, limit as i64], |r| {
+                Ok(ScheduledRunRecord {
+                    id: r.get(0)?,
+                    catalog_id: r.get(1)?,
+                    targets: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    reason: r.get(3)?,
+                    status: r.get(4)?,
+                    error: r.get(5)?,
+                    snapshots: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                    started_at: r.get(7)?,
+                    finished_at: r.get(8)?,
+                })
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sql)?);
+        }
+        Ok(out)
+    }
+
     pub fn delete_kv_prefix(&self, prefix: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let n = conn
@@ -3202,5 +3398,156 @@ mod tests {
             .unwrap();
         assert_eq!(l2.holder_id, "node-2");
         assert_eq!(l2.fencing_token, 2);
+    }
+
+    /// A database from 0.1.x has `auto_backport = 1` on channels that never chose it; the first
+    /// open after upgrading clears it once, and a later explicit `true` is kept.
+    #[test]
+    fn auto_backport_from_0_1_x_is_cleared_once() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut ch = ReleaseChannelRecord {
+            id: "ch-1".into(),
+            catalog_id: "site-a".into(),
+            logical_asset: "orders".into(),
+            channel_name: "lts_v1".into(),
+            channel_tier: "LTS".into(),
+            backing_mode: "pinned_ref".into(),
+            target_fqn: "mart.orders".into(),
+            iceberg_ref: None,
+            schema_version: "v1".into(),
+            pinned_bundle_sha256: None,
+            migration_id: None,
+            auto_backport: true,
+            sunset_at: None,
+            sunset_policy: "WARN".into(),
+            last_published_snapshot_id: None,
+            last_published_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let stored = |db: &StateDb| {
+            db.get_release_channel("ch-1")
+                .unwrap()
+                .unwrap()
+                .auto_backport
+        };
+        // As a 0.1.x database: the row says true and the reset has never run.
+        db.upsert_release_channel(&ch).unwrap();
+        db.delete_kv(AUTO_BACKPORT_RESET_KEY).unwrap();
+        db.migrate().unwrap();
+        assert!(!stored(&db), "0.1.x value is cleared");
+        assert_eq!(
+            db.get_kv(AUTO_BACKPORT_RESET_KEY).unwrap().unwrap()["cleared"],
+            1
+        );
+        // Chosen after the upgrade: kept across later opens.
+        ch.auto_backport = true;
+        db.upsert_release_channel(&ch).unwrap();
+        db.migrate().unwrap();
+        assert!(stored(&db), "a choice made after the reset is kept");
+    }
+
+    /// L1: two processes opening the same 0.1.x database at once both start, and the reset
+    /// runs exactly once.
+    #[test]
+    fn concurrent_opens_of_a_0_1_x_database_reset_auto_backport_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let now = Utc::now().to_rfc3339();
+        {
+            let db = StateDb::open(&path).unwrap();
+            db.upsert_release_channel(&ReleaseChannelRecord {
+                id: "ch-1".into(),
+                catalog_id: "site-a".into(),
+                logical_asset: "orders".into(),
+                channel_name: "lts_v1".into(),
+                channel_tier: "LTS".into(),
+                backing_mode: "pinned_ref".into(),
+                target_fqn: "mart.orders".into(),
+                iceberg_ref: None,
+                schema_version: "v1".into(),
+                pinned_bundle_sha256: None,
+                migration_id: None,
+                auto_backport: true,
+                sunset_at: None,
+                sunset_policy: "WARN".into(),
+                last_published_snapshot_id: None,
+                last_published_at: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+            db.delete_kv(AUTO_BACKPORT_RESET_KEY).unwrap();
+        }
+        let opens: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || StateDb::open(&path).map(|_| ()))
+            })
+            .collect();
+        for o in opens {
+            o.join().unwrap().unwrap();
+        }
+        let db = StateDb::open(&path).unwrap();
+        assert!(
+            !db.get_release_channel("ch-1")
+                .unwrap()
+                .unwrap()
+                .auto_backport
+        );
+        assert_eq!(
+            db.get_kv(AUTO_BACKPORT_RESET_KEY).unwrap().unwrap()["cleared"],
+            1
+        );
+    }
+
+    #[test]
+    fn scheduled_runs_are_filtered_exactly_and_pruned() {
+        let db = StateDb::open_in_memory().unwrap();
+        let run = |id: &str, targets: &[&str], finished_at: String| ScheduledRunRecord {
+            id: id.into(),
+            catalog_id: "site-a".into(),
+            targets: targets.iter().map(|t| t.to_string()).collect(),
+            reason: "schedule_due".into(),
+            status: "SUCCEEDED".into(),
+            error: None,
+            snapshots: Default::default(),
+            started_at: finished_at.clone(),
+            finished_at,
+        };
+        let now = chrono::Utc::now();
+        db.insert_scheduled_run(&run(
+            "old",
+            &["ns.a"],
+            (now - chrono::Duration::days(40)).to_rfc3339(),
+        ))
+        .unwrap();
+        db.insert_scheduled_run(&run("r1", &["ns.a", "ns.b"], now.to_rfc3339()))
+            .unwrap();
+        db.insert_scheduled_run(&run("r2", &["ns.A"], now.to_rfc3339()))
+            .unwrap();
+        let ids = |t: Option<&str>| -> Vec<String> {
+            db.list_scheduled_runs(Some("site-a"), t, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        // The 40-day-old run was pruned by the later inserts; names match exactly.
+        assert_eq!(ids(Some("ns.a")), ["r1"]);
+        assert_eq!(ids(Some("ns.b")), ["r1"]);
+        assert_eq!(ids(None).len(), 2);
+        assert_eq!(db.list_scheduled_runs(None, None, 1).unwrap().len(), 1);
+
+        for i in 0..SCHEDULED_RUNS_KEEP_ROWS + 5 {
+            db.insert_scheduled_run(&run(&format!("n{i}"), &["ns.c"], now.to_rfc3339()))
+                .unwrap();
+        }
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM scheduled_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, SCHEDULED_RUNS_KEEP_ROWS);
     }
 }

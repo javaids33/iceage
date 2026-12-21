@@ -59,6 +59,14 @@
   request whose `Origin` is not the server's own (or listed) is refused and audited. **Upgrading:**
   a UI served from another origin (including the Vite dev server) needs that variable.
 
+- **The server no longer runs `exec` scripts as its own subprocess unless asked.** `iceage serve`
+  used to enable the host-subprocess fallback by itself whenever Docker was unavailable, so a
+  Python, Node or Bash transform ran as the IceAge process, with access to its state database and
+  signing keys. The fallback now needs `ICEAGE_POLYGLOT_SANDBOX=dev_fallback`; without it such runs
+  fail with `SandboxUnavailable`. **Upgrading:** the Docker Compose files already set it. If you
+  run `iceage serve` or local CLI builds without Docker, set it for local evaluation only, or make
+  Docker available.
+
 ### Fixed
 
 - **Native reads ignored delete files.** On merge-on-read tables, IceAge's own Iceberg reader
@@ -108,8 +116,12 @@
   their snapshot's schema id. A LakeSail-path branch write, or a write that fails, sets the current
   schema back only if that write itself changed it, with a commit that asserts nobody changed it
   since; if someone did, their change is kept and a warning is logged. IceAge writes to one table
-  are serialized within the IceAge process. Schema commits also assert the table's last assigned
-  field id, so a concurrent schema change makes them fail instead of reusing field ids.
+  are serialized within the IceAge process, including connector appends. Schema commits also
+  assert the table's last assigned field id, so a concurrent schema change makes them fail instead
+  of reusing field ids. A native write retried after a sequence-number collision (see B8 below)
+  rewrites only its manifest and manifest list; it stops with a conflict, committing nothing, if
+  the table's uuid, default partition spec or the schema it wrote with changed in the meantime
+  (for a write to `main`: if the current schema is no longer that schema).
 - **LakeSail-path PRs on tables with delete files failed and leaked their branch.** LakeSail 0.8
   refuses to overwrite a snapshot with delete files; IceAge now writes such snapshots natively.
   Any build that fails after creating its branch now drops that branch, so failed PRs no longer
@@ -122,6 +134,130 @@
   builds on a generated branch name that already exists on a target: a taken `pr_<n>` is skipped
   (the PR gets the next number), and a taken `try_<sha>` (a second A/B trial of the same bundle) or
   a branch still there after an update's drop is refused with `409`.
+- **Rollbacks and reverts no longer overwrite a newer commit (B10).** The post-merge auto-rollback
+  and `iceage revert` / `POST …/revert` now commit with `assert-ref-snapshot-id` on `main` (the
+  merged snapshot, or `main` as it was when the revert was planned). If another writer moved `main`
+  in between, the catalog refuses, nothing changes, the error says so (HTTP 409), and an audit event
+  with outcome `REFUSED` is written (`table.auto_rollback` or `table.revert`). A refused
+  auto-rollback still puts the table on hold and its alert says "rollback refused, main moved".
+- **Snapshot writes never replace a commit they did not see (B8).** Every snapshot write asserts
+  the ref it moves (`assert-ref-snapshot-id`) against the position it read before computing its
+  rows; for a ref that does not exist yet it asserts `snapshot-id: null`. If another writer moved
+  the ref, the write is refused with HTTP 409 and nothing is committed; the caller rebuilds from the
+  new position (scheduled jobs on the next tick). The write is retried (at most 3 times, with
+  jitter) only when the ref is still where it was read and the catalog rejected the snapshot's
+  sequence number because another branch of the table committed first (HTTP 400
+  `ValidationException` "Cannot add snapshot with sequence number …"). Conflicts are classified by
+  HTTP status and error type, not by message text, and a 5xx (for example a commit whose state is
+  unknown) is never retried. An earlier version of this entry said a lost race "re-applies the
+  snapshot"; with `RefExpectation::Latest` that re-asserted the new head and could commit stale
+  rows over a foreign commit. That is fixed.
+- **A sync whose downstream rebuild fails records what it really did (B3).** Once the ingest has
+  committed, the run is `SUCCEEDED` with its rows and snapshot and `last_run_at` moves, so a
+  scheduled sync no longer re-ingests on every tick. Downstream rebuilds have their own result:
+  `downstream_status` (`SUCCEEDED`, `FAILED`, `SKIPPED`) and `downstream_errors` on
+  `GET /api/integrations/{id}/runs` and in the Integrations tab. One failing dependent no longer
+  stops the others. `POST /api/integrations/{id}/run` now answers 200 with that record instead of
+  an error when only the downstream part failed.
+- **Temporary `integ_*` branches are always dropped (B2)**, whichever step of a downstream rebuild
+  fails (build, gate, workflow, fast-forward or post-merge rule).
+- **Failed scheduled jobs back off and alert once (B4).** A failing scheduled build, downstream
+  rebuild or connector ingest waits 1, 2, 4 … minutes (at most 1 h) before the next attempt, raises
+  one alert when a failure streak starts, and one recovery alert (resolving the first) on the next
+  success. The streak is kept in SQLite, so it survives a restart. Forced runs ignore the backoff.
+  The scheduler and a sync share a table's streak, so they no longer both rebuild a failing table
+  every tick. Scheduled builds are now recorded in a new `scheduled_runs` table, readable at
+  `GET /api/scheduler/runs?catalog_id=&table=` together with the table's open failure streak.
+- **A scheduled result discarded because `main` moved is reported (B7).** The run is recorded as
+  `SKIPPED_MAIN_MOVED`, one alert is raised ("Scheduled result discarded … main moved"), the tick
+  logs it at `warn`, and the job stays eligible on the next tick (no backoff). The tick log now
+  also shows failures and backoffs, not only successes.
+- **The scheduler no longer races this server's own PR builds and merges on a table (B8).** Builds,
+  merges and downstream rebuilds take an in-process lock per table; the scheduler skips a busy
+  table until the next tick (`skipped_busy` in the tick report). Connector appends recompute from
+  the new `main` when another writer commits first, instead of replacing that commit.
+- **`auto_backport` on LTS channels (experimental, off by default).** The flag was stored and never
+  read. It now defaults to `false` (API, CLI, SQLite and Postgres), `iceage channel create` takes
+  `--auto-backport <true|false>`, and the backport runs only when the server is started with
+  `ICEAGE_AUTO_BACKPORT=1`. Then, after a merge to `main` (PR merge, scheduled build or downstream
+  rebuild), each LTS channel with `auto_backport: true` whose CURRENT channel publishes that table
+  is backported (`channel_backports` row with trigger `auto:pr|scheduled|integration`). It skips a
+  channel whose LTS or source table is on hold, backs off after a failure like a scheduled build
+  (one alert per failure streak), and writes an audit event `channel.auto_backport` for every
+  attempt (`SUCCESS`, `FAILED` or `SKIPPED`; actor `scheduler` or `pr-merge:#N`). A `dual_table`
+  backport projects the rows to the LTS table's own columns and commits with an assertion on the
+  LTS table's `main`; it is refused if that table has no columns. Without the switch, nothing runs
+  automatically and manual `iceage channel backport` is unchanged. **Upgrading:** 0.1.x stored
+  `auto_backport = 1` on every channel created through the CLI or API although it was never used,
+  so the first start of this version clears it once on existing channels (logged at `warn` with the
+  count). Set it again on the channels that should backport automatically. The reset runs in one
+  `IMMEDIATE` transaction, so two processes opening the same database at once both start and the
+  reset happens once.
+- **A bundle can no longer read the table it writes.** Such a manifest rebuilt itself on every
+  tick after a merge (each run moved its own input). Manifest validation, PR open and the
+  scheduler now refuse it: "a bundle cannot read its own target".
+- **`iceage revert <table>` without `--snapshot` restores the state before the last merged PR.**
+  It used to go back one IceAge commit, which after a scheduled run is just the previous run. It
+  now looks for the newest merged IceAge PR in `main`'s history and restores `main` as it was just
+  before that merge (the PR's recorded base), undoing the PR and the runs on top of it; with no
+  such PR it falls back to the previous IceAge-written snapshot. The CLI prints which snapshot it
+  will restore and why before reverting, and the API returns it as `explanation`. Both say that the
+  revert set `table-code.hold=true` and how to clear it. If the PR's base snapshot, or part of
+  `main`'s history, has been expired, the error says so and asks for `--snapshot`.
+- **A default revert no longer silently drops commits from other engines.** When `iceage revert`
+  is run without `--snapshot` and the snapshots it would remove from `main` include ones IceAge did
+  not write, it lists them and refuses. Pass `--snapshot <id>` or `--force` (API: `"force": true`)
+  to go ahead. A snapshot counts as IceAge's if it has a `table-code.sha256` or `iceage.*` summary
+  key, or if its Puffin statistics file contains IceAge's code blob (`rustlake-table-code-v1`);
+  a statistics file from another engine (for example a Trino or Spark theta sketch) does not
+  count, and neither does one that cannot be read. The "previous IceAge-written snapshot" fallback
+  uses the same check on the code blob. When there is no earlier IceAge-written snapshot, the
+  explanation says so and that the revert goes one commit back to the parent, and otherwise it
+  says how many commits back the IceAge-written snapshot is.
+- **New read-only preview: `GET /api/catalogs/{catalog}/tables/{fqn}/revert-plan[?snapshot_id=]`**
+  (Approver). It returns the snapshot a revert would restore, why, the snapshots it would discard
+  and which of those IceAge did not write. `iceage revert --dry-run` uses it with `--api-url`; a
+  server without the route answers "too old for --dry-run" and nothing is changed. `POST …/revert`
+  refuses a body with `"dry_run": true` (HTTP 400) instead of reverting. Not combinable with `--run`.
+- **Reverts wait for, and hold off, other writers on the table.** `iceage revert` and
+  `POST …/revert` take the same per-table lock as builds and merges. A `--run` revert that fails
+  partway names the tables it already reverted ("revert stopped partway") and its audit outcome is
+  `PARTIAL`; every refused or failed revert is now audited.
+- **The scheduler re-checks a table after taking its lock.** A table put on hold, or whose `main`
+  moved, between the scan and the lock is skipped (`skipped_changed`), so a revert made during a
+  scan is not undone by a build computed before it.
+- **Merges only fast-forward what was reviewed.** PR merges, scheduled runs and downstream rebuilds
+  assert that the source branch is still at the snapshot that was checked, as well as `main`. Two
+  concurrent merges of one PR: exactly one wins, the other answers "because it is merged" and the
+  PR stays `MERGED` (it was left `OUT_OF_DATE`).
+- **Partial fast-forward of a multi-table bundle is reported per table (B7).** The run is recorded
+  as `PARTIAL_MAIN_MOVED` with the tables that merged, and the alert lists what merged and what was
+  discarded. After 3 consecutive "main moved" results for a table the scheduler backs off.
+- **Backoff survives a clock jump.** A retry time more than an hour in the future counts as expired.
+- **`GET /api/scheduler/runs` redacts secrets** in run and streak errors. `scheduled_runs` keeps 30
+  days and at most 10,000 rows, and is indexed by catalog and finish time.
+- **A connector append that cannot re-read `main` now fails** instead of being treated as the end
+  of history; only "table not found" ends the reload loop.
+- **Self-loop check compares table names exactly.** `ns.t` and `NS.T` are different tables.
+- **Postgres schema matches SQLite:** `scheduled_runs`, and `integration_runs.downstream_status` /
+  `downstream_errors_json`.
+- **Health no longer reports a false freshness breach for a table whose scheduled runs found
+  nothing to change (B5).** Freshness now uses the later of `main`'s snapshot time and the last
+  scheduled run that compared equal to that same `main`.
+- **Pausing the scheduler survives a restart.** `POST /api/scheduler/pause` / `resume` store the
+  flag in `kv_state` (`scheduler:paused`); on start-up a paused server logs that it is paused and
+  how to resume. It is still per process while running: another instance sharing the database
+  picks the flag up only when it starts.
+- **CLI errors show their cause.** `error: loading bundle from …` now continues with the reason
+  (for example a bundle that reads its own target); before, only the outer message was printed.
+- **Stopping or killing the server no longer orphans transform processes or staged inputs (B13).**
+  On Windows the server puts itself in a job object, so a hard kill (`Stop-Process`, a crash) also
+  ends the Python/Node/Bash child it started. At start-up the server removes `iceage_exec_*` staging
+  folders (which hold copies of input rows) older than twice the transform timeout (at least 10
+  minutes). Container runs get a name and label (`iceage.exec=1`) and are removed with
+  `docker rm -f` when they time out. On Linux and macOS a hard kill of a bare-metal server can
+  still leave the child running until it ends or times out; in the container image stopping the
+  container stops it.
 - **Live integration tests run again.** `tests/Cargo.lock` was out of date (`--locked` refused to
   build) and `live_cicd` still expected the old `BLOCKED` status for a PR waiting for review
   (`AWAITING_REVIEW`). `ICEAGE_TEST_NAMESPACE_PREFIX` sets the prefix of the namespaces the live
@@ -130,16 +266,6 @@
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
   commit landing in between could be overwritten. Merges now always go through one REST commit that
   carries `assert-ref-snapshot-id`, and the catalog refuses a stale merge.
-
-### Security
-
-- **The server no longer runs `exec` scripts as its own subprocess unless asked.** `iceage serve`
-  used to enable the host-subprocess fallback by itself whenever Docker was unavailable, so a
-  Python, Node or Bash transform ran as the IceAge process, with access to its state database and
-  signing keys. The fallback now needs `ICEAGE_POLYGLOT_SANDBOX=dev_fallback`; without it such runs
-  fail with `SandboxUnavailable`. **Upgrading:** the Docker Compose files already set it. If you
-  run `iceage serve` or local CLI builds without Docker, set it for local evaluation only, or make
-  Docker available.
 
 ### Docs
 

@@ -177,6 +177,11 @@ impl Manifest {
         for alias in self.inputs.keys() {
             validate_alias(alias)?;
         }
+        if let Some((alias, table)) = self.self_inputs().into_iter().next() {
+            return Err(IceAgeError::Bundle(format!(
+                "input {alias:?} reads {table}, which this bundle writes: a bundle cannot read its own target (every run would change its own input and the scheduler would rebuild it on every tick). Read the upstream table instead"
+            )));
+        }
         if self.kind == "exec" {
             match self.runtime.as_deref() {
                 Some("python" | "node" | "bash") => {}
@@ -216,6 +221,17 @@ impl Manifest {
             entrypoint,
             gates: self.gates.clone(),
         }])
+    }
+
+    /// Inputs that name one of this bundle's own targets (alias, table). Names are compared
+    /// exactly: Iceberg REST catalogs may treat `ns.Orders` and `ns.orders` as two tables.
+    pub fn self_inputs(&self) -> Vec<(String, String)> {
+        let targets = self.targets();
+        self.inputs
+            .iter()
+            .filter(|(_, table)| targets.iter().any(|t| t.trim() == table.trim()))
+            .map(|(a, t)| (a.clone(), t.clone()))
+            .collect()
     }
 
     pub fn targets(&self) -> Vec<String> {
@@ -543,6 +559,35 @@ pub fn from_job(data: &[u8]) -> Result<(Vec<u8>, BTreeMap<String, String>)> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn manifest_reading_its_own_target_is_rejected() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".to_string(),
+            br#"{"name":"t","version":"1.0.0","kind":"sql","target":"ns.t","entrypoint":"transform.sql","inputs":{"a":"ns.src","me":"ns.t"}}"#.to_vec(),
+        );
+        files.insert("transform.sql".to_string(), b"SELECT * FROM {{a}}".to_vec());
+        let err = Bundle::new(files.clone()).unwrap_err().to_string();
+        assert!(err.contains("cannot read its own target"), "{err}");
+        assert!(err.contains("\"me\""), "{err}");
+
+        // Names compare exactly: `NS.T` may be a different table in the catalog.
+        files.insert(
+            "manifest.json".to_string(),
+            br#"{"name":"t","version":"1.0.0","kind":"sql","target":"ns.t","entrypoint":"transform.sql","inputs":{"a":"ns.src","other":"NS.T"}}"#.to_vec(),
+        );
+        assert!(Bundle::new(files).is_ok());
+
+        // Multi-output bundles: any output counts.
+        let m: Manifest = serde_json::from_str(
+            r#"{"name":"t","version":"1.0.0","kind":"sql","inputs":{"x":"ns.b"},
+                "outputs":[{"name":"a","target":"ns.a","entrypoint":"a.sql"},{"name":"b","target":"ns.b","entrypoint":"b.sql"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.self_inputs(), vec![("x".to_string(), "ns.b".to_string())]);
+        assert!(m.validate().is_err());
+    }
 
     #[test]
     fn pack_unpack_and_job_round_trip() {

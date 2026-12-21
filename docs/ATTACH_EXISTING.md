@@ -380,11 +380,13 @@ a concurrent commit makes the catalog refuse the write instead of being overwrit
 current schema: if its shape is new it adds a schema (asserting the table's last assigned field id)
 and records that schema's id on its snapshot. A write to `main` makes its shape the current schema.
 LakeSail writes with the current schema, so on the LakeSail path IceAge makes the written shape
-current first; after a LakeSail branch write, and after any write that fails, IceAge sets the
+current first. Until that write finishes, readers of `main` (and other writers) therefore see the
+PR's columns as the current schema. After a LakeSail branch write, and after any write that fails, IceAge sets the
 current schema back only if that write changed it, with a commit that asserts it is still the one
 the write set. If anyone changed the schema in the meantime (a rename, or a wider schema from
 another writer), that change is kept and a warning is logged. IceAge writes to one table are
-serialized within the IceAge process, so two IceAge builds do not undo each other; writers outside
+serialized within the IceAge process (native writes, LakeSail-path writes and connector appends),
+so two IceAge builds do not undo each other; writers outside
 that process are covered only by the commit assertions. Unit tests cover a rename and a widening
 that land while a branch write is committing.
 

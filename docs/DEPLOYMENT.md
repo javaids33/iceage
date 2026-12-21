@@ -23,7 +23,7 @@ flowchart LR
 
     subgraph iceage["IceAge container (single instance)"]
       api["API + web UI<br/>:18095"]
-      sched["Scheduler<br/>(cron, auto-backports)"]
+      sched["Scheduler<br/>(cron; auto-backports only with ICEAGE_AUTO_BACKPORT=1)"]
       rules["PR rules, guardrails,<br/>audit chain, lineage"]
       wasm["Wasmtime sandbox<br/>(WASI transforms, plugins)"]
       state[("state.db (SQLite)<br/>PRs, audit, keyring,<br/>catalog settings")]

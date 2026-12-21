@@ -30,6 +30,14 @@ sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
 tar = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 apache-avro = { workspace = true }
 object_store = { workspace = true }

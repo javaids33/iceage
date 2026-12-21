@@ -21,9 +21,12 @@ use url::Url;
 use uuid::Uuid;
 
 use iceage_cicd::alerts::{AlertCategory, AlertEngine, AlertSeverity, NewAlert};
+use iceage_cicd::channels::ChannelEngine;
 use iceage_cicd::hooks::{HookContext, HookEngine};
+use iceage_cicd::job_state;
+use iceage_cicd::table_lock::lock_tables;
 use iceage_cicd::workflows::{WorkflowBundleContext, WorkflowEngine};
-use iceage_core::bundle::Bundle;
+use iceage_core::bundle::{Bundle, Manifest};
 use iceage_core::keyring::{verify_bundle, Keyring};
 use iceage_core::plugin::PluginExecutor;
 use iceage_core::security::{redact_secrets, validate_identifier};
@@ -33,8 +36,10 @@ use iceage_exec::runner::{execute_bundle_on_branch, BuildBranchOptions, ExecCont
 use iceage_exec::sail::{exact_live_rows, CatalogBridge, SailClient};
 use iceage_storage::db::{IntegrationRecord, IntegrationRunRecord, StateDb};
 use iceage_storage::iceberg::{
-    align_batches_to_schema, check_native_format_version, check_native_write, find_code,
-    scan_table, write_arrow_snapshot, IcebergRestClient,
+    align_batches_to_schema, check_native_format_version, check_native_write, commit_retry_backoff,
+    find_code, is_commit_conflict, scan_table, table_write_lock, write_arrow_snapshot,
+    write_arrow_snapshot_with, AttachedCode, IcebergRestClient, RefExpectation,
+    COMMIT_CONFLICT_RETRIES,
 };
 use iceage_storage::lineage::{LineageGraph, LineageIntegrationInput, LineageTableInput, NodeKind};
 use iceage_storage::routes::{mask_json_secrets, StorageRouter};
@@ -329,8 +334,56 @@ fn merge_masked_secrets(
     }
 }
 
+/// True when a scheduled integration should run at `now`: its cron is due since `last_run_at`
+/// and it is not waiting out a backoff after failed ingests.
+pub fn integration_due(db: &StateDb, integ: &IntegrationRecord, now: DateTime<Utc>) -> bool {
+    if !integ.enabled {
+        return false;
+    }
+    let Some(sched_expr) = integ.schedule.as_deref() else {
+        return false;
+    };
+    let last_run_ms = integ
+        .last_run_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis());
+    if !iceage_core::cron::is_due(sched_expr, last_run_ms, Some(now)).unwrap_or(false) {
+        return false;
+    }
+    job_state::in_backoff(db, &job_state::integration_job(&integ.id), now).is_none()
+}
+
+/// What the downstream rebuilds after a sync did.
+#[derive(Debug, Clone, Default)]
+struct DownstreamOutcome {
+    triggered: Vec<String>,
+    /// `"<table>: <error>"` per dependent that failed or was skipped.
+    errors: Vec<String>,
+    failed: bool,
+    skipped: bool,
+}
+
+impl DownstreamOutcome {
+    fn status(&self) -> Option<&'static str> {
+        if self.failed {
+            Some("FAILED")
+        } else if !self.triggered.is_empty() {
+            Some("SUCCEEDED")
+        } else if self.skipped {
+            Some("SKIPPED")
+        } else {
+            None
+        }
+    }
+}
+
 /// Execute an integration run: extract from connector -> write to target Iceberg table
 /// with provenance summary -> trigger downstream DAG/MVs & `on_integration` workflows.
+///
+/// The run's `status` is the ingest's. Once the ingest has committed, the run is `SUCCEEDED`
+/// with its rows and snapshot and `last_run_at` moves, even if a downstream rebuild then fails;
+/// that is reported in `downstream_status` / `downstream_errors_json` and alerted per table.
 pub async fn run_integration(
     ctx: &IntegrationExecContext<'_>,
     id_or_name: &str,
@@ -362,21 +415,51 @@ pub async fn run_integration(
         error: None,
         started_at,
         finished_at: None,
+        downstream_status: None,
+        downstream_errors_json: serde_json::json!([]),
     };
     ctx.db.upsert_integration_run(&run_rec)?;
+    let job = job_state::integration_job(&integ.id);
 
-    match run_integration_inner(ctx, &integ, &run_id).await {
-        Ok((rows_ingested, snapshot_id, downstream_triggered)) => {
+    match ingest(ctx, &integ, &run_id).await {
+        Ok((rows_ingested, snapshot_id)) => {
+            // The ingest is committed: record it now, so a downstream failure cannot hide it.
             let now = Utc::now().to_rfc3339();
-            run_rec.status = "SUCCEEDED".to_string();
             run_rec.rows_ingested = rows_ingested as i64;
             run_rec.snapshot_id = snapshot_id;
-            run_rec.downstream_triggered_json = serde_json::to_value(&downstream_triggered)?;
-            run_rec.finished_at = Some(now.clone());
             ctx.db.upsert_integration_run(&run_rec)?;
-
             integ.last_run_at = Some(now);
             ctx.db.upsert_integration(&integ)?;
+            job_state::record_success(&ctx.db, ctx.alerts, &job, |streak| NewAlert {
+                severity: AlertSeverity::Info,
+                category: AlertCategory::Integration,
+                catalog_id: Some(ctx.catalog_id.to_string()),
+                asset_fqn: Some(integ.target_table.clone()),
+                title: format!("Integration '{}' recovered", integ.name),
+                message: format!(
+                    "Ingest succeeded after {} failed run(s) since {}",
+                    streak.failures, streak.first_failed_at
+                ),
+                details_json: serde_json::json!({ "integration_id": integ.id, "run_id": run_id }),
+            });
+
+            let downstream = if rows_ingested > 0 && integ.trigger_downstream {
+                trigger_downstream_pipeline(ctx, &integ).await
+            } else {
+                DownstreamOutcome::default()
+            };
+            run_rec.status = "SUCCEEDED".to_string();
+            run_rec.downstream_triggered_json = serde_json::to_value(&downstream.triggered)?;
+            run_rec.downstream_status = downstream.status().map(str::to_string);
+            run_rec.downstream_errors_json = serde_json::to_value(
+                downstream
+                    .errors
+                    .iter()
+                    .map(|e| redact_secrets(e))
+                    .collect::<Vec<_>>(),
+            )?;
+            run_rec.finished_at = Some(Utc::now().to_rfc3339());
+            ctx.db.upsert_integration_run(&run_rec)?;
             Ok(run_rec)
         }
         Err(e) => {
@@ -386,29 +469,45 @@ pub async fn run_integration(
             run_rec.finished_at = Some(Utc::now().to_rfc3339());
             let _ = ctx.db.upsert_integration_run(&run_rec);
 
-            let _ = ctx.alerts.emit(NewAlert {
-                severity: AlertSeverity::Critical,
-                category: AlertCategory::Integration,
-                catalog_id: Some(ctx.catalog_id.to_string()),
-                asset_fqn: Some(integ.target_table.clone()),
-                title: format!("Integration '{}' failed", integ.name),
-                message: msg,
-                details_json: serde_json::json!({
-                    "integration_id": integ.id,
-                    "run_id": run_id,
-                    "connector_type": integ.connector_type,
-                }),
-            });
+            // One alert per failure streak; scheduled runs back off (see `integration_due`).
+            let streak = job_state::record_failure(
+                &ctx.db,
+                ctx.alerts,
+                &job,
+                Utc::now(),
+                &msg,
+                true,
+                |_| NewAlert {
+                    severity: AlertSeverity::Critical,
+                    category: AlertCategory::Integration,
+                    catalog_id: Some(ctx.catalog_id.to_string()),
+                    asset_fqn: Some(integ.target_table.clone()),
+                    title: format!("Integration '{}' failed", integ.name),
+                    message: msg.clone(),
+                    details_json: serde_json::json!({
+                        "integration_id": integ.id,
+                        "run_id": run_id,
+                        "connector_type": integ.connector_type,
+                    }),
+                },
+            );
+            tracing::debug!(
+                integration = %integ.name,
+                failures = streak.failures,
+                next_attempt = %streak.next_attempt_at,
+                "integration ingest failed"
+            );
             Err(e)
         }
     }
 }
 
-async fn run_integration_inner(
+/// Extract from the connector and commit to the target table. Returns rows and snapshot.
+async fn ingest(
     ctx: &IntegrationExecContext<'_>,
     integ: &IntegrationRecord,
     run_id: &str,
-) -> Result<(usize, Option<i64>, Vec<String>)> {
+) -> Result<(usize, Option<i64>)> {
     let (batches, source_uri) = match integ.connector_type.as_str() {
         "object_store" => fetch_object_store_connector(ctx.router, integ).await?,
         "postgres" => fetch_postgres_connector(integ).await?,
@@ -423,7 +522,7 @@ async fn run_integration_inner(
 
     let rows_ingested: usize = batches.iter().map(|b| b.num_rows()).sum();
     if rows_ingested == 0 {
-        return Ok((0, None, Vec::new()));
+        return Ok((0, None));
     }
 
     let mut snap_props = BTreeMap::new();
@@ -442,12 +541,7 @@ async fn run_integration_inner(
     )
     .await?;
 
-    let mut downstream_triggered = Vec::new();
-    if rows_ingested > 0 && integ.trigger_downstream {
-        downstream_triggered = trigger_downstream_pipeline(ctx, integ).await?;
-    }
-
-    Ok((rows_ingested, Some(snapshot_id), downstream_triggered))
+    Ok((rows_ingested, Some(snapshot_id)))
 }
 
 async fn write_integration_batches(
@@ -486,11 +580,21 @@ async fn write_integration_batches(
 
     if let Some(sail_client) = sail {
         // Append through LakeSail: it writes with the table's own partition spec and leaves
-        // existing data and delete files as they are.
-        let (_loaded, aligned) = rest.align_arrow_to_table(target_table, batches).await?;
-        sail_client
-            .write_arrow_to_branch(target_table, None, &aligned, snap_props, true)
+        // existing data and delete files as they are. LakeSail writes with the current schema,
+        // so the written shape is made current first; the table lock keeps another IceAge write
+        // from aligning (and undoing) in between, and a failed append undoes its own change.
+        let lock = table_write_lock(target_table);
+        let _guard = lock.lock().await;
+        let a = rest
+            .align_arrow_to_schema(target_table, batches, true)
             .await?;
+        let written = sail_client
+            .write_arrow_to_branch(target_table, None, &a.aligned, snap_props, true)
+            .await;
+        if written.is_err() {
+            rest.undo_current_schema_change(target_table, &a).await;
+        }
+        written?;
         let refreshed = rest.load_table_fqn(target_table).await?;
         let snap_id = refreshed
             .metadata
@@ -504,36 +608,78 @@ async fn write_integration_batches(
         return Ok(snap_id);
     }
 
-    // Native append: read what is there (read-only; refuses delete files it cannot apply), check
-    // the combined rows against the partition spec, and only then align and write.
-    if let Some(existing) = existing.filter(|l| l.metadata.current_snapshot().is_some()) {
-        let mut combined = scan_table(router, &existing.metadata, None, None).await?;
-        combined.extend(batches.iter().cloned());
-        check_native_write(rest, target_table, &combined).await?;
-        let (_loaded, aligned) = rest.align_arrow_to_table(target_table, &combined).await?;
-        let merged = if aligned.len() > 1 {
-            let schema = aligned[0].schema();
-            let aligned_same = align_batches_to_schema(&aligned, schema.clone())?;
-            vec![concat_batches(&schema, &aligned_same)
-                .map_err(|e| IceAgeError::Iceberg(format!("concat_batches failed: {e}")))?]
-        } else {
-            aligned
-        };
-        return write_arrow_snapshot(rest, router, target_table, None, &merged, snap_props).await;
+    if append {
+        // An append is written as main's rows plus the new ones. If another writer moves main
+        // meanwhile, re-read main and recompute instead of replacing their commit.
+        let mut attempt = 0usize;
+        loop {
+            // Only a missing table means "nothing to append to". Any other read error must stop
+            // the sync: falling through would overwrite main with just the new rows.
+            let existing = match rest.load_table_fqn(target_table).await {
+                Ok(t) => t,
+                Err(IceAgeError::NotFound(_)) => break,
+                Err(e) => return Err(e),
+            };
+            let Some(base) = existing.metadata.current_snapshot().map(|s| s.snapshot_id) else {
+                break;
+            };
+            // Read what is there (read-only; refuses delete files it cannot apply) and check the
+            // combined rows against the format version and partition spec before anything is
+            // changed.
+            let mut combined = scan_table(router, &existing.metadata, None, None).await?;
+            combined.extend(batches.iter().cloned());
+            check_native_write(rest, target_table, &combined).await?;
+            // One batch with one schema: the writer aligns it to the table (under the table
+            // lock it takes) and commits only if main is still at `base`.
+            let merged = if combined.len() > 1 {
+                let schema = combined[0].schema();
+                let same = align_batches_to_schema(&combined, schema.clone())?;
+                vec![concat_batches(&schema, &same)
+                    .map_err(|e| IceAgeError::Iceberg(format!("concat_batches failed: {e}")))?]
+            } else {
+                combined
+            };
+            match write_arrow_snapshot_with(
+                rest,
+                router,
+                target_table,
+                None,
+                &merged,
+                snap_props.clone(),
+                RefExpectation::Exactly(Some(base)),
+            )
+            .await
+            {
+                Ok(id) => return Ok(id),
+                Err(e) if is_commit_conflict(&e) && attempt < COMMIT_CONFLICT_RETRIES => {
+                    attempt += 1;
+                    tracing::warn!(
+                        table = target_table,
+                        attempt,
+                        "append lost a race, recomputing: {e}"
+                    );
+                    commit_retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
+    // Overwrite (or an append to an empty table): the rows are the new content of main. The
+    // commit asserts main is where it was when the batches were aligned, so a commit that lands
+    // in between is not replaced; the sync fails with a conflict and runs again later.
     write_arrow_snapshot(rest, router, target_table, None, batches, snap_props).await
 }
 
 async fn trigger_downstream_pipeline(
     ctx: &IntegrationExecContext<'_>,
     integ: &IntegrationRecord,
-) -> Result<Vec<String>> {
+) -> DownstreamOutcome {
     let lineage =
         build_lineage_for_catalog(ctx.db.as_ref(), ctx.rest, ctx.router, ctx.catalog_id).await;
     let br = lineage.blast_radius(&integ.target_table);
 
-    let mut triggered = Vec::new();
+    let mut out = DownstreamOutcome::default();
     let mut seen_shas = BTreeSet::new();
 
     for dep in &br.transitive_dependents {
@@ -569,174 +715,299 @@ async fn trigger_downstream_pipeline(
         }
 
         let targets = manifest.targets();
-        // Skip if ANY target in multi-table bundle has hold=true
-        let mut any_held = false;
-        let mut uncountable = None;
-        let mut base_snapshots = BTreeMap::new();
-        let mut base_rows = BTreeMap::new();
-        for t in &targets {
-            if let Ok(tl) = ctx.rest.load_table_fqn(t).await {
-                if tl.metadata.is_held() {
-                    any_held = true;
-                    break;
-                }
-                if let Some(snap) = tl.metadata.current_snapshot() {
-                    base_snapshots.insert(t.clone(), snap.snapshot_id);
-                    // Exact rows, or this view is not rebuilt: workflow guardrails never see a
-                    // guessed base.
-                    match exact_live_rows(ctx.router, ctx.sail, t, &tl.metadata, snap).await {
-                        Ok(cnt) => {
-                            base_rows.insert(t.clone(), cnt);
-                        }
-                        Err(e) => {
-                            // Keep looping: a later target may be on hold, which wins.
-                            if uncountable.is_none() {
-                                uncountable = Some((t.clone(), e));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if any_held {
+        let primary = targets.first().cloned().unwrap_or_else(|| dep.id.clone());
+        let build_job = job_state::build_job(ctx.catalog_id, &primary);
+        // A table that keeps failing waits out its backoff here too (the scheduler shares it).
+        if let Some(streak) = job_state::in_backoff(&ctx.db, &build_job, Utc::now()) {
+            out.skipped = true;
+            out.errors.push(format!(
+                "{primary}: skipped, waiting out backoff after {} failures (next attempt {})",
+                streak.failures, streak.next_attempt_at
+            ));
             continue;
         }
-        if let Some((t, e)) = uncountable {
-            // One view that cannot be counted does not stop the other dependents.
-            let msg = redact_secrets(&e.to_string());
-            tracing::warn!(
-                "integration '{}': not rebuilding {}: {msg}",
-                integ.name,
-                dep.id
-            );
-            let _ = ctx.alerts.emit(NewAlert {
-                severity: AlertSeverity::Warning,
-                category: AlertCategory::Integration,
-                catalog_id: Some(ctx.catalog_id.to_string()),
-                asset_fqn: Some(t),
-                title: format!(
-                    "Integration '{}' did not rebuild downstream view {}",
-                    integ.name, dep.id
-                ),
-                message: msg,
-                details_json: serde_json::json!({
-                    "integration_id": integ.id,
-                    "view": dep.id,
-                    "reason": "row count of the view's target is unknown",
-                }),
-            });
-            continue;
-        }
-
-        let keep = ["sha256", "version", "kind", "signer", "signature"];
-        let mut signed_only = BTreeMap::new();
-        for k in keep {
-            if let Some(v) = code.properties.get(k) {
-                signed_only.insert(k.to_string(), v.clone());
-            }
-        }
-
         let branch = format!("integ_{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let build_res = execute_bundle_on_branch(
-            &ExecContext {
-                catalog_id: ctx.catalog_id,
-                rest: ctx.rest,
-                router: ctx.router,
-                sail: ctx.sail,
-                keyring: ctx.keyring,
-                plugins: ctx.plugins.clone(),
-            },
-            &code.payload,
-            &signed_only,
-            None,
-            &BuildBranchOptions {
-                branch: branch.clone(),
-                run_id: None,
-                require_active_signer: false,
-                polyglot: ctx.polyglot.clone(),
-                fuel: None,
-                fail_on_gate: true,
-                pins_override: None,
-            },
-        )
-        .await?;
-
-        let mut wf_ctx = WorkflowBundleContext {
-            catalog_id: ctx.catalog_id,
-            branch: branch.clone(),
-            pr_id: None,
-            payload: &code.payload,
-            signed_props: &signed_only,
-            rest: ctx.rest,
-            router: ctx.router,
-            sail: ctx.sail,
-            keyring: ctx.keyring,
-            plugins: ctx.plugins.clone(),
-            lineage: Some(&lineage),
-            approvals: vec![],
-            branch_created_at: Utc::now(),
-            precomputed_build: Some(build_res.clone()),
-            base_snapshots: base_snapshots
-                .iter()
-                .map(|(k, v)| (k.clone(), Some(*v)))
-                .collect(),
-            base_rows,
-            polyglot: ctx.polyglot.clone(),
-            author: None,
-            diff_against: BTreeMap::new(),
-            weakened_checks: BTreeMap::new(),
-        };
-        let _ = ctx
-            .workflows
-            .trigger_matching("integration", Some(&dep.id), &mut wf_ctx)
-            .await?;
-
+        let table_guard = lock_tables(ctx.rest.base_url(), &targets).await;
+        let res =
+            rebuild_dependent(ctx, &lineage, &dep.id, &code, &manifest, &targets, &branch).await;
+        // Whatever happened, the temporary branch must not outlive the run.
         let bridge = CatalogBridge {
             catalog_id: ctx.catalog_id,
             rest: ctx.rest,
             router: ctx.router,
             sail: ctx.sail,
         };
-        let mut head_snapshots = BTreeMap::new();
-        for o in &build_res.outputs {
-            head_snapshots.insert(o.target.clone(), o.snapshot_id);
-        }
         for t in &targets {
-            let expected_base = base_snapshots.get(t).copied();
-            bridge
-                .fast_forward_branch(t, &branch, expected_base)
-                .await?;
             let _ = bridge.drop_branch(t, &branch).await;
-            triggered.push(t.clone());
         }
-
-        if !manifest.after.is_empty() {
-            let post_ctx = HookContext {
-                context_id: &build_res.run_id,
-                catalog_id: ctx.catalog_id,
-                targets: &targets,
-                branch: Some("main"),
-                sail: ctx.sail,
-                plugins: ctx.plugins.clone(),
-            };
-            ctx.hooks
-                .run_post_merge_and_enforce(
-                    &post_ctx,
-                    ctx.rest,
-                    ctx.router,
-                    ctx.keyring,
+        drop(table_guard);
+        match res {
+            Ok(Rebuild::Held) => {}
+            Ok(Rebuild::Uncountable(t, e)) => {
+                // One view that cannot be counted does not stop the other dependents.
+                let msg = redact_secrets(&e.to_string());
+                tracing::warn!(
+                    "integration '{}': not rebuilding {}: {msg}",
+                    integ.name,
+                    dep.id
+                );
+                let _ = ctx.alerts.emit(NewAlert {
+                    severity: AlertSeverity::Warning,
+                    category: AlertCategory::Integration,
+                    catalog_id: Some(ctx.catalog_id.to_string()),
+                    asset_fqn: Some(t),
+                    title: format!(
+                        "Integration '{}' did not rebuild downstream view {}",
+                        integ.name, dep.id
+                    ),
+                    message: msg,
+                    details_json: serde_json::json!({
+                        "integration_id": integ.id,
+                        "view": dep.id,
+                        "reason": "row count of the view's target is unknown",
+                    }),
+                });
+            }
+            Ok(Rebuild::Done) => {
+                out.triggered.extend(targets.iter().cloned());
+                job_state::record_success(&ctx.db, ctx.alerts, &build_job, |streak| NewAlert {
+                    severity: AlertSeverity::Info,
+                    category: AlertCategory::Freshness,
+                    catalog_id: Some(ctx.catalog_id.to_string()),
+                    asset_fqn: Some(primary.clone()),
+                    title: format!("Scheduled refresh recovered on {}", targets.join(", ")),
+                    message: format!(
+                        "Rebuilt after integration '{}' following {} failed attempt(s)",
+                        integ.name, streak.failures
+                    ),
+                    details_json: serde_json::json!({ "integration_id": integ.id }),
+                });
+                job_state::clear_streak(
+                    &ctx.db,
                     ctx.alerts,
-                    &base_snapshots,
-                    &head_snapshots,
-                    &manifest.after,
-                    false,
-                    &ctx.polyglot,
-                )
-                .await?;
+                    &job_state::main_moved_job(ctx.catalog_id, &primary),
+                );
+                // Experimental, off unless ICEAGE_AUTO_BACKPORT=1.
+                if iceage_cicd::channels::auto_backport_enabled() {
+                    for r in ChannelEngine::new(ctx.db.clone())
+                        .auto_backport_after_merge(
+                            ctx.rest,
+                            ctx.router,
+                            ctx.sail,
+                            ctx.alerts,
+                            ctx.catalog_id,
+                            &targets,
+                            "integration",
+                            "scheduler",
+                        )
+                        .await
+                    {
+                        if let Err(e) = r {
+                            out.errors.push(format!("auto-backport {e}"));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                out.failed = true;
+                let msg = redact_secrets(&e.to_string());
+                out.errors.push(format!("{primary}: {msg}"));
+                // A post-merge rule failure already rolled back, held and alerted; a refused
+                // fast-forward means main moved and the scheduler retries. Count other failures
+                // in the table's streak: one alert per streak, then backoff.
+                let counts =
+                    !matches!(e, IceAgeError::HookFailed { .. } | IceAgeError::Conflict(_));
+                if counts {
+                    job_state::record_failure(
+                        &ctx.db,
+                        ctx.alerts,
+                        &build_job,
+                        Utc::now(),
+                        &msg,
+                        true,
+                        |_| NewAlert {
+                            severity: AlertSeverity::Warning,
+                            category: AlertCategory::Freshness,
+                            catalog_id: Some(ctx.catalog_id.to_string()),
+                            asset_fqn: Some(primary.clone()),
+                            title: format!("Scheduled refresh failed on {}", targets.join(", ")),
+                            message: msg.clone(),
+                            details_json: serde_json::json!({
+                                "reason": format!("downstream of integration '{}'", integ.name),
+                                "integration_id": integ.id,
+                            }),
+                        },
+                    );
+                }
+            }
         }
     }
 
-    Ok(triggered)
+    out
+}
+
+/// What [`rebuild_dependent`] did when it did not fail.
+enum Rebuild {
+    /// A target is on hold: nothing done.
+    Held,
+    /// The base rows of this target cannot be counted exactly, so the row-delta guardrail would
+    /// see a guess: nothing done.
+    Uncountable(String, IceAgeError),
+    /// Built, checked and merged.
+    Done,
+}
+
+/// Build one dependent on `branch`, run its workflows, fast-forward `main`, then its post-merge
+/// rules. Returns [`Rebuild::Held`] or [`Rebuild::Uncountable`] when nothing was done. The caller
+/// drops `branch` whatever this returns.
+async fn rebuild_dependent(
+    ctx: &IntegrationExecContext<'_>,
+    lineage: &LineageGraph,
+    dep_id: &str,
+    code: &AttachedCode,
+    manifest: &Manifest,
+    targets: &[String],
+    branch: &str,
+) -> Result<Rebuild> {
+    let mut base_snapshots = BTreeMap::new();
+    let mut base_rows = BTreeMap::new();
+    let mut uncountable = None;
+    for t in targets {
+        if let Ok(tl) = ctx.rest.load_table_fqn(t).await {
+            if tl.metadata.is_held() {
+                return Ok(Rebuild::Held);
+            }
+            if let Some(snap) = tl.metadata.current_snapshot() {
+                base_snapshots.insert(t.clone(), snap.snapshot_id);
+                // Exact rows, or this view is not rebuilt: workflow guardrails never see a
+                // guessed base.
+                match exact_live_rows(ctx.router, ctx.sail, t, &tl.metadata, snap).await {
+                    Ok(cnt) => {
+                        base_rows.insert(t.clone(), cnt);
+                    }
+                    Err(e) => {
+                        // Keep looping: a later target may be on hold, which wins.
+                        if uncountable.is_none() {
+                            uncountable = Some((t.clone(), e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((t, e)) = uncountable {
+        return Ok(Rebuild::Uncountable(t, e));
+    }
+
+    let keep = ["sha256", "version", "kind", "signer", "signature"];
+    let mut signed_only = BTreeMap::new();
+    for k in keep {
+        if let Some(v) = code.properties.get(k) {
+            signed_only.insert(k.to_string(), v.clone());
+        }
+    }
+
+    let build_res = execute_bundle_on_branch(
+        &ExecContext {
+            catalog_id: ctx.catalog_id,
+            rest: ctx.rest,
+            router: ctx.router,
+            sail: ctx.sail,
+            keyring: ctx.keyring,
+            plugins: ctx.plugins.clone(),
+        },
+        &code.payload,
+        &signed_only,
+        None,
+        &BuildBranchOptions {
+            branch: branch.to_string(),
+            run_id: None,
+            require_active_signer: false,
+            polyglot: ctx.polyglot.clone(),
+            fuel: None,
+            fail_on_gate: true,
+            pins_override: None,
+        },
+    )
+    .await?;
+
+    let mut wf_ctx = WorkflowBundleContext {
+        catalog_id: ctx.catalog_id,
+        branch: branch.to_string(),
+        pr_id: None,
+        payload: &code.payload,
+        signed_props: &signed_only,
+        rest: ctx.rest,
+        router: ctx.router,
+        sail: ctx.sail,
+        keyring: ctx.keyring,
+        plugins: ctx.plugins.clone(),
+        lineage: Some(lineage),
+        approvals: vec![],
+        branch_created_at: Utc::now(),
+        precomputed_build: Some(build_res.clone()),
+        base_snapshots: base_snapshots
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(*v)))
+            .collect(),
+        base_rows,
+        polyglot: ctx.polyglot.clone(),
+        author: None,
+        diff_against: BTreeMap::new(),
+        weakened_checks: BTreeMap::new(),
+    };
+    let _ = ctx
+        .workflows
+        .trigger_matching("integration", Some(dep_id), &mut wf_ctx)
+        .await?;
+
+    let bridge = CatalogBridge {
+        catalog_id: ctx.catalog_id,
+        rest: ctx.rest,
+        router: ctx.router,
+        sail: ctx.sail,
+    };
+    let mut head_snapshots = BTreeMap::new();
+    for o in &build_res.outputs {
+        head_snapshots.insert(o.target.clone(), o.snapshot_id);
+    }
+    for t in targets {
+        let expected_base = base_snapshots.get(t).copied();
+        match head_snapshots.get(t) {
+            Some(head) => {
+                bridge
+                    .fast_forward_reviewed(t, branch, expected_base, *head)
+                    .await?
+            }
+            None => bridge.fast_forward_branch(t, branch, expected_base).await?,
+        }
+    }
+
+    if !manifest.after.is_empty() {
+        let post_ctx = HookContext {
+            context_id: &build_res.run_id,
+            catalog_id: ctx.catalog_id,
+            targets,
+            branch: Some("main"),
+            sail: ctx.sail,
+            plugins: ctx.plugins.clone(),
+        };
+        ctx.hooks
+            .run_post_merge_and_enforce(
+                &post_ctx,
+                ctx.rest,
+                ctx.router,
+                ctx.keyring,
+                ctx.alerts,
+                &base_snapshots,
+                &head_snapshots,
+                &manifest.after,
+                false,
+                &ctx.polyglot,
+            )
+            .await?;
+    }
+    Ok(Rebuild::Done)
 }
 
 async fn build_lineage_for_catalog(
@@ -2736,5 +3007,221 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
             "postgres://alice:s3cr3t@db.internal:5432/prod?sslmode=require"
         );
         assert_eq!(stored.credentials_json["password"], "pw2");
+    }
+
+    /// B3 + B2 + B4: when the ingest commits but the downstream rebuild fails, the run records
+    /// the rows and snapshot it really wrote, `last_run_at` moves (so a scheduled sync does not
+    /// re-run every tick), downstream is FAILED separately, the temporary `integ_*` branch is
+    /// dropped, and the failing table backs off with one alert. A failing ingest backs off too.
+    #[tokio::test]
+    async fn downstream_failure_keeps_ingest_record_drops_branch_and_backs_off() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        async fn api() -> Json<serde_json::Value> {
+            Json(serde_json::json!({ "items": [{"id": 1, "amount": 10}, {"id": 2, "amount": 20}] }))
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/orders", get(api)))
+                .await
+                .unwrap();
+        });
+
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _st) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = signing_key_from_hex(&priv_hex).unwrap();
+
+        let init = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("amount", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.api_orders",
+            Some("main"),
+            std::slice::from_ref(&init),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        // The dependent writes its rows to the branch, then its gate fails (needs 100 rows).
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "gated", "version": "1.0.0", "kind": "exec", "runtime": "python",
+                "protocol": "jsonl", "target": "mart.gated", "entrypoint": "run.py",
+                "inputs": {"src": "raw.api_orders"},
+                "gates": [{"check": "min_rows", "value": 100}]
+            }))
+            .unwrap(),
+        );
+        files.insert(
+            "run.py".into(),
+            br#"import os, sys
+for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
+    sys.stdout.write(line)
+"#
+            .to_vec(),
+        );
+        let mv = Bundle::new(files).unwrap();
+        let props = sign_bundle(&mv, &sk).unwrap();
+        let s1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.gated",
+            Some("main"),
+            &[init],
+            props.clone(),
+        )
+        .await
+        .unwrap();
+        attach_code(&rest, &router, "mart.gated", s1, mv.pack().unwrap(), props)
+            .await
+            .unwrap();
+
+        let req = |name: &str, url: String| UpsertIntegrationRequest {
+            id: None,
+            name: name.into(),
+            connector_type: "http_api".into(),
+            config_json: serde_json::json!({ "url": url, "json_pointer": "/items" }),
+            credentials_json: serde_json::json!({}),
+            target_catalog_id: "site-b".into(),
+            target_table: "raw.api_orders".into(),
+            write_mode: "overwrite".into(),
+            schedule: Some("* * * * *".into()),
+            trigger_downstream: true,
+            enabled: true,
+        };
+        let integ =
+            upsert_integration(&db, req("orders", format!("http://{addr}/orders"))).unwrap();
+        let ctx = IntegrationExecContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+
+        let run = run_integration(&ctx, &integ.id).await.unwrap();
+        assert_eq!(run.status, "SUCCEEDED", "the ingest committed");
+        assert_eq!(run.rows_ingested, 2);
+        let raw_main = rest
+            .load_table_fqn("raw.api_orders")
+            .await
+            .unwrap()
+            .metadata
+            .current_snapshot()
+            .unwrap()
+            .snapshot_id;
+        assert_eq!(run.snapshot_id, Some(raw_main));
+        assert_eq!(run.downstream_status.as_deref(), Some("FAILED"));
+        let errs: Vec<String> = serde_json::from_value(run.downstream_errors_json.clone()).unwrap();
+        assert!(errs[0].starts_with("mart.gated:"), "{errs:?}");
+        let stored = db.list_integration_runs(&integ.id).unwrap();
+        assert_eq!(stored[0].downstream_status.as_deref(), Some("FAILED"));
+        assert_eq!(stored[0].snapshot_id, Some(raw_main));
+
+        // last_run_at moved, so the every-minute schedule is not due again this minute.
+        let rec = db
+            .list_integrations()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == integ.id)
+            .unwrap();
+        let last = DateTime::parse_from_rfc3339(rec.last_run_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(last >= DateTime::parse_from_rfc3339(&run.started_at).unwrap());
+        let just_after = last + chrono::Duration::milliseconds(1);
+        if just_after.timestamp() % 60 != 0 {
+            assert!(!integration_due(&db, &rec, just_after));
+        }
+        assert!(integration_due(
+            &db,
+            &rec,
+            last + chrono::Duration::minutes(2)
+        ));
+
+        // B2: no temporary branch left on the dependent.
+        let gated = rest.load_table_fqn("mart.gated").await.unwrap().metadata;
+        assert_eq!(gated.refs.keys().collect::<Vec<_>>(), vec!["main"]);
+        assert_eq!(gated.current_snapshot().unwrap().snapshot_id, s1);
+
+        // B4: the failing dependent now backs off; a second sync skips it and adds no alert.
+        let run2 = run_integration(&ctx, &integ.id).await.unwrap();
+        assert_eq!(run2.downstream_status.as_deref(), Some("SKIPPED"));
+        let failing: Vec<_> = alerts
+            .list_alerts(None)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.title.contains("Scheduled refresh failed on mart.gated"))
+            .collect();
+        assert_eq!(failing.len(), 1);
+        assert_eq!(
+            rest.load_table_fqn("mart.gated")
+                .await
+                .unwrap()
+                .metadata
+                .refs
+                .len(),
+            1
+        );
+
+        // A failing ingest: one alert, and the schedule backs off although the cron is due.
+        let broken =
+            upsert_integration(&db, req("broken", "http://127.0.0.1:1/nothing".into())).unwrap();
+        for _ in 0..2 {
+            assert!(run_integration(&ctx, &broken.id).await.is_err());
+        }
+        let rec = db
+            .list_integrations()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == broken.id)
+            .unwrap();
+        assert!(rec.last_run_at.is_none());
+        let now = Utc::now();
+        assert!(!integration_due(
+            &db,
+            &rec,
+            now + chrono::Duration::seconds(90)
+        ));
+        assert!(integration_due(
+            &db,
+            &rec,
+            now + chrono::Duration::minutes(3)
+        ));
+        let ingest_alerts = alerts
+            .list_alerts(None)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.title == "Integration 'broken' failed")
+            .count();
+        assert_eq!(ingest_alerts, 1);
     }
 }

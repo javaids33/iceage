@@ -37,6 +37,14 @@ pub async fn serve(
 
     let mut state = AppState::init(data_dir, state_db)?;
     state.auth_config.dev_auth_network_exposed = dev_auth_exposed;
+    // Transform processes must not outlive the server, and a hard kill must not leave staged
+    // input rows on disk.
+    let (bound, removed) = iceage_exec::child_procs::prepare_host(&state.polyglot);
+    tracing::info!(
+        children_die_with_server = bound,
+        stale_exec_dirs_removed = removed,
+        "transform process hygiene"
+    );
     if dev_auth_exposed {
         warn_insecure_dev_auth(&addr);
     }
@@ -852,7 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn enterprise_auth_rbac_audit_scheduler_channels_and_gitops_routes() {
-        let (base, state, _tmp) = spawn_test_server().await;
+        let (base, state, tmp) = spawn_test_server().await;
         let client = reqwest::Client::new();
 
         // 1. RBAC: viewer header rejected (403) on admin endpoints (create token, pause scheduler)
@@ -934,6 +942,9 @@ mod tests {
             .unwrap();
         assert_eq!(sched_st["paused"], true);
         assert_eq!(sched_st["db_backend"], "sqlite");
+        // The pause survives a restart (a new AppState on the same data dir).
+        let restarted = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        assert!(restarted.scheduler.is_paused());
         let resumed: serde_json::Value = client
             .post(format!("{base}/api/scheduler/resume"))
             .json(&serde_json::json!({}))
@@ -944,6 +955,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed["paused"], false);
+        let restarted = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        assert!(!restarted.scheduler.is_paused());
 
         // 4. Register external HashiCorp Vault KMS key
         let mut kr = iceage_core::keyring::Keyring::default();

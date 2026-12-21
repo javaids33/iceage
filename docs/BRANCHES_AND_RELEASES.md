@@ -133,6 +133,15 @@ that snapshot. The UI asks you to confirm and give a reason, which goes into the
 iceage revert mart.orders_revenue --snapshot <id of 4014>
 ```
 
+Without `--snapshot`, `iceage revert mart.orders_revenue` restores `main` as it was just before the
+newest merged PR in its history (here 4014), and prints that choice and the reason first
+(`--dry-run` prints only and changes nothing; with `--api-url` it uses the read-only
+`GET /api/catalogs/<catalog>/tables/<fqn>/revert-plan`). If that would discard snapshots IceAge did
+not write (another engine's commits), it lists them and refuses: name a `--snapshot`, or pass
+`--force` to drop them. The revert sets `table-code.hold=true`, which pauses scheduled runs of the
+table; clear it with `POST /api/catalogs/<catalog>/tables/mart.orders_revenue/hold` and
+`{"hold": false}`, or revert with `--no-hold`.
+
 ## Step 3: Keep old dashboards working (the LTS channel)
 
 The seed also creates two release channels for the table, the same way software ships an LTS line
@@ -169,6 +178,11 @@ columns: day, orders, revenue
 So the CFO's Looker dashboard keeps working on fresh data without anyone editing it. If a v2 change
 ever drops or renames a v1 column, the backport fails and records the error instead of quietly
 changing the view. In the UI this is "Refresh LTS view".
+
+Backports are manual by default. A channel created with `--auto-backport true` is backported after
+each merge to `main` only when the server runs with `ICEAGE_AUTO_BACKPORT=1` (experimental). When
+upgrading from 0.1.x, existing channels have the flag cleared once (0.1.x set it on every channel
+without using it); set it again where you want it.
 
 ### Who still reads v1?
 

@@ -106,6 +106,9 @@ impl AuthConfig {
     }
 }
 
+/// `kv_state` key holding the scheduler pause flag, so a pause survives restarts.
+pub const SCHEDULER_PAUSE_KEY: &str = "scheduler:paused";
+
 #[derive(Clone)]
 pub struct SchedulerRuntimeState {
     pub holder_id: String,
@@ -220,6 +223,17 @@ impl AppState {
         let polyglot = PolyglotConfig::from_env(false);
         let auth_config = AuthConfig::from_env();
         let scheduler = SchedulerRuntimeState::new();
+        // A pause survives restarts: it is stored in `kv_state` and read back here.
+        if db
+            .get_kv(SCHEDULER_PAUSE_KEY)?
+            .and_then(|v| v.get("paused").and_then(|p| p.as_bool()))
+            .unwrap_or(false)
+        {
+            scheduler.set_paused(true);
+            tracing::warn!(
+                "scheduler is paused (set before this restart); POST /api/scheduler/resume to resume"
+            );
+        }
 
         let state = Self {
             db,
@@ -242,6 +256,20 @@ impl AppState {
             tracing::warn!("initial plugin discovery warning: {e}");
         }
         Ok(state)
+    }
+
+    /// Pause or resume the background scheduler on this process and remember it across restarts.
+    pub fn set_scheduler_paused(&self, paused: bool, by: &str) -> Result<()> {
+        self.db.put_kv(
+            SCHEDULER_PAUSE_KEY,
+            &serde_json::json!({
+                "paused": paused,
+                "by": by,
+                "at": chrono::Utc::now().to_rfc3339(),
+            }),
+        )?;
+        self.scheduler.set_paused(paused);
+        Ok(())
     }
 
     pub fn ensure_default_workflow(&self) -> Result<()> {

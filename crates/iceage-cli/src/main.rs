@@ -67,7 +67,7 @@ async fn main() {
         .init();
 
     if let Err(err) = run_cli(cli).await {
-        eprintln!("error: {}", redact_secrets(&err.to_string()));
+        eprintln!("error: {}", redact_secrets(&format!("{err:#}")));
         std::process::exit(1);
     }
 }
@@ -585,6 +585,32 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
         Commands::Revert(args) => {
             let fqn = args.table_fqn.as_deref().unwrap_or("_group_");
             let hold = !args.no_hold && args.hold;
+            if args.dry_run {
+                // A read-only GET: a server that does not know it answers 404/405 and nothing
+                // is reverted (an older server would ignore a dry-run flag in the POST body).
+                if args.run.is_some() || args.table_fqn.is_none() {
+                    bail!("--dry-run applies to `iceage revert <table>`, not to --run");
+                }
+                let q = args
+                    .snapshot
+                    .map(|s| format!("?snapshot_id={s}"))
+                    .unwrap_or_default();
+                let plan = match api
+                    .get(&format!("/api/catalogs/{cat}/tables/{fqn}/revert-plan{q}"))
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let m = e.to_string();
+                        if m.starts_with("HTTP 405") || m.starts_with("HTTP 404: API endpoint") {
+                            bail!("the server at --api-url is too old for --dry-run (it has no revert-plan endpoint); nothing was changed");
+                        }
+                        return Err(e);
+                    }
+                };
+                print_out(cli.json, &plan, || print_revert_plan(&plan, args));
+                return Ok(true);
+            }
             let res = api
                 .post(
                     &format!("/api/catalogs/{cat}/tables/{fqn}/revert"),
@@ -592,16 +618,23 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                         "snapshot_id": args.snapshot.map(|s| s.to_string()),
                         "run_id": args.run,
                         "hold": hold,
+                        "force": args.force,
                     }),
                 )
                 .await?;
+            let target = res["fqn"].as_str().unwrap_or(fqn);
+            let snap = res["reverted_to_snapshot_id"].as_str().unwrap_or("");
             print_out(cli.json, &res, || {
                 println!(
-                    "Reverted {} to snapshot {} (hold={})",
-                    res["fqn"].as_str().unwrap_or(fqn),
-                    res["reverted_to_snapshot_id"].as_str().unwrap_or(""),
+                    "Reverted {target} to snapshot {snap} (hold={})",
                     res["hold"].as_bool().unwrap_or(hold),
                 );
+                if let Some(why) = res["explanation"].as_str() {
+                    println!("  {why}");
+                }
+                if let Some(note) = res["hold_note"].as_str() {
+                    println!("  {note}");
+                }
             });
             Ok(true)
         }
@@ -1287,6 +1320,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 sunset,
                 sunset_policy,
                 create_compat_view,
+                auto_backport,
             } => {
                 let ch = api
                     .post(
@@ -1304,6 +1338,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                             "sunset_at": sunset,
                             "sunset_policy": sunset_policy,
                             "create_compat_view": create_compat_view,
+                            "auto_backport": auto_backport,
                         }),
                     )
                     .await?;
@@ -2231,12 +2266,32 @@ async fn cmd_revert(state: &AppState, cli: &Cli, args: &RevertArgs) -> Result<()
         polyglot: state.polyglot.clone(),
     };
     let hold = !args.no_hold && args.hold;
+    // Say which snapshot will be restored, why, and what it drops, before doing it.
+    if let (None, Some(fqn)) = (args.run.as_deref(), args.table_fqn.as_deref()) {
+        let loaded = rest.load_table_fqn(fqn).await?;
+        let plan =
+            iceage_cicd::pr::plan_revert(&cicd_ctx, fqn, &loaded.metadata, args.snapshot).await?;
+        let plan_val = serde_json::to_value(&plan)?;
+        if args.dry_run {
+            print_out(cli.json, &plan_val, || print_revert_plan(&plan_val, args));
+            return Ok(());
+        }
+        if !cli.json {
+            eprintln!(
+                "Restoring {fqn} to snapshot {}: {}",
+                plan.snapshot_id, plan.explanation
+            );
+        }
+    } else if args.dry_run {
+        bail!("--dry-run applies to `iceage revert <table>`, not to --run");
+    }
     let outcome = revert_table(
         &cicd_ctx,
         args.table_fqn.as_deref(),
         args.snapshot,
         args.run.as_deref(),
         hold,
+        args.force,
     )
     .await?;
     let val = serde_json::to_value(&outcome)?;
@@ -2245,8 +2300,48 @@ async fn cmd_revert(state: &AppState, cli: &Cli, args: &RevertArgs) -> Result<()
             "1-commit revert complete (hold={}): {:?}",
             outcome.hold_applied, outcome.reverted_targets
         );
+        for (t, why) in &outcome.explanations {
+            println!("  {t}: {why}");
+        }
+        if outcome.hold_applied {
+            println!("  {}", iceage_cicd::pr::HOLD_NOTE);
+        }
     });
     Ok(())
+}
+
+/// Human output for a revert plan (`RevertPlan` as JSON, local or from the API).
+fn print_revert_plan(plan: &Value, args: &RevertArgs) {
+    let ids = |k: &str| -> Vec<String> {
+        plan[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_i64().map(|i| i.to_string()).unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    println!(
+        "Would restore {} to snapshot {}: {}",
+        plan["fqn"].as_str().unwrap_or(""),
+        plan["snapshot_id"],
+        plan["explanation"].as_str().unwrap_or("")
+    );
+    let dropped = ids("discarded_snapshots");
+    let foreign = ids("foreign_snapshots");
+    println!("  drops {} snapshot(s) from main's history", dropped.len());
+    if !foreign.is_empty() {
+        println!(
+            "  {} of them were not written by IceAge: {}",
+            foreign.len(),
+            foreign.join(", ")
+        );
+        if args.snapshot.is_none() && !args.force {
+            println!("  so the revert will refuse unless you pass --snapshot or --force");
+        }
+    }
+    println!("  nothing was changed");
 }
 
 async fn cmd_migrate(state: &AppState, cli: &Cli, action: &MigrateCommands) -> Result<()> {
@@ -3127,6 +3222,7 @@ async fn cmd_channels(state: &AppState, cli: &Cli, action: &ChannelCommands) -> 
             sunset,
             sunset_policy,
             create_compat_view,
+            auto_backport,
         } => {
             let cat = state.catalog_record(&cli.catalog)?;
             let rest = state.rest_client(&cat);
@@ -3148,7 +3244,7 @@ async fn cmd_channels(state: &AppState, cli: &Cli, action: &ChannelCommands) -> 
                         schema_version: schema_version.clone(),
                         pinned_bundle_sha256: None,
                         migration_id: None,
-                        auto_backport: true,
+                        auto_backport: *auto_backport,
                         sunset_at: sunset.clone(),
                         sunset_policy: sunset_policy.clone(),
                         compat_columns: vec![],

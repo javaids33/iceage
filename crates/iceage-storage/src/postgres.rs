@@ -369,6 +369,22 @@ CREATE TABLE IF NOT EXISTS integration_runs (
     started_at TEXT NOT NULL,
     finished_at TEXT
 );
+ALTER TABLE integration_runs ADD COLUMN IF NOT EXISTS downstream_status TEXT;
+ALTER TABLE integration_runs ADD COLUMN IF NOT EXISTS downstream_errors_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS scheduled_runs (
+    id TEXT PRIMARY KEY,
+    catalog_id TEXT NOT NULL,
+    targets_json JSONB NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    snapshots_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_runs_catalog_finished ON scheduled_runs (catalog_id, finished_at DESC);
+CREATE INDEX IF NOT EXISTS idx_scheduled_runs_finished ON scheduled_runs (finished_at);
 
 CREATE TABLE IF NOT EXISTS asset_health_snapshots (
     id TEXT PRIMARY KEY,
@@ -472,7 +488,7 @@ CREATE TABLE IF NOT EXISTS release_channels (
     schema_version TEXT NOT NULL,
     pinned_bundle_sha256 TEXT,
     migration_id TEXT,
-    auto_backport BOOLEAN NOT NULL DEFAULT TRUE,
+    auto_backport BOOLEAN NOT NULL DEFAULT FALSE,
     sunset_at TEXT,
     sunset_policy TEXT NOT NULL DEFAULT 'WARN_ONLY',
     last_published_snapshot_id BIGINT,
@@ -550,5 +566,8 @@ mod tests {
         assert!(POSTGRES_SCHEMA_DDL.contains("audit_events"));
         assert!(POSTGRES_SCHEMA_DDL.contains("scheduler_leases"));
         assert!(POSTGRES_SCHEMA_DDL.contains("release_channels"));
+        assert!(POSTGRES_SCHEMA_DDL.contains("CREATE TABLE IF NOT EXISTS scheduled_runs"));
+        assert!(POSTGRES_SCHEMA_DDL.contains("downstream_errors_json"));
+        assert!(POSTGRES_SCHEMA_DDL.contains("auto_backport BOOLEAN NOT NULL DEFAULT FALSE"));
     }
 }

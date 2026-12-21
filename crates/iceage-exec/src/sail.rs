@@ -1169,6 +1169,21 @@ impl<'a> CatalogBridge<'a> {
         Ok(())
     }
 
+    /// See [`IcebergRestClient::fast_forward_reviewed`]: merge `branch` only if it is still at
+    /// `reviewed_head` and `main` is still at `expected_main`.
+    pub async fn fast_forward_reviewed(
+        &self,
+        fqn: &str,
+        branch: &str,
+        expected_main: Option<i64>,
+        reviewed_head: i64,
+    ) -> Result<()> {
+        self.rest
+            .fast_forward_reviewed(fqn, branch, expected_main, reviewed_head)
+            .await?;
+        Ok(())
+    }
+
     /// Drops a branch. Refuses `main` and tags on both paths: the ref type is read from the
     /// catalog before Spark Connect's `DROP BRANCH` runs.
     pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<()> {
@@ -1181,12 +1196,29 @@ impl<'a> CatalogBridge<'a> {
         }
     }
 
-    pub async fn rollback_to_snapshot(&self, fqn: &str, snapshot_id: i64) -> Result<()> {
+    /// Point `main` back at `snapshot_id`. With `expected_main` set, the move is one REST commit
+    /// that asserts `main` is still that snapshot (also when Sail is configured, for the same
+    /// reason as [`Self::fast_forward_branch`]), so a write that landed after the caller looked is
+    /// never discarded; the catalog refuses and the error is a `Conflict`.
+    pub async fn rollback_to_snapshot(
+        &self,
+        fqn: &str,
+        snapshot_id: i64,
+        expected_main: Option<i64>,
+    ) -> Result<()> {
+        if expected_main.is_some() {
+            self.rest
+                .rollback_to_snapshot(fqn, snapshot_id, expected_main)
+                .await?;
+            return Ok(());
+        }
         if let Some(sail) = self.sail {
             sail.rollback_to_snapshot(fqn, snapshot_id).await?;
             self.rest.sync_current_schema_to_main(fqn).await
         } else {
-            self.rest.rollback_to_snapshot(fqn, snapshot_id).await?;
+            self.rest
+                .rollback_to_snapshot(fqn, snapshot_id, None)
+                .await?;
             Ok(())
         }
     }

@@ -18,7 +18,8 @@ use iceage_exec::runner::{
 use iceage_exec::sail::{exact_live_rows, CatalogBridge, DiffPreview, SailClient};
 use iceage_storage::db::{PullRequestRecord, StateDb};
 use iceage_storage::iceberg::{
-    find_code, IcebergRestClient, TableMetadata, HOLD_PROPERTY, SUMMARY_RUN, SUMMARY_SHA,
+    find_code, read_blobs_for_snapshot, IcebergRestClient, TableMetadata, HOLD_PROPERTY,
+    SUMMARY_RUN, SUMMARY_SHA,
 };
 use iceage_storage::lineage::{BlastRadiusReport, LineageGraph, LineageTableInput};
 use iceage_storage::routes::StorageRouter;
@@ -159,7 +160,33 @@ pub struct RevertOutcome {
     pub reverted_targets: BTreeMap<String, i64>,
     pub hold_applied: bool,
     pub run_id: Option<String>,
+    /// Per table: why that snapshot was chosen.
+    #[serde(default)]
+    pub explanations: BTreeMap<String, String>,
 }
+
+/// What a revert of one table would do. Computing it changes nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertPlan {
+    pub fqn: String,
+    /// `main` now.
+    pub current_snapshot_id: Option<i64>,
+    /// The snapshot `main` would be set to.
+    pub snapshot_id: i64,
+    /// Why that snapshot.
+    pub explanation: String,
+    /// Snapshots in `main`'s history the revert would drop.
+    pub discarded_snapshots: Vec<i64>,
+    /// Of those, the ones IceAge did not write (commits by other engines or tools). A revert
+    /// that did not name its snapshot refuses to drop them unless forced.
+    pub foreign_snapshots: Vec<i64>,
+}
+
+/// Start of the error of a multi-table revert that reverted some tables and then stopped.
+pub const REVERT_PARTIAL_MARKER: &str = "revert stopped partway";
+
+/// Note shown after a revert that set the hold.
+pub const HOLD_NOTE: &str = "table-code.hold=true is set, so scheduled (cron and input-triggered) runs of this table are paused until it is cleared: POST /api/catalogs/<catalog>/tables/<table>/hold with {\"hold\": false}, or the Hold toggle on the table page";
 
 /// Inputs for building and evaluating a PR candidate.
 struct CandidateSpec<'a> {
@@ -347,11 +374,14 @@ async fn build_and_evaluate(
     let verified = verify_bundle(spec.payload, spec.signed_props, ctx.keyring, None, false)?;
     let bundle = &verified.bundle;
     let manifest = bundle.manifest()?;
+    manifest.validate()?;
     let bundle_sha = bundle.sha256()?;
     let targets = manifest.targets();
     for t in &targets {
         validate_identifier(t, true)?;
     }
+    // One build or merge per table at a time in this server (the scheduler skips a busy table).
+    let _table_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await;
 
     // 1. main's state per target
     let mut bases: BTreeMap<String, BaseState> = BTreeMap::new();
@@ -1178,7 +1208,7 @@ pub async fn close_pr(
 }
 
 pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequestRecord> {
-    let mut pr = load_pr(&ctx.db, id_or_num)?;
+    let pr = load_pr(&ctx.db, id_or_num)?;
     if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
             "PR #{} cannot be merged because it is {}",
@@ -1188,6 +1218,24 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     }
 
     let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone())?;
+    let _table_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await;
+
+    // Another merge (or a rebuild) of this PR may have finished while we waited for the lock:
+    // read it again and decide on what is stored now.
+    let mut pr = load_pr(&ctx.db, &pr.id)?;
+    if !is_open_status(&pr.status) {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} cannot be merged because it is {}",
+            pr.number,
+            pr.status.to_ascii_lowercase()
+        )));
+    }
+    if serde_json::from_value::<Vec<String>>(pr.targets_json.clone())? != targets {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed its targets while waiting to merge; try again",
+            pr.number
+        )));
+    }
     let base_snapshots: BTreeMap<String, Option<i64>> =
         serde_json::from_value(pr.base_snapshots_json.clone())?;
     let head_snapshots: BTreeMap<String, i64> =
@@ -1284,8 +1332,15 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     let bridge = ctx.bridge();
     for target in &targets {
         let expected_base = base_snapshots.get(target).copied().flatten();
+        // Merge exactly the reviewed snapshot: a later write to the PR branch is refused.
+        let head = head_snapshots.get(target).copied().ok_or_else(|| {
+            IceAgeError::NotFound(format!(
+                "PR #{} has no built snapshot for {target}",
+                pr.number
+            ))
+        })?;
         bridge
-            .fast_forward_branch(target, &pr.branch_name, expected_base)
+            .fast_forward_reviewed(target, &pr.branch_name, expected_base, head)
             .await?;
     }
 
@@ -1340,19 +1395,51 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     pr.updated_at = now_str.clone();
     pr.merged_at = Some(now_str);
     ctx.db.upsert_pull_request(&pr)?;
+
+    // Experimental: LTS channels with auto_backport follow main (ICEAGE_AUTO_BACKPORT=1 only).
+    if crate::channels::auto_backport_enabled() {
+        for r in crate::channels::ChannelEngine::new(ctx.db.clone())
+            .auto_backport_after_merge(
+                ctx.rest,
+                ctx.router,
+                ctx.sail,
+                ctx.alerts,
+                ctx.catalog_id,
+                &targets,
+                "pr",
+                &format!("pr-merge:#{}", pr.number),
+            )
+            .await
+        {
+            if let Err(e) = r {
+                tracing::warn!(pr = pr.number, "auto-backport after merge: {e}");
+            }
+        }
+    }
     Ok(pr)
 }
 
 /// 1-commit revert (`rollback_to_snapshot`) restoring both data and attached Puffin code together.
 /// Supports either a single `(table_fqn, optional target_snapshot_id)` OR a multi-table `run_id` group.
+///
+/// A revert that does not name its snapshot (default target, or a run) refuses to drop commits
+/// IceAge did not write unless `force` is set. The tables are locked against this server's own
+/// scheduled builds and merges for the duration.
 pub async fn revert_table(
     ctx: &CicdContext<'_>,
     table_fqn: Option<&str>,
     target_snapshot_id: Option<i64>,
     run_id: Option<&str>,
     hold: bool,
+    force: bool,
 ) -> Result<RevertOutcome> {
+    let lock_targets: Vec<String> = table_fqn.map(|t| vec![t.to_string()]).unwrap_or_default();
+    let _single_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &lock_targets).await;
     let mut plan: BTreeMap<String, i64> = BTreeMap::new();
+    // `main` of each target as it was when the plan was made: the rollback asserts it, so a
+    // commit that lands while pre-rollback hooks run is not silently discarded.
+    let mut expected_main: BTreeMap<String, i64> = BTreeMap::new();
+    let mut explanations: BTreeMap<String, String> = BTreeMap::new();
 
     if let Some(rid) = run_id {
         // Discover all tables in catalog whose current snapshot (or history) matches `table-code.run == rid`
@@ -1375,7 +1462,33 @@ pub async fn revert_table(
                     .map(|v| v == rid)
                     .unwrap_or(false);
                 if matches_run {
-                    let prev = find_prior_code_snapshot(&loaded.metadata, cur.snapshot_id)?;
+                    let prior =
+                        find_prior_code_snapshot(ctx.router, &loaded.metadata, cur.snapshot_id)
+                            .await?;
+                    let prev = prior.snapshot_id;
+                    let mut foreign = Vec::new();
+                    for id in snapshots_dropped_by(&loaded.metadata, prev) {
+                        if !is_iceage_snapshot(ctx.router, &loaded.metadata, id).await {
+                            foreign.push(id);
+                        }
+                    }
+                    if !foreign.is_empty() && !force {
+                        return Err(foreign_refusal(&fqn, prev, &foreign));
+                    }
+                    expected_main.insert(fqn.clone(), cur.snapshot_id);
+                    explanations.insert(
+                        fqn.clone(),
+                        if prior.iceage_written {
+                            format!(
+                                "snapshot {prev} is the last IceAge-written snapshot before run {rid} ({} commit(s) back)",
+                                prior.commits_back
+                            )
+                        } else {
+                            format!(
+                                "no IceAge-written snapshot before run {rid}; reverting one commit to its parent, snapshot {prev}"
+                            )
+                        },
+                    );
                     plan.insert(fqn, prev);
                 }
             }
@@ -1391,26 +1504,26 @@ pub async fn revert_table(
         })?;
         validate_identifier(fqn, true)?;
         let loaded = ctx.rest.load_table_fqn(fqn).await?;
-        let snap_id = match target_snapshot_id {
-            Some(id) => {
-                if loaded.metadata.snapshot_by_id(id).is_none() {
-                    return Err(IceAgeError::NotFound(format!(
-                        "snapshot {id} not found on {fqn}"
-                    )));
-                }
-                id
-            }
-            None => {
-                let cur = loaded.metadata.current_snapshot().ok_or_else(|| {
-                    IceAgeError::NotFound(format!("table {fqn} has no current snapshot"))
-                })?;
-                find_prior_code_snapshot(&loaded.metadata, cur.snapshot_id)?
-            }
-        };
+        if let Some(cur) = loaded.metadata.current_snapshot() {
+            expected_main.insert(fqn.to_string(), cur.snapshot_id);
+        }
+        let p = plan_revert(ctx, fqn, &loaded.metadata, target_snapshot_id).await?;
+        if target_snapshot_id.is_none() && !p.foreign_snapshots.is_empty() && !force {
+            return Err(foreign_refusal(fqn, p.snapshot_id, &p.foreign_snapshots));
+        }
+        explanations.insert(fqn.to_string(), p.explanation);
+        let snap_id = p.snapshot_id;
         plan.insert(fqn.to_string(), snap_id);
     }
 
     let targets: Vec<String> = plan.keys().cloned().collect();
+    // A run revert found its tables by scanning; lock them now (a single table is already
+    // locked). The rollback still asserts each table's `main` as planned.
+    let _run_guard = if run_id.is_some() {
+        Some(crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await)
+    } else {
+        None
+    };
     let context_id = run_id
         .map(|r| format!("revert-run-{r}"))
         .unwrap_or_else(|| format!("revert-{}", targets.join(",")));
@@ -1432,12 +1545,36 @@ pub async fn revert_table(
         sail: ctx.sail,
     };
 
+    let mut done: Vec<String> = Vec::new();
     for (fqn, snap_id) in &plan {
-        bridge.rollback_to_snapshot(fqn, *snap_id).await?;
-        if hold {
-            let mut props = BTreeMap::new();
-            props.insert(HOLD_PROPERTY.to_string(), "true".to_string());
-            ctx.rest.set_properties(fqn, props).await?;
+        let step = async {
+            bridge
+                .rollback_to_snapshot(fqn, *snap_id, expected_main.get(fqn).copied())
+                .await?;
+            if hold {
+                let mut props = BTreeMap::new();
+                props.insert(HOLD_PROPERTY.to_string(), "true".to_string());
+                ctx.rest.set_properties(fqn, props).await?;
+            }
+            Ok::<(), IceAgeError>(())
+        }
+        .await;
+        match step {
+            Ok(()) => done.push(format!("{fqn} -> {snap_id}")),
+            // Nothing changed yet: report the error as it is.
+            Err(e) if done.is_empty() => return Err(e),
+            // Some tables were already reverted: say exactly which, so callers (and the audit
+            // log) do not record "nothing changed".
+            Err(e) => {
+                let msg = format!(
+                    "{REVERT_PARTIAL_MARKER}: reverted {} (hold={hold}), then {fqn} failed and the rest were not attempted: {e}",
+                    done.join(", ")
+                );
+                return Err(match e {
+                    IceAgeError::Conflict(_) => IceAgeError::Conflict(msg),
+                    _ => IceAgeError::Execution(msg),
+                });
+            }
         }
     }
 
@@ -1471,32 +1608,269 @@ pub async fn revert_table(
     Ok(RevertOutcome {
         catalog_id: ctx.catalog_id.to_string(),
         reverted_targets: plan,
+        explanations,
         hold_applied: hold,
         run_id: run_id.map(str::to_string),
     })
 }
 
-fn find_prior_code_snapshot(metadata: &TableMetadata, from_snapshot_id: i64) -> Result<i64> {
+/// Where a revert of `fqn` without an explicit snapshot goes, and why.
+///
+/// If `main`'s history contains the head of a merged IceAge PR, the target is `main` as it was
+/// just before that PR merged (the base recorded with the PR, which a merge requires to equal
+/// `main`), so the revert undoes the PR and any scheduled runs of its code on top. Otherwise it
+/// is the previous IceAge-written snapshot.
+/// Whether IceAge wrote this snapshot: it has the code summary key or an `iceage.*` summary key
+/// (integrations, backports, migrations), or its Puffin statistics file holds IceAge's code blob
+/// (a snapshot written through Sail may have code but no summary keys). See [`has_code_blob`].
+pub async fn is_iceage_snapshot(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+) -> bool {
+    let Some(snap) = metadata.snapshot_by_id(snapshot_id) else {
+        return false;
+    };
+    let props = &snap.summary.additional_properties;
+    props.contains_key(SUMMARY_SHA)
+        || props.keys().any(|k| k.starts_with("iceage."))
+        || has_code_blob(router, metadata, snapshot_id).await
+}
+
+/// Whether the snapshot's Puffin statistics file contains IceAge's code blob. Having a statistics
+/// file is not enough: other engines write their own (Trino `ANALYZE`, Spark
+/// `compute_table_stats`, LakeSail). The code blob is deliberately left out of the table
+/// metadata's `blob-metadata` (PyIceberg cannot load a table that lists it), so the file itself
+/// is read. A file that cannot be read counts as no code: a revert then lists the snapshot as
+/// foreign and asks for `--snapshot` or `--force`, which is the safe side.
+async fn has_code_blob(router: &StorageRouter, metadata: &TableMetadata, snapshot_id: i64) -> bool {
+    if metadata.statistics_for(snapshot_id).is_none() {
+        return false;
+    }
+    match read_blobs_for_snapshot(router, metadata, snapshot_id).await {
+        Ok(blobs) => blobs
+            .iter()
+            .any(|b| b.blob_type == iceage_core::puffin::RUSTLAKE_TABLE_CODE_V1),
+        Err(e) => {
+            tracing::warn!(
+                snapshot_id,
+                "statistics file could not be read; not counting it as IceAge code: {e}"
+            );
+            false
+        }
+    }
+}
+
+/// Snapshots on `main`'s history (newest first) that are not ancestors of `target`, i.e. the
+/// commits pointing `main` at `target` would drop.
+fn snapshots_dropped_by(metadata: &TableMetadata, target: i64) -> Vec<i64> {
+    let ancestors = |from: Option<i64>| {
+        let mut out = Vec::new();
+        let mut walk = from;
+        while let Some(id) = walk {
+            if out.contains(&id) {
+                break;
+            }
+            out.push(id);
+            walk = metadata
+                .snapshot_by_id(id)
+                .and_then(|s| s.parent_snapshot_id);
+        }
+        out
+    };
+    let keep = ancestors(Some(target));
+    ancestors(metadata.current_snapshot().map(|s| s.snapshot_id))
+        .into_iter()
+        .take_while(|id| !keep.contains(id))
+        .filter(|id| metadata.snapshot_by_id(*id).is_some())
+        .collect()
+}
+
+/// Plan a revert of `fqn`: the snapshot to restore (`snapshot`, or [`default_revert_target`])
+/// and what it would drop.
+pub async fn plan_revert(
+    ctx: &CicdContext<'_>,
+    fqn: &str,
+    metadata: &TableMetadata,
+    snapshot: Option<i64>,
+) -> Result<RevertPlan> {
+    let (snapshot_id, explanation) = match snapshot {
+        Some(id) => {
+            if metadata.snapshot_by_id(id).is_none() {
+                return Err(IceAgeError::NotFound(format!(
+                    "snapshot {id} not found on {fqn}"
+                )));
+            }
+            (id, format!("snapshot {id} was asked for"))
+        }
+        None => default_revert_target(ctx, fqn, metadata).await?,
+    };
+    let discarded = snapshots_dropped_by(metadata, snapshot_id);
+    let mut foreign = Vec::new();
+    for &id in &discarded {
+        if !is_iceage_snapshot(ctx.router, metadata, id).await {
+            foreign.push(id);
+        }
+    }
+    Ok(RevertPlan {
+        fqn: fqn.to_string(),
+        current_snapshot_id: metadata.current_snapshot().map(|s| s.snapshot_id),
+        snapshot_id,
+        explanation,
+        discarded_snapshots: discarded,
+        foreign_snapshots: foreign,
+    })
+}
+
+/// Refusal for a revert that did not name its snapshot and would drop commits IceAge did not
+/// write.
+fn foreign_refusal(fqn: &str, target: i64, foreign: &[i64]) -> IceAgeError {
+    IceAgeError::InvalidInput(format!(
+        "reverting {fqn} to snapshot {target} would also drop {} commit(s) that IceAge did not write (snapshots {}); nothing was changed. Check them, then pass --snapshot to choose the snapshot yourself, or --force (API: \"force\": true)",
+        foreign.len(),
+        foreign
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+pub async fn default_revert_target(
+    ctx: &CicdContext<'_>,
+    fqn: &str,
+    metadata: &TableMetadata,
+) -> Result<(i64, String)> {
+    let cur = metadata
+        .current_snapshot()
+        .ok_or_else(|| IceAgeError::NotFound(format!("table {fqn} has no current snapshot")))?
+        .snapshot_id;
+    // `main`'s history, newest first. A parent missing from the metadata (expired) is kept as
+    // the last entry, so a PR whose head snapshot was expired is still recognised; `cut_at`
+    // records it so the fallback message can say the history is incomplete.
+    let mut chain = Vec::new();
+    let mut cut_at = None;
+    let mut walk = Some(cur);
+    while let Some(id) = walk {
+        if chain.contains(&id) {
+            break;
+        }
+        chain.push(id);
+        let Some(snap) = metadata.snapshot_by_id(id) else {
+            cut_at = Some(id);
+            break;
+        };
+        walk = snap.parent_snapshot_id;
+    }
+    let merged: Vec<PullRequestRecord> = ctx
+        .db
+        .list_pull_requests()?
+        .into_iter()
+        .filter(|p| p.catalog_id == ctx.catalog_id && p.status == PR_MERGED)
+        .collect();
+    for (depth, sid) in chain.iter().enumerate() {
+        let hit = merged.iter().find(|p| {
+            serde_json::from_value::<BTreeMap<String, i64>>(p.head_snapshots_json.clone())
+                .ok()
+                .and_then(|h| h.get(fqn).copied())
+                == Some(*sid)
+        });
+        let Some(pr) = hit else {
+            continue;
+        };
+        let base =
+            serde_json::from_value::<BTreeMap<String, Option<i64>>>(pr.base_snapshots_json.clone())
+                .ok()
+                .and_then(|b| b.get(fqn).copied().flatten());
+        let when = pr.merged_at.as_deref().unwrap_or("?");
+        return match base {
+            Some(b) if metadata.snapshot_by_id(b).is_some() => Ok((
+                b,
+                format!(
+                    "snapshot {b} is main as it was just before PR #{} ({:?}) was merged at {when}; restoring it undoes the PR{}",
+                    pr.number,
+                    pr.title,
+                    if depth > 0 {
+                        format!(" and the {depth} commit(s) made on top of it since (for example scheduled runs)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            )),
+            Some(b) => Err(IceAgeError::NotFound(format!(
+                "PR #{} was merged on top of snapshot {b}, which has been expired from {fqn}'s metadata, so it cannot be restored; pass --snapshot with a snapshot that still exists",
+                pr.number
+            ))),
+            None => Err(IceAgeError::InvalidInput(format!(
+                "PR #{} created {fqn}, so there is no pre-merge snapshot to restore; pass --snapshot",
+                pr.number
+            ))),
+        };
+    }
+    if let Some(missing) = cut_at {
+        return Err(IceAgeError::NotFound(format!(
+            "main's history on {fqn} stops at snapshot {missing}, which has been expired, and no merged IceAge PR was found before it; pass --snapshot"
+        )));
+    }
+    let prior = find_prior_code_snapshot(ctx.router, metadata, cur).await?;
+    let id = prior.snapshot_id;
+    let why = if prior.iceage_written {
+        let n = prior.commits_back;
+        format!(
+            "no merged IceAge PR in main's history; snapshot {id} is the previous IceAge-written snapshot ({n} commit{} back)",
+            if n == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "no merged IceAge PR and no earlier IceAge-written snapshot in main's history; reverting one commit to its parent, snapshot {id}"
+        )
+    };
+    Ok((id, why))
+}
+
+/// The snapshot a default revert falls back to, and how it was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriorSnapshot {
+    pub snapshot_id: i64,
+    /// Commits between `main` and this snapshot (1 = its parent).
+    pub commits_back: usize,
+    /// `false` when no earlier snapshot carries IceAge's code, so this is just the parent.
+    pub iceage_written: bool,
+}
+
+async fn find_prior_code_snapshot(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    from_snapshot_id: i64,
+) -> Result<PriorSnapshot> {
     let cur = metadata
         .snapshot_by_id(from_snapshot_id)
         .ok_or_else(|| IceAgeError::NotFound(format!("snapshot {from_snapshot_id} not found")))?;
-    let mut walk = cur.parent_snapshot_id;
-    let mut fallback_parent = walk;
+    let parent = cur.parent_snapshot_id;
+    let mut walk = parent;
+    let mut commits_back = 0usize;
     while let Some(sid) = walk {
         let Some(snap) = metadata.snapshot_by_id(sid) else {
             break;
         };
+        commits_back += 1;
         if snap.summary.additional_properties.contains_key(SUMMARY_SHA)
-            || metadata.statistics_for(sid).is_some()
+            || has_code_blob(router, metadata, sid).await
         {
-            return Ok(sid);
-        }
-        if fallback_parent.is_none() {
-            fallback_parent = Some(sid);
+            return Ok(PriorSnapshot {
+                snapshot_id: sid,
+                commits_back,
+                iceage_written: true,
+            });
         }
         walk = snap.parent_snapshot_id;
     }
-    fallback_parent
+    parent
+        .map(|p| PriorSnapshot {
+            snapshot_id: p,
+            commits_back: 1,
+            iceage_written: false,
+        })
         .ok_or_else(|| IceAgeError::NotFound("no earlier snapshot available to revert to".into()))
 }
 
@@ -1740,7 +2114,7 @@ mod tests {
                 description: "v2 transform".into(),
                 author: "alice".into(),
                 payload: b2.pack().unwrap(),
-                signed_props: p2,
+                signed_props: p2.clone(),
                 branch_name: None,
                 git_repo_id: None,
                 git_ref: None,
@@ -1800,8 +2174,20 @@ mod tests {
         // 3. Approve PR #1 and merge -> fast-forwards main, drops branch, check_reproduces passes
         let approved = approve_pr(&db, &pr1.pr.id, "reviewer1").unwrap();
         assert_eq!(approved.status, "READY");
-        let merged = merge_pr(&ctx, &pr1.pr.id).await.unwrap();
+        // M2: two merges of the same PR at once. One merges; the other waits for the table lock,
+        // then sees the PR is already merged instead of marking it OUT_OF_DATE.
+        let (first, second) = tokio::join!(merge_pr(&ctx, &pr1.pr.id), merge_pr(&ctx, &pr1.pr.id));
+        let (merged, lost) = match (first, second) {
+            (Ok(m), Err(e)) | (Err(e), Ok(m)) => (m, e),
+            other => panic!("exactly one merge must win: {other:?}"),
+        };
+        assert!(lost.to_string().contains("because it is merged"), "{lost}");
         assert_eq!(merged.status, "MERGED");
+        assert_eq!(
+            db.get_pull_request(&pr1.pr.id).unwrap().unwrap().status,
+            "MERGED",
+            "the losing merge must not overwrite the stored status"
+        );
         let tbl_after_merge = rest.load_table_fqn("mart.orders_out").await.unwrap();
         assert!(!tbl_after_merge
             .metadata
@@ -1814,11 +2200,99 @@ mod tests {
             .snapshot_id;
         assert_ne!(new_main_snap, base_snap);
 
-        // 4. 1-commit revert back to v1 with hold=true
-        let rev = revert_table(&ctx, Some("mart.orders_out"), None, None, true)
+        // A scheduled run of the merged code commits on top of the merge.
+        let sched_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("val", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![22, 44])),
+            ],
+        )
+        .unwrap();
+        let mut sched_props = p2.clone();
+        sched_props.insert(
+            SUMMARY_SHA.to_string(),
+            "sha-of-the-merged-code".to_string(),
+        );
+        let sched_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.orders_out",
+            Some("main"),
+            std::slice::from_ref(&sched_batch),
+            sched_props,
+        )
+        .await
+        .unwrap();
+        let after_sched = rest.load_table_fqn("mart.orders_out").await.unwrap();
+        assert_eq!(
+            after_sched
+                .metadata
+                .snapshot_by_id(sched_snap)
+                .unwrap()
+                .parent_snapshot_id,
+            Some(new_main_snap)
+        );
+
+        // Without a snapshot, revert targets main as it was before PR #1 merged (not the
+        // previous IceAge commit, which is the merge itself), and says why.
+        let (planned, why) = default_revert_target(&ctx, "mart.orders_out", &after_sched.metadata)
+            .await
+            .unwrap();
+        assert_eq!(planned, base_snap);
+        assert!(why.contains(&format!("PR #{}", merged.number)), "{why}");
+        assert!(why.contains("1 commit(s) made on top"), "{why}");
+
+        // M4: another engine commits on top. The default revert would drop that commit too, so
+        // it is listed and refused unless forced.
+        let foreign_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.orders_out",
+            Some("main"),
+            &[sched_batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let with_foreign = rest.load_table_fqn("mart.orders_out").await.unwrap();
+        let plan = plan_revert(&ctx, "mart.orders_out", &with_foreign.metadata, None)
+            .await
+            .unwrap();
+        assert_eq!(plan.snapshot_id, base_snap);
+        assert_eq!(plan.foreign_snapshots, vec![foreign_snap]);
+        assert_eq!(
+            plan.discarded_snapshots,
+            vec![foreign_snap, sched_snap, new_main_snap]
+        );
+        let refused = revert_table(&ctx, Some("mart.orders_out"), None, None, true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&foreign_snap.to_string()), "{refused}");
+        let still = rest
+            .load_table_fqn("mart.orders_out")
+            .await
+            .unwrap()
+            .metadata;
+        assert_eq!(still.current_snapshot().unwrap().snapshot_id, foreign_snap);
+        assert!(!still.is_held(), "a refused revert changes nothing");
+        // Naming the snapshot is an explicit choice: no refusal.
+        let named = plan_revert(&ctx, "mart.orders_out", &still, Some(base_snap))
+            .await
+            .unwrap();
+        assert_eq!(named.foreign_snapshots, vec![foreign_snap]);
+
+        // 4. 1-commit revert back to v1 with hold=true (forced past the foreign commit)
+        let why = plan.explanation.clone();
+        let rev = revert_table(&ctx, Some("mart.orders_out"), None, None, true, true)
             .await
             .unwrap();
         assert_eq!(rev.reverted_targets["mart.orders_out"], base_snap);
+        assert_eq!(rev.explanations["mart.orders_out"], why);
         let tbl_after_rev = rest.load_table_fqn("mart.orders_out").await.unwrap();
         assert_eq!(
             tbl_after_rev
@@ -1829,6 +2303,43 @@ mod tests {
             base_snap
         );
         assert!(tbl_after_rev.metadata.is_held());
+
+        // With no merged PR in main's history any more, the default falls back to one IceAge
+        // commit back; base_snap is the table's first snapshot, so there is none.
+        assert!(matches!(
+            default_revert_target(&ctx, "mart.orders_out", &tbl_after_rev.metadata).await,
+            Err(IceAgeError::NotFound(_))
+        ));
+
+        // A bundle that reads its own target is refused when the PR is opened.
+        let mut files = b2.files.clone();
+        let mut mv: serde_json::Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+        mv["inputs"]["me"] = serde_json::json!("mart.orders_out");
+        files.insert("manifest.json".into(), serde_json::to_vec(&mv).unwrap());
+        let selfish = Bundle { files };
+        let err = open_pr(
+            &ctx,
+            OpenPrRequest {
+                title: "reads itself".into(),
+                description: String::new(),
+                author: "alice".into(),
+                payload: selfish.pack().unwrap(),
+                signed_props: sign_bundle(&selfish, &sk).unwrap(),
+                branch_name: None,
+                git_repo_id: None,
+                git_ref: None,
+                git_commit_sha: None,
+                is_ab_trial: false,
+                check_reproduces: false,
+                lineage_override: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot read its own target"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -3112,5 +3623,128 @@ mod tests {
             .get(&first.pr.branch_name)
             .map(|r| r.snapshot_id);
         assert_eq!(after, try_head);
+    }
+
+    /// M4: a statistics file only marks a snapshot as IceAge's when it holds IceAge's code blob.
+    /// Other engines write Puffin statistics too (Trino ANALYZE, Spark compute_table_stats), and
+    /// a Sail-written IceAge snapshot may carry code but no summary keys.
+    #[tokio::test]
+    async fn revert_plan_counts_a_stats_file_as_iceage_only_if_it_holds_code() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone());
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _state) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let kr = Keyring::default();
+        let t = "mart.stats_mix";
+        let write = |rows: &'static [i64]| {
+            let (rest, router) = (&rest, &router);
+            async move {
+                write_arrow_snapshot(
+                    rest,
+                    router,
+                    t,
+                    Some("main"),
+                    &[id_val_batch(rows)],
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let base = write(&[1]).await;
+        // IceAge snapshot written without summary keys (as through Sail), code in Puffin.
+        let iceage = write(&[1, 2]).await;
+        let bundle = make_filter_bundle("1.0.0", t, None);
+        attach_code(
+            &rest,
+            &router,
+            t,
+            iceage,
+            bundle.pack().unwrap(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        // Another engine's commit, with a theta sketch statistics file of its own.
+        let foreign = write(&[1, 2, 3]).await;
+        let meta = rest.load_table_fqn(t).await.unwrap().metadata;
+        let seq = meta.snapshot_by_id(foreign).unwrap().sequence_number;
+        let theta = iceage_core::puffin::Blob {
+            blob_type: "apache-datasketches-theta-v1".into(),
+            snapshot_id: foreign,
+            sequence_number: seq,
+            payload: vec![7u8; 16],
+            fields: vec![1],
+            codec: None,
+            properties: BTreeMap::from([("ndv".to_string(), "3".to_string())]),
+        };
+        let (bytes, footer) =
+            iceage_core::puffin::write(std::slice::from_ref(&theta), "other-engine").unwrap();
+        let path = format!(
+            "{}/metadata/{foreign}-theta.stats",
+            meta.location.trim_end_matches('/')
+        );
+        router.put_bytes(&path, bytes.clone()).await.unwrap();
+        let stats = iceage_core::puffin::build_statistics_file_metadata(
+            foreign,
+            path,
+            bytes.len(),
+            footer,
+            &[theta],
+        );
+        rest.set_statistics(t, &stats).await.unwrap();
+
+        let meta = rest.load_table_fqn(t).await.unwrap().metadata;
+        assert!(meta.statistics_for(foreign).is_some());
+        let ctx = CicdContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+        assert!(is_iceage_snapshot(&router, &meta, iceage).await);
+        assert!(!is_iceage_snapshot(&router, &meta, foreign).await);
+        let plan = plan_revert(&ctx, t, &meta, Some(base)).await.unwrap();
+        assert_eq!(plan.discarded_snapshots, vec![foreign, iceage]);
+        assert_eq!(plan.foreign_snapshots, vec![foreign]);
+        // Without a snapshot, the fallback target is the previous IceAge-written snapshot, so
+        // the foreign one (stats and all) is not mistaken for it.
+        assert_eq!(
+            find_prior_code_snapshot(&router, &meta, foreign)
+                .await
+                .unwrap(),
+            PriorSnapshot {
+                snapshot_id: iceage,
+                commits_back: 1,
+                iceage_written: true,
+            }
+        );
+        let (target, why) = default_revert_target(&ctx, t, &meta).await.unwrap();
+        assert_eq!(target, iceage);
+        assert!(why.contains("(1 commit back)"), "{why}");
+        // N1: with no earlier IceAge snapshot, the fallback is the parent and is not called
+        // IceAge-written.
+        assert_eq!(
+            find_prior_code_snapshot(&router, &meta, iceage)
+                .await
+                .unwrap(),
+            PriorSnapshot {
+                snapshot_id: base,
+                commits_back: 1,
+                iceage_written: false,
+            }
+        );
     }
 }

@@ -1667,34 +1667,38 @@ with open(os.path.join(os.environ["IN_DIR"], "src.jsonl")) as f:
             vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
         )
         .unwrap();
-        rest.create_table_from_arrow("raw.orders", &schema, BTreeMap::new())
+        // The input and the target both hold [1, 2, 3] with row id=2 (position 1) removed by a
+        // position delete file.
+        for t in ["raw.orders", "mart.orders"] {
+            rest.create_table_from_arrow(t, &schema, BTreeMap::new())
+                .await
+                .unwrap();
+            write_arrow_snapshot(
+                &rest,
+                &router,
+                t,
+                Some("main"),
+                std::slice::from_ref(&batch),
+                BTreeMap::new(),
+            )
             .await
             .unwrap();
-        write_arrow_snapshot(
-            &rest,
-            &router,
-            "raw.orders",
-            Some("main"),
-            &[batch],
-            BTreeMap::new(),
-        )
-        .await
-        .unwrap();
-        // Delete row id=2 (position 1) with a position delete file.
-        add_position_delete(&rest, &router, "raw.orders", 1).await;
-        let meta = rest.load_table_fqn("raw.orders").await.unwrap().metadata;
-        assert_eq!(
-            sorted_ids(&scan_table(&router, &meta, None, None).await.unwrap()),
-            vec![1, 3],
-            "native read applies the position delete"
-        );
+            add_position_delete(&rest, &router, t, 1).await;
+            let meta = rest.load_table_fqn(t).await.unwrap().metadata;
+            assert_eq!(
+                sorted_ids(&scan_table(&router, &meta, None, None).await.unwrap()),
+                vec![1, 3],
+                "native read applies the position delete"
+            );
+        }
 
-        // Pass-through bundle that reads its own target, as in the attach test (A6.5).
+        // Pass-through bundle, as in the attach test (A6.5), which read its own target; a bundle
+        // may no longer read its own target, so it copies an input in the same state.
         let mut files = BTreeMap::new();
         files.insert(
             "manifest.json".into(),
             br#"{"name": "pass", "version": "1.0.0", "kind": "exec", "runtime": "python",
-                 "protocol": "jsonl", "target": "raw.orders", "entrypoint": "run.py",
+                 "protocol": "jsonl", "target": "mart.orders", "entrypoint": "run.py",
                  "inputs": {"src": "raw.orders"}, "output_schema": {"id": "int64"},
                  "gates": [{"check": "unique", "column": "id"}]}"#
                 .to_vec(),
@@ -1714,7 +1718,7 @@ with open(os.path.join(os.environ["IN_DIR"], "src.jsonl")) as f:
             .unwrap();
         assert_eq!(res.outputs[0].rows, 2);
         assert!(res.outputs[0].gate_failures.is_empty());
-        let meta = rest.load_table_fqn("raw.orders").await.unwrap().metadata;
+        let meta = rest.load_table_fqn("mart.orders").await.unwrap().metadata;
         let branch = scan_table(&router, &meta, Some("pr_1"), None)
             .await
             .unwrap();
@@ -1729,7 +1733,7 @@ with open(os.path.join(os.environ["IN_DIR"], "src.jsonl")) as f:
             router: &router,
             sail: None,
         }
-        .diff_branch("raw.orders", "pr_1", 10)
+        .diff_branch("mart.orders", "pr_1", 10)
         .await
         .unwrap();
         assert_eq!(diff.symmetric_diff_count, 0, "branch equals live main rows");

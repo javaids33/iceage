@@ -43,19 +43,22 @@ every request. For `POST`, `PUT`, `PATCH` and `DELETE` it looks up the matched r
 - **Otherwise** the handler runs. Handlers that already checked a role keep their checks (for
   example, `fast-forward` and a forced channel retire need Admin).
 
-Reads (`GET`) are not role-checked beyond authentication: in enforced mode any valid token reads.
+Reads (`GET`) are not role-checked beyond authentication, except the reads listed in the route
+table below: in enforced mode any valid token reads the rest.
 
 ## Route table
 
-Every state-changing route. "Audited" says who writes the event:
+Every state-changing route, plus two reads that are role-checked: the revert preview
+(`revert-plan`, Approver, the same role as the revert) and the scheduler run history. "Audited" says
+who writes the event:
 
 - **guard:** the middleware records `SUCCESS`, `FAILED` (for example 404 or 400) or `DENIED` after
   the handler runs, with the request body (secrets redacted, see below).
 - **handler; refusals by guard:** the handler records success with its own details; the middleware
   records `DENIED` when the handler refuses (401, 403, 409 or a guardrail block).
 - **handler:** the handler records success and its own refusals.
-- **refusals only (read-only):** the route uses `POST` only to carry a body; it changes nothing.
-  Role refusals are recorded; calls are not.
+- **refusals only (read-only):** the route changes nothing (a `GET`, or a `POST` that only carries
+  a body). Role refusals are recorded; calls are not.
 
 In every case the middleware's own role refusals are recorded as `DENIED`.
 
@@ -63,6 +66,7 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 |---|---|---|---|---|
 | POST | `/api/scheduler/pause` | Admin | yes (handler; refusals by guard) | `scheduler.pause` |
 | POST | `/api/scheduler/resume` | Admin | yes (handler; refusals by guard) | `scheduler.resume` |
+| GET | `/api/scheduler/runs` | Viewer | refusals only (read-only) | `scheduler.runs` |
 | POST | `/api/auth/tokens` | Admin | yes (handler; refusals by guard) | `token.create` |
 | DELETE | `/api/auth/tokens/{id}` | Admin | yes (handler; refusals by guard) | `token.revoke` |
 | POST | `/api/auth/role-bindings` | Admin | yes (handler; refusals by guard) | `role_binding.upsert` |
@@ -87,7 +91,8 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/catalogs/{id}/tables/{fqn}/branches/{branch}/fast-forward` | Admin | yes (handler) | `branch.fast_forward` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/checkin` | Engineer | yes (handler; refusals by guard) | `table.checkin` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/reproduce` | Engineer | yes (guard) | `table.reproduce` |
-| POST | `/api/catalogs/{id}/tables/{fqn}/revert` | Approver | yes (handler; refusals by guard) | `table.revert` |
+| POST | `/api/catalogs/{id}/tables/{fqn}/revert` | Approver | yes (handler) | `table.revert` |
+| GET | `/api/catalogs/{id}/tables/{fqn}/revert-plan` | Approver | refusals only (read-only) | `table.revert_plan` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/hold` | Approver | yes (handler; refusals by guard) | `table.hold` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/sql` | Viewer | yes (handler) | `table.sql` |
 | POST | `/api/migrations` | Engineer | yes (guard) | `migration.create` |
