@@ -322,7 +322,13 @@ export const App: React.FC = () => {
             catalogId={activeCatalogId}
             workflows={workflows}
             runs={workflowRuns}
-            onRefresh={loadGlobalData}
+            prs={prs}
+            namespaces={namespaces}
+            keys={keys}
+            onOpenPrs={() => setActiveTab('prs')}
+            onRefresh={async () => {
+              await Promise.all([loadGlobalData(), loadCatalogTree(activeCatalogId)]);
+            }}
             notify={notify}
           />
         )}
