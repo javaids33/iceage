@@ -1,0 +1,201 @@
+# IceAge (`iceage`) Example Configuration
+#
+# Copy to `iceage.yaml` and customize for your environment.
+# NEVER commit real secrets, API keys, or private credentials into this file;
+# reference environment variables (`${ENV_VAR}`) or IAM/Workload/Managed Identity.
+
+server:
+  bind: "127.0.0.1:18095"
+  data_dir: ".iceage"
+  plugins_dir: "./plugins"
+
+# ---------------------------------------------------------------------------
+# Multi-Cloud Object-Store Routing (`object_store`)
+# Longest URI `prefix` match selects the backend and credential provider.
+# ---------------------------------------------------------------------------
+storage_routes:
+  # Local / Docker Demo MinIO — Site A (`site-a`)
+  - id: "minio-warehouse"
+    name: "MinIO Warehouse (site-a)"
+    scheme: "s3"
+    prefix: "s3://warehouse/"
+    provider: "minio"
+    config:
+      endpoint: "http://127.0.0.1:19000"
+      region: "us-east-1"
+      allow_http: true
+      virtual_hosted_style_request: false
+    credentials:
+      access_key_id: "${AWS_ACCESS_KEY_ID:-admin}"
+      secret_access_key: "${AWS_SECRET_ACCESS_KEY:-password}"
+
+  # Local / Docker Demo MinIO — Site B (`site-b`)
+  - id: "minio-othersite"
+    name: "MinIO Second Site (site-b)"
+    scheme: "s3"
+    prefix: "s3://othersite/"
+    provider: "minio"
+    config:
+      endpoint: "http://127.0.0.1:19000"
+      region: "us-east-1"
+      allow_http: true
+      virtual_hosted_style_request: false
+    credentials:
+      access_key_id: "${AWS_ACCESS_KEY_ID:-admin}"
+      secret_access_key: "${AWS_SECRET_ACCESS_KEY:-password}"
+
+  # Local / Docker Demo MinIO — S3-Triggered Jobs Bucket
+  - id: "minio-jobs"
+    name: "MinIO Jobs Bucket"
+    scheme: "s3"
+    prefix: "s3://jobs/"
+    provider: "minio"
+    config:
+      endpoint: "http://127.0.0.1:19000"
+      region: "us-east-1"
+      allow_http: true
+      virtual_hosted_style_request: false
+    credentials:
+      access_key_id: "${AWS_ACCESS_KEY_ID:-admin}"
+      secret_access_key: "${AWS_SECRET_ACCESS_KEY:-password}"
+
+  # AWS S3 (Production / S3 Tables via IAM Role / STS AssumeRole or IRSA)
+  - id: "aws-prod-lakehouse"
+    name: "AWS S3 Production Lakehouse"
+    scheme: "s3"
+    prefix: "s3://company-prod-iceberg/"
+    provider: "aws_s3"
+    config:
+      region: "us-east-1"
+      allow_http: false
+      virtual_hosted_style_request: true
+    credentials:
+      auth_mode: "iam_sts" # iam_sts | web_identity | instance_metadata | static
+      assume_role_arn: "arn:aws:iam::123456789012:role/iceage-lakehouse-role"
+      external_id: "iceage-prod-read-write"
+      web_identity_token_file: "${AWS_WEB_IDENTITY_TOKEN_FILE:-}"
+
+  # Azure Blob / ADLS Gen2 (Managed Identity or Service Principal)
+  - id: "azure-analytics"
+    name: "Azure ADLS Gen2 Analytics"
+    scheme: "abfss"
+    prefix: "abfss://lakehouse@companyanalytics.dfs.core.windows.net/"
+    provider: "azure_blob"
+    config:
+      account_name: "companyanalytics"
+      container_name: "lakehouse"
+    credentials:
+      auth_mode: "managed_identity" # managed_identity | service_principal | azure_cli
+      client_id: "${AZURE_CLIENT_ID:-}"
+      tenant_id: "${AZURE_TENANT_ID:-}"
+      # Only used when auth_mode == service_principal:
+      client_secret: "${AZURE_CLIENT_SECRET:-}"
+
+  # Google Cloud Storage (Workload Identity / ADC or Service Account JSON)
+  - id: "gcp-ml-warehouse"
+    name: "GCP Cloud Storage ML Warehouse"
+    scheme: "gs"
+    prefix: "gs://company-ml-iceberg/"
+    provider: "gcp_gcs"
+    config:
+      bucket_name: "company-ml-iceberg"
+    credentials:
+      auth_mode: "workload_identity" # workload_identity | service_account_json
+      service_account_path: "${GOOGLE_APPLICATION_CREDENTIALS:-}"
+
+# ---------------------------------------------------------------------------
+# Multi-Catalog Registry (Iceberg REST + Optional LakeSail Bridge)
+# ---------------------------------------------------------------------------
+catalogs:
+  - id: "site-a"
+    name: "Site A (Primary Demo + LakeSail)"
+    uri: "http://127.0.0.1:18181"
+    warehouse: "s3://warehouse/"
+    storage_route_id: "minio-warehouse"
+    sail_remote: "sc://127.0.0.1:15051"
+    is_default: true
+    auth:
+      type: "none" # none | bearer | oauth2_client_credentials
+
+  - id: "site-b"
+    name: "Site B (Second Site / Direct Iceberg REST)"
+    uri: "http://127.0.0.1:18182"
+    warehouse: "s3://othersite/"
+    storage_route_id: "minio-othersite"
+    sail_remote: null # Direct Iceberg REST + Arrow/Parquet parity without Sail
+    is_default: false
+    auth:
+      type: "none"
+
+# ---------------------------------------------------------------------------
+# Execution Engines (LakeSail, WASI Wasmtime, Container-Isolated Polyglot)
+# ---------------------------------------------------------------------------
+execution:
+  lakesail:
+    default_remote: "sc://127.0.0.1:15051"
+    request_timeout_sec: 120
+  wasm:
+    fuel_limit: 5000000000
+    max_memory_bytes: 536870912 # 512 MiB
+  polyglot:
+    sandbox_mode: "container" # container | dev_fallback
+    allow_dev_fallback: true  # explicitly flagged in logs & UI when used
+    timeout_sec: 30
+    images:
+      python: "python:3.12-slim"
+      node: "node:20-slim"
+      bash: "debian:bookworm-slim"
+
+# ---------------------------------------------------------------------------
+# Branch-Protection Guardrails (Global Defaults; overridable per catalog/ns/table)
+# ---------------------------------------------------------------------------
+guardrails:
+  global:
+    require_signed_bundle: true
+    require_active_signer: true
+    require_gates_pass: true
+    schema_change_policy: "require_approval" # allow | require_approval | block_breaking
+    max_row_delta_percent: 25.0
+    require_git_clean: false
+    max_branch_age_hours: 24
+    require_approvals: 1
+
+# ---------------------------------------------------------------------------
+# Lifecycle Hooks (pre-build, pre-merge, post-merge, pre-rollback, post-rollback)
+# ---------------------------------------------------------------------------
+hooks:
+  - name: "dbt-schema-validation"
+    point: "pre-merge"
+    scope: "global"
+    kind: "plugin"
+    command_or_ref: "dbt-iceage/compile_and_test"
+    critical: true
+    enabled: false
+    timeout_sec: 60
+
+  - name: "post-merge-row-sanity"
+    point: "post-merge"
+    scope: "global"
+    kind: "sql"
+    command_or_ref: "SELECT COUNT(*) > 0 AS ok FROM {{target}}"
+    critical: true # failure triggers atomic multi-target rollback + table-code.hold=true
+    enabled: false
+    timeout_sec: 30
+
+# ---------------------------------------------------------------------------
+# Alerts & HTTP Webhooks (HMAC-SHA256 signed via X-IceAge-Signature-256)
+# ---------------------------------------------------------------------------
+alerts:
+  health_warning_threshold: 70
+  health_critical_threshold: 40
+  webhooks:
+    - name: "data-ops-oncall"
+      url: "https://hooks.example.internal/iceage-alerts"
+      secret: "${ICEAGE_WEBHOOK_SECRET:-}"
+      events:
+        - "hook_failure"
+        - "unsigned_write"
+        - "freshness"
+        - "drift"
+        - "branch_age"
+      enabled: false

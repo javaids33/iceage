@@ -1,0 +1,171 @@
+# IceAge (`iceage`)
+
+**Git-native CI/CD, Data Pull Requests, Executable Iceberg Tables, Data Integrations, and Asset Health Monitoring in a single Rust binary.**
+
+IceAge unifies **Iceberg Git** (snapshots, branches, Puffin `rustlake-table-code-v1` code bundles, Ed25519 keyring verification), **GitHub Workflows/Actions-style CI/CD**, **A/B branch testing**, **WASI WebAssembly & container-isolated polyglot execution**, **LakeSail Spark Connect SQL**, **built-in Data Integrations**, and **Asset Health observability** across AWS S3, Azure Blob Storage, GCP Cloud Storage, MinIO, and Iceberg REST catalogs—all embedded with a React/TypeScript GitHub-style Web UI served on port `18095`.
+
+---
+
+## Architecture Overview
+
+```
+                      +-----------------------------------+
+                      |      iceage (single binary)       |
+                      |  CLI + Axum (:18095) + React SPA  |
+                      +-----------------+-----------------+
+                                        |
+        +-------------------------------+-------------------------------+
+        |                               |                               |
++-------v--------+             +--------v--------+             +--------v--------+
+| iceage-storage |             |   iceage-exec   |             | iceage-cicd/ops |
+| object_store   |             | LakeSail gRPC   |             | Workflows/Hooks |
+| (S3/Az/GCS/    |             | Wasmtime WASI   |             | Guardrails/PRs  |
+|  MinIO) + REST |             | Polyglot Docker |             | Integrations &  |
+| SQLite state   |             | Git provenance  |             | Asset Health    |
++-------+--------+             +--------+--------+             +--------+--------+
+        |                               |                               |
+        +---------------+---------------+-------------------------------+
+                        |
+          Live Stack (`exectable_default`)
+          - Catalog A (`site-a`): http://127.0.0.1:18181 -> s3://warehouse/
+          - Catalog B (`site-b`): http://127.0.0.1:18182 -> s3://othersite/
+          - MinIO Object Store:   http://127.0.0.1:19000
+          - LakeSail Spark Conn:  sc://127.0.0.1:15051
+```
+
+### Workspace Crates (Acyclic DAG)
+
+| Crate | Responsibility |
+| --- | --- |
+| `iceage-core` | Puffin v1 (`PFA1` + 64 MiB bomb cap), deterministic USTAR bundles & `manifest.json`, Ed25519 keyring (`ACTIVE`, `HISTORICAL_VERIFY_ONLY`, `REVOKED`), cron/EventBridge parser, SQL/path security, `PluginExecutor` trait |
+| `iceage-storage` | Multi-cloud `object_store` routing (`storage_routes`), Iceberg REST catalog & view client, Avro/Parquet snapshot reader, Git-style commit DAG & cross-bucket lineage, `.iceage/state.db` SQLite store |
+| `iceage-exec` | LakeSail Spark Connect gRPC bridge + non-Sail Arrow parity, `wasmtime` WASI sandbox, container-isolated & `dev_fallback` polyglot runners (`python`/`node`/`bash`), connected Git repo commit/diff/`--from-git` |
+| `iceage-cicd` | Declarative YAML workflows/actions, branch-protection guardrails, lifecycle hooks (`pre-build`, `pre-merge`, `post-merge` atomic auto-rollback + hold), alert inbox + HMAC webhooks, Data PRs, A/B branches, 1-commit revert, `v1`/`v2` migrations |
+| `iceage-ops` | Built-in connectors (`object_store`, Postgres, MySQL, HTTP API) with downstream DAG triggering, 0–100 Asset Health scoring, `PluginRegistry` (`cli_jsonrpc`, `wasi`, `http`) |
+| `iceage-server` | Axum REST API (`:18095`), `rust-embed` React/Vite/TS SPA, background cron & health loop |
+| `iceage-cli` | `iceage` CLI binary (`15` subcommands, `--json`, `--state-db`, `--api-url`) |
+
+---
+
+## Quickstart
+
+### 1. Run via Docker Compose (Joining `exectable_default`)
+
+Make sure the parent demo stack (`../deploy/compose.yaml`) is running so the external `exectable_default` network, MinIO, Iceberg REST (`site-a`, `site-b`), and LakeSail are live:
+
+```bash
+cd iceage
+docker compose -f docker-compose.yml up -d --build
+```
+
+Open the Web UI at **http://127.0.0.1:18095**.
+
+`iceage/docker-compose.yml` joins `exectable_default` without duplicating MinIO, Iceberg REST, or LakeSail. To enable container-isolated (`--network=none --read-only --cap-drop=ALL`) polyglot execution from inside the IceAge container, uncomment the `/var/run/docker.sock` and shared temp volume mounts in `docker-compose.yml`.
+
+### 2. Build & Run Locally from Source
+
+Prerequisites: **Rust (stable)**, **Node.js 20+**, and `protoc` (Protocol Buffers compiler).
+
+```bash
+cd iceage
+
+# 1. Build the Web UI bundle (embedded into the Rust binary)
+cd web && npm ci && npm run build && cd ..
+
+# 2. Build the single release binary
+cargo build --release
+
+# 3. Start IceAge (connects to local stack defaults: 18181, 18182, 19000, 15051)
+./target/release/iceage serve --bind 127.0.0.1:18095
+```
+
+Default host endpoints (overridable via `ICEAGE_CATALOG_A_URI`, `ICEAGE_CATALOG_B_URI`, `ICEAGE_S3_ENDPOINT`, `ICEAGE_SAIL_REMOTE`, or `EXT_*` env vars, or `iceage.yaml`):
+- `site-a`: `http://127.0.0.1:18181` (`s3://warehouse/`, LakeSail `sc://127.0.0.1:15051`)
+- `site-b`: `http://127.0.0.1:18182` (`s3://othersite/`, direct Iceberg REST + Arrow/Parquet parity)
+- MinIO: `http://127.0.0.1:19000` (`admin` / `password`)
+
+---
+
+## CLI Reference
+
+Global flags: `--catalog <id>`, `--json`, `--state-db <path>`, `--api-url <url>` (`ICEAGE_API_URL`).
+
+| Command | Purpose |
+| --- | --- |
+| `iceage status` | Overview of catalogs, storage routes, tables, holds, open PRs, alerts, and health |
+| `iceage log <table_fqn> [--limit N] [--with-git]` | Reconstructed Git-style Iceberg commit DAG, Puffin versions, signers, and Git provenance |
+| `iceage diff <table_fqn> --base <ref> --head <ref>` | Code diff + schema diff + LakeSail `EXCEPT ALL` (or Arrow) row diff |
+| `iceage pr <list\|open\|show\|approve\|merge\|close\|ab>` | Manage single/multi-table Data PRs & A/B branches (`--from-git <repo>:<ref>`) |
+| `iceage revert <table_fqn> [--snapshot <id> \| --run <id>]` | 1-commit `rollback_to_snapshot` restoring both data and Puffin code together |
+| `iceage migrate <list\|create\|advance\|retire>` | Dual-version (`v1` + `v2`) compatibility-view and dual-table migrations with sunset tracking |
+| `iceage run <bundle_or_table> [--branch <name>]` | Execute SQL/WASM/exec bundle or CI/CD workflow |
+| `iceage sync` / `iceage integrations <list\|add\|run\|history>` | Configure & run object-store, Postgres, MySQL, and HTTP connectors |
+| `iceage health [table_fqn] [--eval]` | Compute and inspect 0–100 Asset Health scores (freshness, quality, contract, maintenance) |
+| `iceage guardrails <list\|set\|check>` | Configure branch-protection policies (`require_signed_bundle`, `schema_change_policy`, etc.) |
+| `iceage hooks <list\|add\|remove\|test>` | Manage `pre-build`, `pre-merge`, `post-merge`, `pre-rollback`, `post-rollback` hooks |
+| `iceage alerts <list\|ack\|resolve\|webhooks\|test-webhook>` | Inspect alerts and test HMAC-signed HTTP webhooks |
+| `iceage keys <list\|generate\|import\|trust\|rotate\|revoke\|export>` | Manage Ed25519 keyring (`ACTIVE`, `HISTORICAL_VERIFY_ONLY`, `REVOKED`) |
+| `iceage plugins <list\|discover\|enable\|disable\|run>` | Discover and execute plugins (`dbt-iceage`, custom extensions) |
+| `iceage serve [--bind 127.0.0.1:18095]` | Launch Axum REST API + embedded React/TS Web UI + background scheduler |
+
+---
+
+## Multi-Cloud Storage (`storage_routes`)
+
+IceAge routes every object-store URI (`s3://`, `gs://`, `az://`, `abfss://`, `file:///`) by longest `prefix` match via `object_store`. See [`iceage.example.yaml`](iceage.example.yaml) for ready-to-adapt configurations:
+
+- **AWS S3:** IAM Role / STS `AssumeRole`, IRSA web identity tokens, or IMDSv2.
+- **Azure Blob / ADLS Gen2:** Managed Identity, Azure CLI, or Service Principal.
+- **GCP Cloud Storage:** Workload Identity / ADC or Service Account JSON.
+- **MinIO / S3-compatible:** Path-style S3 endpoints (`s3://warehouse/`, `s3://othersite/`, `s3://jobs/`).
+
+All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webhook secrets) are masked in API responses (`***`) and scrubbed from logs.
+
+---
+
+## Security Model
+
+1. **Ed25519 Signed Bundles & Keyring Lifecycle:**
+   - Bundles are deterministic USTAR tars hashed with SHA-256 and signed with Ed25519.
+   - Keys transition through `ACTIVE` -> `HISTORICAL_VERIFY_ONLY` -> `REVOKED`.
+   - Signature, SHA-256 digest, and anti-downgrade property cross-checks run *before* unpacking any tar bytes.
+2. **Puffin Bounds & Path Safety:**
+   - Enforces `64 MiB` zstd decompression bomb caps, offset/footer bounds, and `1024` blob caps.
+   - Tar unpacking rejects `..`, absolute paths, symlinks, and hardlinks.
+   - Puffin `blob-metadata` omits `rustlake-table-code-v1` in Iceberg `metadata.json` for PyIceberg `0.12` compatibility.
+3. **Zero-Trust Execution Sandboxes:**
+   - **WASI (`wasmtime`):** Zero network, no host env vars, read-only `/in` Arrow IPC directory, deterministic fuel limit, and `512 MiB` memory cap.
+   - **Polyglot (`python`, `node`, `bash`):** Container-isolated via `docker run --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=64`. When Docker is unavailable and `allow_dev_fallback` is enabled, IceAge runs an explicitly flagged `dev_fallback` mode with cleared host environment and surfaces a warning badge in logs and UI.
+4. **Atomic Post-Merge Safety:**
+   - If a `critical: true` `post-merge` hook or manifest `after` rule fails, IceAge automatically rolls back **all** PR targets to their pre-merge snapshots, sets `table-code.hold=true` to pause cron overwrites, and emits a critical alert + webhook.
+
+---
+
+## Plugin Ecosystem (`plugins/dbt-iceage/`)
+
+IceAge supports external extensions via three transports:
+- `cli_jsonrpc` (1-line JSON-RPC 2.0 over `stdin`/`stdout`)
+- `wasi` (sandboxed `.wasm` module)
+- `http` (webhook microservice)
+
+See [`plugins/dbt-iceage/README.md`](plugins/dbt-iceage/README.md) for the full plugin specification and starter **dbt adapter** (`sample_project/` with `stg_orders` -> `mart_orders_summary` and schema tests compiled to IceAge SQL bundles and gates).
+
+---
+
+## Verification
+
+```bash
+# Unit & integration tests
+cargo test --workspace
+
+# Web UI build check
+cd web && npm run build
+
+# Starter plugin smoke test
+echo '{"jsonrpc":"2.0","id":"1","method":"execute_action","params":{"action":"compile_and_test","inputs":{},"context":{}}}' \
+  | python3 plugins/dbt-iceage/run.py --iceage-plugin
+```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

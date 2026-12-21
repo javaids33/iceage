@@ -1,0 +1,713 @@
+pub mod assets;
+pub mod background;
+pub mod error;
+pub mod routes;
+pub mod state;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+
+use iceage_core::Result;
+
+pub use background::{run_background_tick, spawn_background_loop, BackgroundHandle};
+pub use routes::build_router;
+pub use state::AppState;
+
+pub async fn serve(
+    bind: &str,
+    data_dir: PathBuf,
+    state_db: Option<PathBuf>,
+    background_interval_secs: u64,
+) -> Result<()> {
+    let state = AppState::init(data_dir, state_db)?;
+    let bg = if background_interval_secs > 0 {
+        Some(spawn_background_loop(
+            state.clone(),
+            Duration::from_secs(background_interval_secs),
+        ))
+    } else {
+        None
+    };
+
+    let app = build_router(state);
+    let addr: SocketAddr = bind.parse().map_err(|e| {
+        iceage_core::IceAgeError::InvalidInput(format!("invalid bind address {bind:?}: {e}"))
+    })?;
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!("IceAge server listening on http://{addr}");
+
+    let res = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+
+    if let Some(handle) = bg {
+        handle.stop().await;
+    }
+
+    res.map_err(|e| iceage_core::IceAgeError::Http(format!("server error: {e}")))?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("IceAge server received shutdown signal");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use iceage_cicd::alerts::{AlertCategory, AlertSeverity, NewAlert};
+    use std::process::Command as StdCommand;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    async fn spawn_test_server() -> (String, AppState, TempDir) {
+        let tmp = TempDir::new().unwrap();
+        let state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), state, tmp)
+    }
+
+    #[tokio::test]
+    async fn healthz_and_spa_embedding_and_404_api() {
+        let (base, _state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        let hz: serde_json::Value = client
+            .get(format!("{base}/api/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hz["status"], "ok");
+        assert_eq!(hz["version"], "0.1.0");
+        assert_eq!(hz["catalogs_count"], 2);
+        assert_eq!(hz["active_catalog"], "site-a");
+        assert!(hz["runtimes"]["wasm"].as_bool().unwrap());
+
+        // Root & SPA fallback return HTML 200
+        let root_resp = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        let ct = root_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(ct.contains("text/html"), "content-type={ct}");
+        let html = root_resp.text().await.unwrap();
+        assert!(html.contains("<html") || html.contains("<!doctype") || html.contains("<!DOCTYPE"));
+
+        let spa_resp = client.get(format!("{base}/prs/42")).send().await.unwrap();
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+
+        // Unknown /api/* route returns 404 JSON
+        let missing_api = client
+            .get(format!("{base}/api/does-not-exist"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_api.status(), StatusCode::NOT_FOUND);
+        let err_json: serde_json::Value = missing_api.json().await.unwrap();
+        assert_eq!(err_json["code"], "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn keys_guardrails_hooks_and_secret_redaction_routes() {
+        let (base, _state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // Generate key -> rotate -> revoke -> trust
+        let gen_resp = client
+            .post(format!("{base}/api/keys"))
+            .json(&serde_json::json!({
+                "action": "generate",
+                "label": "ci-prod",
+                "owner": "platform"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        let gen_key: serde_json::Value = gen_resp.json().await.unwrap();
+        let key_id = gen_key["key_id"].as_str().unwrap().to_string();
+        assert_eq!(gen_key["status"], "ACTIVE");
+        assert!(gen_key.get("private_key_hex").is_none());
+
+        let rot_key: serde_json::Value = client
+            .post(format!("{base}/api/keys/{key_id}/rotate"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rot_key["status"], "ACTIVE");
+        assert_ne!(rot_key["key_id"], key_id);
+
+        let rev_key: serde_json::Value = client
+            .post(format!("{base}/api/keys/{key_id}/revoke"))
+            .json(&serde_json::json!({ "reason": "rotated out" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rev_key["status"], "REVOKED");
+
+        let trust_resp = client
+            .post(format!("{base}/api/keys/{key_id}/trust"))
+            .json(&serde_json::json!({
+                "public_key_hex": gen_key["public_key_hex"],
+                "label": "historical-key",
+                "status": "HISTORICAL_VERIFY_ONLY"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trust_resp.status(), StatusCode::OK);
+        let trusted: serde_json::Value = trust_resp.json().await.unwrap();
+        assert_eq!(trusted["status"], "HISTORICAL_VERIFY_ONLY");
+
+        // Guardrails GET & PUT
+        let gr_list: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/guardrails"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gr_list.len(), 1);
+        assert_eq!(gr_list[0]["scope"], "global");
+
+        let updated_gr: serde_json::Value = client
+            .put(format!("{base}/api/guardrails"))
+            .json(&serde_json::json!({
+                "scope": "global",
+                "require_signed_bundle": true,
+                "require_active_signer": true,
+                "require_gates_pass": true,
+                "schema_change_policy": "block_breaking",
+                "max_row_delta_percent": 15.0,
+                "require_git_clean": true,
+                "max_branch_age_hours": 12,
+                "require_approvals": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_gr["schema_change_policy"], "block_breaking");
+        assert_eq!(updated_gr["require_approvals"], 1);
+
+        // Hooks CRUD
+        let created_hook: serde_json::Value = client
+            .post(format!("{base}/api/hooks"))
+            .json(&serde_json::json!({
+                "name": "pre-merge-lint",
+                "point": "pre-merge",
+                "scope": "global",
+                "kind": "exec",
+                "command_or_ref": "echo ok",
+                "critical": true,
+                "enabled": true,
+                "timeout_sec": 15
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let hook_id = created_hook["id"].as_str().unwrap().to_string();
+
+        let hooks: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/hooks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hooks.len(), 1);
+
+        let del_hook = client
+            .delete(format!("{base}/api/hooks/{hook_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_hook.status(), StatusCode::OK);
+
+        // Storage routes mask credentials
+        let route_resp: serde_json::Value = client
+            .post(format!("{base}/api/storage-routes"))
+            .json(&serde_json::json!({
+                "name": "aws-prod",
+                "scheme": "s3",
+                "prefix": "s3://prod-bucket/",
+                "provider": "aws_s3",
+                "config": { "region": "us-east-1" },
+                "credentials": { "access_key_id": "AKIA123", "secret_access_key": "topsecretvalue" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(route_resp["credentials_json"]["secret_access_key"], "***");
+
+        // Error redaction check: invalid catalog ID or error message containing secret
+        let bad_resp = client
+            .post(format!("{base}/api/catalogs/site-a/tables/bad;password=secret123/hold"))
+            .json(&serde_json::json!({ "hold": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_text = bad_resp.text().await.unwrap();
+        assert!(!bad_text.contains("secret123"), "secret leaked: {bad_text}");
+    }
+
+    #[tokio::test]
+    async fn alerts_webhooks_plugins_and_git_repos_routes() {
+        let (base, state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // Emit alert & ack/resolve
+        let alert = state
+            .alerts
+            .emit(NewAlert {
+                severity: AlertSeverity::Warning,
+                category: AlertCategory::Freshness,
+                catalog_id: Some("site-a".into()),
+                asset_fqn: Some("story.anomalies".into()),
+                title: "SLA delay".into(),
+                message: "Delay with Bearer secret_tok_999".into(),
+                details_json: serde_json::json!({}),
+            })
+            .unwrap();
+        assert!(!alert.message.contains("secret_tok_999"));
+
+        let acked: serde_json::Value = client
+            .post(format!("{base}/api/alerts/{}/ack", alert.id))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(acked["status"], "ACKED");
+
+        let resolved: serde_json::Value = client
+            .post(format!("{base}/api/alerts/{}/resolve", alert.id))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resolved["status"], "RESOLVED");
+
+        // Mock webhook target
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let mock_app = Router::new().route(
+            "/wh",
+            post(move |_body: Bytes| {
+                let h = hits_bg.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "ok")
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let wh: serde_json::Value = client
+            .post(format!("{base}/api/webhooks"))
+            .json(&serde_json::json!({
+                "name": "pager",
+                "url": format!("http://{wh_addr}/wh"),
+                "secret": "whsec_supersecret",
+                "events": ["*"],
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wh["secret"], "***");
+        let wh_id = wh["id"].as_str().unwrap().to_string();
+
+        let test_wh: serde_json::Value = client
+            .post(format!("{base}/api/webhooks/{wh_id}/test"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(test_wh["ok"], true);
+        assert_eq!(test_wh["http_status"], 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Plugins discover + toggle + execute (if dbt-iceage plugin dir is present)
+        let discovered: Vec<serde_json::Value> = client
+            .post(format!("{base}/api/plugins/discover"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(dbt) = discovered.iter().find(|p| p["id"] == "dbt-iceage") {
+            assert_eq!(dbt["enabled"], true);
+            let toggled: serde_json::Value = client
+                .post(format!("{base}/api/plugins/dbt-iceage/toggle"))
+                .json(&serde_json::json!({ "enabled": false }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(toggled["enabled"], false);
+            let reenabled: serde_json::Value = client
+                .post(format!("{base}/api/plugins/dbt-iceage/toggle"))
+                .json(&serde_json::json!({ "enabled": true }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(reenabled["enabled"], true);
+        }
+
+        // Local Git repo connect -> commits -> diff -> delete
+        let git_tmp = TempDir::new().unwrap();
+        let repo_dir = git_tmp.path();
+        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["init", "-b", "main"]).output().unwrap();
+        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["config", "user.name", "Test"]).output().unwrap();
+        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["config", "user.email", "test@iceage.dev"]).output().unwrap();
+        std::fs::write(repo_dir.join("q.sql"), b"SELECT 1").unwrap();
+        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["add", "."]).output().unwrap();
+        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["commit", "-m", "c1"]).output().unwrap();
+        std::fs::write(repo_dir.join("q.sql"), b"SELECT 2").unwrap();
+        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["add", "."]).output().unwrap();
+        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["commit", "-m", "c2"]).output().unwrap();
+
+        let repo_resp: serde_json::Value = client
+            .post(format!("{base}/api/git-repos"))
+            .json(&serde_json::json!({
+                "name": "local-repo",
+                "source_type": "local",
+                "location": repo_dir.to_string_lossy().to_string(),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let repo_id = repo_resp["id"].as_str().unwrap().to_string();
+
+        let commits: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/git-repos/{repo_id}/commits"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(commits.len(), 2);
+
+        let diff_res: serde_json::Value = client
+            .get(format!(
+                "{base}/api/git-repos/{repo_id}/diff?base={}&head={}",
+                commits[1]["sha"].as_str().unwrap(),
+                commits[0]["sha"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(diff_res["diff"].as_str().unwrap().contains("+SELECT 2"));
+
+        let del_repo = client
+            .delete(format!("{base}/api/git-repos/{repo_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_repo.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn workflows_integrations_health_migrations_prs_and_sail_not_configured() {
+        let (base, _state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // Seeded default workflow exists
+        let wfs: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/workflows"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(wfs.iter().any(|w| w["name"] == "iceage-data-ci"));
+        let wf_id = wfs[0]["id"].as_str().unwrap().to_string();
+
+        // Trigger manual workflow run
+        let run: serde_json::Value = client
+            .post(format!("{base}/api/workflows/{wf_id}/trigger"))
+            .json(&serde_json::json!({ "catalog_id": "site-a" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run["status"], "PASSED");
+        let run_id = run["id"].as_str().unwrap().to_string();
+
+        let run_detail: serde_json::Value = client
+            .get(format!("{base}/api/workflow-runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(run_detail["steps"].as_array().unwrap().len() >= 5);
+
+        // Integrations CRUD with source_uri -> uri_prefix normalization
+        let integ: serde_json::Value = client
+            .post(format!("{base}/api/integrations"))
+            .json(&serde_json::json!({
+                "name": "s3-orders",
+                "connector_type": "object_store",
+                "config": { "source_uri": "s3://warehouse/incoming/*.parquet", "format": "parquet" },
+                "target_catalog_id": "site-a",
+                "target_table": "raw.orders",
+                "write_mode": "append"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(integ["config"]["uri_prefix"], "s3://warehouse/incoming/");
+        assert_eq!(integ["config"]["glob"], "*.parquet");
+        let integ_id = integ["id"].as_str().unwrap().to_string();
+        let del_int = client
+            .delete(format!("{base}/api/integrations/{integ_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_int.status(), StatusCode::OK);
+
+        // Empty lists return valid JSON arrays/summaries
+        let health: serde_json::Value = client
+            .get(format!("{base}/api/asset-health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["overall_score"], 100);
+
+        let prs: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/prs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(prs.is_empty());
+
+        let migs: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/migrations"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(migs.is_empty());
+
+        // site-b has sail_remote == None -> SQL preview returns 422 SAIL_NOT_CONFIGURED
+        let sql_resp = client
+            .post(format!("{base}/api/catalogs/site-b/tables/iot.anomalies/sql"))
+            .json(&serde_json::json!({ "sql": "SELECT 1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sql_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let sql_err: serde_json::Value = sql_resp.json().await.unwrap();
+        assert_eq!(sql_err["code"], "SAIL_NOT_CONFIGURED");
+    }
+
+    #[tokio::test]
+    async fn asset_health_catalog_filter_hooks_point_filter_and_close_pr_reason() {
+        let (base, state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // Seed asset health in site-a and site-b
+        let now = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .insert_asset_health(&iceage_storage::db::AssetHealthRecord {
+                id: "h-a".into(),
+                catalog_id: "site-a".into(),
+                asset_fqn: "story.anomalies".into(),
+                asset_kind: "mv".into(),
+                score: 90,
+                freshness_score: 90,
+                quality_score: 90,
+                contract_score: 90,
+                maintenance_score: 90,
+                stale_branches_count: 0,
+                unsigned_writes_count: 0,
+                issues_json: serde_json::json!([]),
+                checked_at: now.clone(),
+            })
+            .unwrap();
+        state
+            .db
+            .insert_asset_health(&iceage_storage::db::AssetHealthRecord {
+                id: "h-b".into(),
+                catalog_id: "site-b".into(),
+                asset_fqn: "iot.anomalies".into(),
+                asset_kind: "mv".into(),
+                score: 50,
+                freshness_score: 50,
+                quality_score: 50,
+                contract_score: 50,
+                maintenance_score: 50,
+                stale_branches_count: 1,
+                unsigned_writes_count: 0,
+                issues_json: serde_json::json!([]),
+                checked_at: now.clone(),
+            })
+            .unwrap();
+
+        let site_b_health: serde_json::Value = client
+            .get(format!("{base}/api/asset-health?catalog=site-b"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(site_b_health["total_assets"], 1);
+        assert_eq!(site_b_health["overall_score"], 50);
+        assert_eq!(site_b_health["assets"][0]["asset_fqn"], "iot.anomalies");
+
+        // Hooks filter ?point=post-merge
+        for (name, point) in [("pre", "pre-merge"), ("post", "post-merge")] {
+            client
+                .post(format!("{base}/api/hooks"))
+                .json(&serde_json::json!({
+                    "name": name,
+                    "point": point,
+                    "scope": "global",
+                    "kind": "exec",
+                    "command_or_ref": "echo ok",
+                    "critical": true,
+                    "enabled": true,
+                    "timeout_sec": 10
+                }))
+                .send()
+                .await
+                .unwrap();
+        }
+        let post_hooks: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/hooks?point=post-merge"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(post_hooks.len(), 1);
+        assert_eq!(post_hooks[0]["name"], "post");
+
+        // Close PR with reject=true & reason
+        let pr_rec = iceage_storage::db::PullRequestRecord {
+            id: "pr-close-1".into(),
+            number: 99,
+            title: "Test PR".into(),
+            description: String::new(),
+            catalog_id: "site-a".into(),
+            author: "tester".into(),
+            status: "OPEN".into(),
+            branch_name: "pr_99".into(),
+            targets_json: serde_json::json!([]),
+            base_snapshots_json: serde_json::json!({}),
+            head_snapshots_json: serde_json::json!({}),
+            bundle_sha256: "abc".into(),
+            git_repo_id: None,
+            git_ref: None,
+            git_commit_sha: None,
+            diff_summary_json: serde_json::json!({}),
+            blast_radius_json: serde_json::json!({}),
+            approvals_json: serde_json::json!([]),
+            expires_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+            merged_at: None,
+        };
+        state.db.upsert_pull_request(&pr_rec).unwrap();
+
+        let closed: serde_json::Value = client
+            .post(format!("{base}/api/prs/pr-close-1/close"))
+            .json(&serde_json::json!({ "reject": true, "reason": "Superseded by v2" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(closed["status"], "REJECTED");
+        assert_eq!(closed["description"], "Superseded by v2");
+    }
+}

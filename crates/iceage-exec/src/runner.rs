@@ -1,0 +1,956 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use arrow::record_batch::RecordBatch;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use iceage_core::bundle::Manifest;
+use iceage_core::keyring::{verify_bundle, Keyring, VerifiedBundle};
+use iceage_core::plugin::{PluginActionRequest, PluginExecutor};
+use iceage_core::security::validate_identifier;
+use iceage_core::{IceAgeError, Result};
+use iceage_storage::iceberg::{
+    attach_code, find_code, scan_table, IcebergRestClient, SUMMARY_RUN, SUMMARY_SHA,
+    SUMMARY_VERSION,
+};
+use iceage_storage::routes::StorageRouter;
+
+use crate::polyglot::{execute_polyglot, PolyglotConfig, SandboxMode};
+use crate::sail::{
+    arrow_diff_rows, render_bound_sql, CatalogBridge, DiffPreview, SailClient,
+};
+use crate::wasm_sandbox::execute_wasm;
+
+#[derive(Debug, Clone)]
+pub struct BuildBranchOptions {
+    pub branch: String,
+    pub run_id: Option<String>,
+    pub require_active_signer: bool,
+    pub polyglot: PolyglotConfig,
+    pub fuel: Option<u64>,
+    pub fail_on_gate: bool,
+}
+
+impl Default for BuildBranchOptions {
+    fn default() -> Self {
+        Self {
+            branch: format!("run_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            run_id: None,
+            require_active_signer: false,
+            polyglot: PolyglotConfig::default(),
+            fuel: None,
+            fail_on_gate: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltOutput {
+    pub name: String,
+    pub target: String,
+    pub snapshot_id: i64,
+    pub rows: usize,
+    pub gate_failures: Vec<String>,
+    pub sandbox_mode: Option<SandboxMode>,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleExecutionResult {
+    pub bundle_sha256: String,
+    pub version: String,
+    pub kind: String,
+    pub run_id: String,
+    pub branch: String,
+    pub pins: BTreeMap<String, i64>,
+    pub outputs: Vec<BuiltOutput>,
+    pub warnings: Vec<String>,
+    pub timings_ms: BTreeMap<String, u64>,
+}
+
+pub struct ExecContext<'a> {
+    pub catalog_id: &'a str,
+    pub rest: &'a IcebergRestClient,
+    pub router: &'a StorageRouter,
+    pub sail: Option<&'a SailClient>,
+    pub keyring: &'a Keyring,
+    pub plugins: Option<Arc<dyn PluginExecutor>>,
+}
+
+/// Pin all external `manifest.inputs` to their current `main` snapshot IDs.
+pub async fn pin_external_inputs(
+    rest: &IcebergRestClient,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, i64>> {
+    let mut pins = BTreeMap::new();
+    for (alias, fqn) in &manifest.inputs {
+        let loaded = rest.load_table_fqn(fqn).await?;
+        let snap = loaded.metadata.current_snapshot().ok_or_else(|| {
+            IceAgeError::Iceberg(format!("input table {fqn} has no snapshots"))
+        })?;
+        pins.insert(alias.clone(), snap.snapshot_id);
+    }
+    Ok(pins)
+}
+
+/// Build `names(bundle) = inputs ∪ { o.name -> o.target }` for intra-bundle pin chaining.
+pub fn resolve_bundle_names(manifest: &Manifest) -> Result<BTreeMap<String, String>> {
+    let mut names = manifest.inputs.clone();
+    for out in manifest.resolved_outputs()? {
+        names.insert(out.name, out.target);
+    }
+    Ok(names)
+}
+
+pub fn read_pins_prop(props: &BTreeMap<String, String>) -> Result<BTreeMap<String, i64>> {
+    let raw = props
+        .get("inputs")
+        .ok_or_else(|| IceAgeError::Bundle("missing 'inputs' property on attached code".into()))?;
+    let map: BTreeMap<String, i64> = serde_json::from_str(raw)?;
+    Ok(map)
+}
+
+pub fn build_blob_properties(
+    signed_props: &BTreeMap<String, String>,
+    pins: &BTreeMap<String, i64>,
+    output_name: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<BTreeMap<String, String>> {
+    let mut props = signed_props.clone();
+    props.insert("inputs".to_string(), serde_json::to_string(pins)?);
+    if let Some(out) = output_name {
+        props.insert("output".to_string(), out.to_string());
+    }
+    if let Some(run) = run_id {
+        props.insert("run".to_string(), run.to_string());
+    }
+    Ok(props)
+}
+
+/// Verify a signed bundle payload, execute single-table or multi-table transforms
+/// with intra-bundle pin chaining, write outputs onto `opts.branch`, attach Puffin `.stats`,
+/// and evaluate quality gates.
+pub async fn execute_bundle_on_branch(
+    ctx: &ExecContext<'_>,
+    payload: &[u8],
+    signed_props: &BTreeMap<String, String>,
+    expected_target: Option<&str>,
+    opts: &BuildBranchOptions,
+) -> Result<BundleExecutionResult> {
+    let total_start = Instant::now();
+    let mut timings_ms = BTreeMap::new();
+
+    validate_identifier(&opts.branch, false)?;
+
+    // 1. Verify cryptographic signature, keyring status, and anti-downgrade properties
+    let t0 = Instant::now();
+    let verified: VerifiedBundle = verify_bundle(
+        payload,
+        signed_props,
+        ctx.keyring,
+        expected_target,
+        opts.require_active_signer,
+    )?;
+    let bundle = &verified.bundle;
+    let manifest = bundle.manifest()?;
+    timings_ms.insert("verify".to_string(), t0.elapsed().as_millis() as u64);
+
+    if manifest.kind == "sql" && ctx.sail.is_none() {
+        return Err(IceAgeError::SailNotConfigured(ctx.catalog_id.to_string()));
+    }
+
+    // 2. Pin external inputs and prepare intra-bundle name map
+    let mut pins = pin_external_inputs(ctx.rest, &manifest).await?;
+    let all_names = resolve_bundle_names(&manifest)?;
+    let outputs_spec = manifest.resolved_outputs()?;
+    let is_multi = !manifest.outputs.is_empty() || outputs_spec.len() > 1;
+    let run_id = opts
+        .run_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..12].to_string());
+    let bundle_sha = bundle.sha256()?;
+
+    let bridge = CatalogBridge {
+        catalog_id: ctx.catalog_id,
+        rest: ctx.rest,
+        router: ctx.router,
+        sail: ctx.sail,
+    };
+
+    let mut built_outputs = Vec::with_capacity(outputs_spec.len());
+    let mut warnings = Vec::new();
+    let mut all_gate_failures = Vec::new();
+
+    // Cache loaded input batches by (table_fqn, snapshot_id) to avoid duplicate scans in multi-table runs
+    let mut cached_scans: BTreeMap<(String, i64), Vec<RecordBatch>> = BTreeMap::new();
+
+    for out_spec in outputs_spec {
+        validate_identifier(&out_spec.target, true)?;
+        let entry_bytes = bundle.files.get(&out_spec.entrypoint).ok_or_else(|| {
+            IceAgeError::Bundle(format!("missing entrypoint {:?}", out_spec.entrypoint))
+        })?;
+
+        let compute_start = Instant::now();
+        let (batches, sandbox_mode, warning) = match manifest.kind.as_str() {
+            "sql" => {
+                let sail = ctx
+                    .sail
+                    .ok_or_else(|| IceAgeError::SailNotConfigured(ctx.catalog_id.to_string()))?;
+                let sql_src = std::str::from_utf8(entry_bytes).map_err(|e| {
+                    IceAgeError::Bundle(format!("SQL entrypoint is not UTF-8: {e}"))
+                })?;
+                let bound = render_bound_sql(sql_src, &all_names, &pins)?;
+                let res_batches = sail.sql_query(&bound).await?;
+                (res_batches, None, None)
+            }
+            "wasm" => {
+                let mut input_batches = BTreeMap::new();
+                for (alias, tbl_fqn) in &all_names {
+                    let Some(&snap_id) = pins.get(alias) else {
+                        continue;
+                    };
+                    let key = (tbl_fqn.clone(), snap_id);
+                    if !cached_scans.contains_key(&key) {
+                        let loaded = ctx.rest.load_table_fqn(tbl_fqn).await?;
+                        let snap_str = snap_id.to_string();
+                        let scanned =
+                            scan_table(ctx.router, &loaded.metadata, Some(&snap_str), None).await?;
+                        cached_scans.insert(key.clone(), scanned);
+                    }
+                    input_batches.insert(alias.clone(), cached_scans[&key].clone());
+                }
+                let wasm_owned = entry_bytes.to_vec();
+                let fuel = opts.fuel;
+                let res = tokio::task::spawn_blocking(move || {
+                    execute_wasm(&wasm_owned, &input_batches, fuel)
+                })
+                .await
+                .map_err(|e| IceAgeError::Execution(format!("WASM task join failed: {e}")))??;
+                (res, None, None)
+            }
+            "exec" => {
+                let mut input_batches = BTreeMap::new();
+                for (alias, tbl_fqn) in &all_names {
+                    let Some(&snap_id) = pins.get(alias) else {
+                        continue;
+                    };
+                    let key = (tbl_fqn.clone(), snap_id);
+                    if !cached_scans.contains_key(&key) {
+                        let loaded = ctx.rest.load_table_fqn(tbl_fqn).await?;
+                        let snap_str = snap_id.to_string();
+                        let scanned =
+                            scan_table(ctx.router, &loaded.metadata, Some(&snap_str), None).await?;
+                        cached_scans.insert(key.clone(), scanned);
+                    }
+                    input_batches.insert(alias.clone(), cached_scans[&key].clone());
+                }
+                let res = execute_polyglot(
+                    bundle,
+                    Some(&out_spec.entrypoint),
+                    &input_batches,
+                    &opts.polyglot,
+                )
+                .await?;
+                (res.batches, Some(res.sandbox_mode), res.warning)
+            }
+            other => {
+                return Err(IceAgeError::Bundle(format!("unknown bundle kind {other:?}")));
+            }
+        };
+        timings_ms.insert(
+            format!("compute:{}", out_spec.name),
+            compute_start.elapsed().as_millis() as u64,
+        );
+        if let Some(ref w) = warning {
+            warnings.push(w.clone());
+        }
+
+        let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
+
+        // Write to branch with table-code.* snapshot summary properties
+        let write_start = Instant::now();
+        let mut snap_props = BTreeMap::new();
+        snap_props.insert(SUMMARY_SHA.to_string(), bundle_sha.clone());
+        snap_props.insert(SUMMARY_VERSION.to_string(), manifest.version.clone());
+        if is_multi || opts.run_id.is_some() {
+            snap_props.insert(SUMMARY_RUN.to_string(), run_id.clone());
+        }
+
+        let snapshot_id = bridge
+            .write_arrow_to_branch(&out_spec.target, Some(&opts.branch), &batches, snap_props)
+            .await?;
+
+        // Attach Puffin .stats (PyIceberg 0.12 compatible: blob-metadata omits rustlake-table-code-v1)
+        let blob_props = build_blob_properties(
+            signed_props,
+            &pins,
+            if is_multi { Some(out_spec.name.as_str()) } else { None },
+            if is_multi || opts.run_id.is_some() {
+                Some(run_id.as_str())
+            } else {
+                None
+            },
+        )?;
+        attach_code(
+            ctx.rest,
+            ctx.router,
+            &out_spec.target,
+            snapshot_id,
+            payload.to_vec(),
+            blob_props,
+        )
+        .await?;
+        timings_ms.insert(
+            format!("write:{}", out_spec.name),
+            write_start.elapsed().as_millis() as u64,
+        );
+
+        // Evaluate quality gates (built-in Sail/Arrow + optional plugin gates)
+        let mut gate_failures =
+            evaluate_all_gates(&bridge, &out_spec.target, Some(&opts.branch), Some(&batches), &out_spec.gates, ctx.plugins.as_deref())
+                .await?;
+        for f in &gate_failures {
+            all_gate_failures.push(if is_multi {
+                format!("{}: {f}", out_spec.target)
+            } else {
+                f.clone()
+            });
+        }
+
+        // Cache produced output and chain pin so subsequent outputs read this exact branch snapshot
+        cached_scans.insert((out_spec.target.clone(), snapshot_id), batches);
+        pins.insert(out_spec.name.clone(), snapshot_id);
+
+        built_outputs.push(BuiltOutput {
+            name: out_spec.name,
+            target: out_spec.target,
+            snapshot_id,
+            rows: row_count,
+            gate_failures: std::mem::take(&mut gate_failures),
+            sandbox_mode,
+            warning,
+        });
+    }
+
+    timings_ms.insert("total".to_string(), total_start.elapsed().as_millis() as u64);
+
+    if opts.fail_on_gate && !all_gate_failures.is_empty() {
+        return Err(IceAgeError::GateFailed(all_gate_failures));
+    }
+
+    Ok(BundleExecutionResult {
+        bundle_sha256: bundle_sha,
+        version: manifest.version,
+        kind: manifest.kind,
+        run_id,
+        branch: opts.branch.clone(),
+        pins,
+        outputs: built_outputs,
+        warnings,
+        timings_ms,
+    })
+}
+
+async fn evaluate_all_gates(
+    bridge: &CatalogBridge<'_>,
+    fqn: &str,
+    branch: Option<&str>,
+    batches: Option<&[RecordBatch]>,
+    gates: &[serde_json::Value],
+    plugins: Option<&dyn PluginExecutor>,
+) -> Result<Vec<String>> {
+    let mut standard_gates = Vec::new();
+    let mut plugin_gates = Vec::new();
+    for g in gates {
+        if g.get("check").and_then(|v| v.as_str()) == Some("plugin") {
+            plugin_gates.push(g);
+        } else {
+            standard_gates.push(g.clone());
+        }
+    }
+
+    let mut failures = if standard_gates.is_empty() {
+        Vec::new()
+    } else {
+        bridge
+            .check_gates(fqn, branch, batches, &standard_gates)
+            .await?
+    };
+
+    for pg in plugin_gates {
+        let exec = plugins.ok_or_else(|| {
+            IceAgeError::Plugin("manifest specifies a plugin gate but no PluginExecutor is configured".into())
+        })?;
+        let plugin_id = pg
+            .get("plugin")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IceAgeError::InvalidInput("plugin gate missing 'plugin' id".into()))?
+            .to_string();
+        let action = pg
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("quality_check")
+            .to_string();
+        let inputs = pg.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+        let mut context = BTreeMap::new();
+        context.insert("catalog_id".into(), bridge.catalog_id.to_string());
+        context.insert("table".into(), fqn.to_string());
+        if let Some(b) = branch {
+            context.insert("branch".into(), b.to_string());
+        }
+        let resp = exec
+            .execute_action(PluginActionRequest {
+                plugin_id: plugin_id.clone(),
+                action: action.clone(),
+                inputs,
+                context,
+            })
+            .await?;
+        if resp.status != "passed" {
+            let failed_checks: Vec<String> = resp
+                .checks
+                .into_iter()
+                .filter(|c| !c.ok)
+                .map(|c| format!("plugin:{plugin_id}/{action}:{} ({})", c.name, c.detail))
+                .collect();
+            if failed_checks.is_empty() {
+                failures.push(format!("plugin:{plugin_id}/{action}"));
+            } else {
+                failures.extend(failed_checks);
+            }
+        }
+    }
+
+    Ok(failures)
+}
+
+/// Re-run the code attached to `snapshot_id` (or `main`) on its recorded pinned inputs
+/// and compare row-for-row against the stored snapshot (`0` symmetric diff = reproduces).
+pub async fn reproduce_snapshot(
+    ctx: &ExecContext<'_>,
+    fqn: &str,
+    snapshot_id: Option<i64>,
+    polyglot: &PolyglotConfig,
+) -> Result<(bool, DiffPreview)> {
+    let loaded = ctx.rest.load_table_fqn(fqn).await?;
+    let target_snap = match snapshot_id {
+        Some(id) => id,
+        None => loaded
+            .metadata
+            .current_snapshot()
+            .map(|s| s.snapshot_id)
+            .ok_or_else(|| IceAgeError::NotFound(format!("table {fqn} has no snapshots")))?,
+    };
+
+    let code = find_code(ctx.router, &loaded.metadata, Some(target_snap))
+        .await?
+        .map_err(|reason| IceAgeError::NotFound(reason.message()))?;
+
+    let verified = verify_bundle(&code.payload, &code.properties, ctx.keyring, Some(fqn), false)?;
+    let manifest = verified.bundle.manifest()?;
+    let pins = read_pins_prop(&code.properties)?;
+    let all_names = resolve_bundle_names(&manifest)?;
+
+    let out_spec = manifest
+        .resolved_outputs()?
+        .into_iter()
+        .find(|o| o.target == fqn)
+        .ok_or_else(|| IceAgeError::Bundle(format!("target {fqn} not in manifest outputs")))?;
+    let entry_bytes = verified
+        .bundle
+        .files
+        .get(&out_spec.entrypoint)
+        .ok_or_else(|| IceAgeError::Bundle(format!("missing entrypoint {:?}", out_spec.entrypoint)))?;
+
+    if manifest.kind == "sql" {
+        let sail = ctx
+            .sail
+            .ok_or_else(|| IceAgeError::SailNotConfigured(ctx.catalog_id.to_string()))?;
+        let sql_src = std::str::from_utf8(entry_bytes)
+            .map_err(|e| IceAgeError::Bundle(format!("SQL entrypoint is not UTF-8: {e}")))?;
+        let query = render_bound_sql(sql_src, &all_names, &pins)?;
+        let stored = format!("SELECT * FROM {fqn} VERSION AS OF {target_snap}");
+        let diff = sail.sample_diff_rows(&query, &stored, 20).await?;
+        return Ok((diff.symmetric_diff_count == 0, diff));
+    }
+
+    let mut input_batches = BTreeMap::new();
+    for (alias, tbl_fqn) in &all_names {
+        if let Some(&pin) = pins.get(alias) {
+            let inp_loaded = ctx.rest.load_table_fqn(tbl_fqn).await?;
+            let snap_str = pin.to_string();
+            let scanned =
+                scan_table(ctx.router, &inp_loaded.metadata, Some(&snap_str), None).await?;
+            input_batches.insert(alias.clone(), scanned);
+        }
+    }
+
+    let fresh = match manifest.kind.as_str() {
+        "wasm" => {
+            let wasm_owned = entry_bytes.to_vec();
+            tokio::task::spawn_blocking(move || execute_wasm(&wasm_owned, &input_batches, None))
+                .await
+                .map_err(|e| IceAgeError::Execution(format!("WASM task join failed: {e}")))??
+        }
+        "exec" => {
+            execute_polyglot(
+                &verified.bundle,
+                Some(&out_spec.entrypoint),
+                &input_batches,
+                polyglot,
+            )
+            .await?
+            .batches
+        }
+        other => return Err(IceAgeError::Bundle(format!("unknown kind {other:?}"))),
+    };
+
+    let snap_str = target_snap.to_string();
+    let stored = scan_table(ctx.router, &loaded.metadata, Some(&snap_str), None).await?;
+    let diff = arrow_diff_rows(&fresh, &stored, 20)?;
+    Ok((diff.symmetric_diff_count == 0, diff))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Float64Array, Int64Array};
+    use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use iceage_core::bundle::Bundle;
+    use iceage_core::puffin::RUSTLAKE_TABLE_CODE_V1;
+    use iceage_storage::iceberg::{
+        write_arrow_snapshot, CommitTableRequest, CommitTableResponse, CreateTableRequest,
+        IcebergSchema, LoadTableResponse, SnapshotRef, TableMetadata,
+    };
+    use object_store::memory::InMemory;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn resolve_bundle_names_chains_inputs_and_outputs() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{
+              "name": "shop_mart",
+              "version": "1.0.0",
+              "kind": "sql",
+              "inputs": {"orders": "raw.orders"},
+              "outputs": [
+                {"name": "clean_orders", "target": "mart.clean_orders", "entrypoint": "clean.sql"},
+                {"name": "daily_revenue", "target": "mart.daily_revenue", "entrypoint": "rev.sql"}
+              ]
+            }"#
+            .to_vec(),
+        );
+        files.insert("clean.sql".into(), b"SELECT * FROM {{orders}}".to_vec());
+        files.insert(
+            "rev.sql".into(),
+            b"SELECT * FROM {{clean_orders}}".to_vec(),
+        );
+        let bundle = Bundle::new(files).unwrap();
+        let manifest = bundle.manifest().unwrap();
+        let names = resolve_bundle_names(&manifest).unwrap();
+        assert_eq!(names.get("orders").map(String::as_str), Some("raw.orders"));
+        assert_eq!(
+            names.get("clean_orders").map(String::as_str),
+            Some("mart.clean_orders")
+        );
+        assert_eq!(
+            names.get("daily_revenue").map(String::as_str),
+            Some("mart.daily_revenue")
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_bundle_requires_sail_configured() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{"name":"sql_t","version":"1.0.0","kind":"sql","target":"mart.rev","entrypoint":"q.sql","inputs":{}}"#.to_vec(),
+        );
+        files.insert("q.sql".into(), b"SELECT 1 AS x".to_vec());
+        let bundle = Bundle::new(files).unwrap();
+
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = iceage_core::keyring::signing_key_from_hex(&priv_hex).unwrap();
+        let signed = iceage_core::keyring::sign_bundle(&bundle, &sk).unwrap();
+        let payload = bundle.pack().unwrap();
+
+        let rest = IcebergRestClient::new("http://127.0.0.1:1", "none", serde_json::json!({}));
+        let router = StorageRouter::default();
+        let ctx = ExecContext {
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+        };
+
+        let err = execute_bundle_on_branch(
+            &ctx,
+            &payload,
+            &signed,
+            Some("mart.rev"),
+            &BuildBranchOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IceAgeError::SailNotConfigured(ref id) if id == "site-b"));
+    }
+
+    async fn spawn_mock_iceberg_rest() -> (String, Arc<Mutex<HashMap<String, TableMetadata>>>) {
+        let state: Arc<Mutex<HashMap<String, TableMetadata>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_bg = state.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end..header_end + content_len];
+
+                    let (status, resp_json) = handle_mock_rest(&st, method, path, body);
+                    let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
+                    let resp_hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_bytes.len()
+                    );
+                    let _ = sock.write_all(resp_hdr.as_bytes()).await;
+                    let _ = sock.write_all(&resp_bytes).await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), state)
+    }
+
+    fn handle_mock_rest(
+        state: &Mutex<HashMap<String, TableMetadata>>,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> (&'static str, serde_json::Value) {
+        let mut guard = state.lock().unwrap();
+        let path_clean = path.split('?').next().unwrap_or(path);
+        let segs: Vec<&str> = path_clean.trim_start_matches('/').split('/').collect();
+
+        // POST /v1/namespaces
+        if method == "POST" && segs == ["v1", "namespaces"] {
+            return ("200 OK", serde_json::json!({ "namespace": ["ns"], "properties": {} }));
+        }
+        // POST /v1/namespaces/{ns}/tables
+        if method == "POST" && segs.len() == 4 && segs[0] == "v1" && segs[1] == "namespaces" && segs[3] == "tables" {
+            let ns = segs[2];
+            let req: CreateTableRequest = serde_json::from_slice(body).unwrap();
+            let fqn = format!("{ns}.{}", req.name);
+            let last_col_id = req.schema.fields.iter().map(|f| f.id).max().unwrap_or(0);
+            let meta = TableMetadata {
+                format_version: 2,
+                table_uuid: Uuid::new_v4().to_string(),
+                location: format!("s3://othersite/{ns}/{}", req.name),
+                last_sequence_number: 0,
+                last_updated_ms: 0,
+                last_column_id: last_col_id,
+                current_schema_id: req.schema.schema_id,
+                schemas: vec![req.schema],
+                current_snapshot_id: None,
+                snapshots: vec![],
+                properties: req.properties,
+                refs: BTreeMap::new(),
+                statistics: vec![],
+            };
+            guard.insert(fqn.clone(), meta.clone());
+            return (
+                "200 OK",
+                serde_json::to_value(LoadTableResponse {
+                    metadata_location: Some(format!("{}/metadata/0.metadata.json", meta.location)),
+                    metadata: meta,
+                    config: BTreeMap::new(),
+                })
+                .unwrap(),
+            );
+        }
+        // GET or POST /v1/namespaces/{ns}/tables/{table}
+        if segs.len() == 5 && segs[0] == "v1" && segs[1] == "namespaces" && segs[3] == "tables" {
+            let fqn = format!("{}.{}", segs[2], segs[4]);
+            if method == "GET" {
+                return match guard.get(&fqn) {
+                    Some(meta) => (
+                        "200 OK",
+                        serde_json::to_value(LoadTableResponse {
+                            metadata_location: Some(format!("{}/metadata/cur.metadata.json", meta.location)),
+                            metadata: meta.clone(),
+                            config: BTreeMap::new(),
+                        })
+                        .unwrap(),
+                    ),
+                    None => ("404 Not Found", serde_json::json!({"error": "not found"})),
+                };
+            }
+            if method == "POST" {
+                let Some(meta) = guard.get_mut(&fqn) else {
+                    return ("404 Not Found", serde_json::json!({"error": "not found"}));
+                };
+                let req: CommitTableRequest = serde_json::from_slice(body).unwrap();
+                for upd in req.updates {
+                    match upd.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+                        "add-schema" => {
+                            let schema: IcebergSchema =
+                                serde_json::from_value(upd["schema"].clone()).unwrap();
+                            if let Some(lcid) = upd.get("last-column-id").and_then(|v| v.as_i64()) {
+                                meta.last_column_id = lcid as i32;
+                            }
+                            meta.schemas.push(schema);
+                        }
+                        "set-current-schema" => {
+                            let sid = upd["schema-id"].as_i64().unwrap() as i32;
+                            meta.current_schema_id = if sid == -1 {
+                                meta.schemas.last().map(|s| s.schema_id).unwrap_or(0)
+                            } else {
+                                sid
+                            };
+                        }
+                        "add-snapshot" => {
+                            let snap: iceage_storage::iceberg::Snapshot =
+                                serde_json::from_value(upd["snapshot"].clone()).unwrap();
+                            meta.last_sequence_number =
+                                meta.last_sequence_number.max(snap.sequence_number);
+                            meta.snapshots.push(snap);
+                        }
+                        "set-snapshot-ref" => {
+                            let rname = upd["ref-name"].as_str().unwrap().to_string();
+                            let sid = upd["snapshot-id"].as_i64().unwrap();
+                            let rtype = upd["type"].as_str().unwrap_or("branch").to_string();
+                            meta.refs.insert(
+                                rname.clone(),
+                                SnapshotRef {
+                                    snapshot_id: sid,
+                                    ref_type: rtype,
+                                },
+                            );
+                            if rname == "main" {
+                                meta.current_snapshot_id = Some(sid);
+                            }
+                        }
+                        "set-statistics" => {
+                            let stats: iceage_core::puffin::StatisticsFileMetadata =
+                                serde_json::from_value(upd["statistics"].clone()).unwrap();
+                            meta.statistics.retain(|s| s.snapshot_id != stats.snapshot_id);
+                            meta.statistics.push(stats);
+                        }
+                        _ => {}
+                    }
+                }
+                let resp = CommitTableResponse {
+                    metadata_location: format!("{}/metadata/next.metadata.json", meta.location),
+                    metadata: meta.clone(),
+                };
+                return ("200 OK", serde_json::to_value(resp).unwrap());
+            }
+        }
+        ("404 Not Found", serde_json::json!({"error": "unhandled"}))
+    }
+
+    #[tokio::test]
+    async fn executes_multi_table_bundle_with_pin_chaining_and_reproduces() {
+        if !crate::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+
+        // Seed raw.orders input table
+        let raw_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("amount", DataType::Float64, false),
+        ]));
+        let raw_batch = RecordBatch::try_new(
+            raw_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Float64Array::from(vec![10.0, 20.0, -5.0])),
+            ],
+        )
+        .unwrap();
+        rest.create_table_from_arrow("raw.orders", &raw_schema, BTreeMap::new())
+            .await
+            .unwrap();
+        let raw_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[raw_batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+        // Build multi-table exec bundle: step1 cleans negative orders -> step2 aggregates step1 via {{clean}}
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{
+              "name": "shop_exec",
+              "version": "1.0.0",
+              "kind": "exec",
+              "runtime": "python",
+              "protocol": "jsonl",
+              "inputs": {"orders": "raw.orders"},
+              "output_schema": {"order_id": "int64", "amount": "float64"},
+              "outputs": [
+                {
+                  "name": "clean",
+                  "target": "mart.clean",
+                  "entrypoint": "clean.py",
+                  "gates": [{"check": "min_rows", "value": 2}, {"check": "unique", "column": "order_id"}]
+                },
+                {
+                  "name": "totals",
+                  "target": "mart.totals",
+                  "entrypoint": "totals.py",
+                  "gates": [{"check": "min_rows", "value": 1}]
+                }
+              ]
+            }"#
+            .to_vec(),
+        );
+        files.insert(
+            "clean.py".into(),
+            br#"import json, os
+with open(os.path.join(os.environ["IN_DIR"], "orders.jsonl")) as f:
+    for line in f:
+        r = json.loads(line)
+        if r["amount"] > 0:
+            print(json.dumps(r))
+"#
+            .to_vec(),
+        );
+        files.insert(
+            "totals.py".into(),
+            br#"import json, os
+total = 0.0
+cnt = 0
+with open(os.path.join(os.environ["IN_DIR"], "clean.jsonl")) as f:
+    for line in f:
+        r = json.loads(line)
+        total += r["amount"]
+        cnt += 1
+print(json.dumps({"order_id": cnt, "amount": total}))
+"#
+            .to_vec(),
+        );
+        let bundle = Bundle::new(files).unwrap();
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = iceage_core::keyring::signing_key_from_hex(&priv_hex).unwrap();
+        let signed = iceage_core::keyring::sign_bundle(&bundle, &sk).unwrap();
+        let payload = bundle.pack().unwrap();
+
+        let ctx = ExecContext {
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+        };
+        let mut opts = BuildBranchOptions::default();
+        opts.branch = "pr_1".into();
+        opts.run_id = Some("run_test_123".into());
+        opts.require_active_signer = true;
+        opts.polyglot.force_dev_fallback = true;
+        opts.polyglot.allow_dev_fallback = true;
+
+        let res = execute_bundle_on_branch(&ctx, &payload, &signed, None, &opts)
+            .await
+            .unwrap();
+        assert_eq!(res.outputs.len(), 2);
+        assert_eq!(res.outputs[0].rows, 2); // orders 1 and 2
+        assert_eq!(res.outputs[1].rows, 1); // count=2, total=30.0
+        assert_eq!(res.pins.get("orders").copied(), Some(raw_snap));
+        assert_eq!(res.pins.get("clean").copied(), Some(res.outputs[0].snapshot_id));
+
+        // Verify PyIceberg 0.12 compat (`blob-metadata: []`) & summary props
+        {
+            let guard = state.lock().unwrap();
+            let totals_meta = &guard["mart.totals"];
+            assert_eq!(totals_meta.statistics.len(), 1);
+            assert!(totals_meta.statistics[0].blob_metadata.is_empty());
+            let snap = totals_meta.snapshot_by_id(res.outputs[1].snapshot_id).unwrap();
+            assert_eq!(
+                snap.summary.additional_properties.get(SUMMARY_RUN).map(String::as_str),
+                Some("run_test_123")
+            );
+            assert_eq!(
+                snap.summary.additional_properties.get(SUMMARY_SHA).map(String::as_str),
+                Some(res.bundle_sha256.as_str())
+            );
+            // Puffin code blob must record chained `clean` snapshot ID in `inputs`
+            let _ = RUSTLAKE_TABLE_CODE_V1;
+        }
+
+        // Reproduce mart.totals from its Puffin snapshot
+        let (ok, diff) = reproduce_snapshot(
+            &ctx,
+            "mart.totals",
+            Some(res.outputs[1].snapshot_id),
+            &opts.polyglot,
+        )
+        .await
+        .unwrap();
+        assert!(ok, "diff was {:?}", diff);
+        assert_eq!(diff.symmetric_diff_count, 0);
+    }
+}

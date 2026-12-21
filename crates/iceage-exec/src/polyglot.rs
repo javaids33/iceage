@@ -1,0 +1,978 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::{
+    ArrayBuilder, BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder,
+    Int32Builder, Int64Builder, LargeStringBuilder, StringBuilder, TimestampMicrosecondBuilder,
+};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::record_batch::RecordBatch;
+use chrono::{DateTime, NaiveDate};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use iceage_core::bundle::Bundle;
+use iceage_core::security::{redact_secrets, safe_join_within, validate_alias};
+use iceage_core::{IceAgeError, Result};
+
+use crate::sail::{batches_to_json_rows, decode_arrow_ipc_stream, encode_arrow_ipc_stream};
+use crate::wasm_sandbox::normalize_large_strings;
+
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    ContainerIsolated,
+    DevFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeAvailability {
+    pub sql: bool,
+    pub wasm: bool,
+    pub python: bool,
+    pub node: bool,
+    pub bash: bool,
+    pub docker_sandbox: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PolyglotConfig {
+    pub docker_command: String,
+    pub python_image: String,
+    pub node_image: String,
+    pub bash_image: String,
+    pub shared_tmp_dir: Option<PathBuf>,
+    pub allow_dev_fallback: bool,
+    pub force_dev_fallback: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for PolyglotConfig {
+    fn default() -> Self {
+        Self::from_env(false)
+    }
+}
+
+impl PolyglotConfig {
+    pub fn from_env(allow_dev_fallback_arg: bool) -> Self {
+        let sandbox_env = std::env::var("ICEAGE_POLYGLOT_SANDBOX")
+            .or_else(|_| std::env::var("ICEAGE_POLYGLOT_FALLBACK"))
+            .unwrap_or_default()
+            .to_lowercase();
+        let force_dev = sandbox_env == "dev_fallback" || sandbox_env == "dev";
+        let shared_tmp_dir = std::env::var("ICEAGE_SHARED_TMP_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        Self {
+            docker_command: "docker".to_string(),
+            python_image: std::env::var("ICEAGE_PYTHON_IMAGE")
+                .unwrap_or_else(|_| "python:3.12-slim".to_string()),
+            node_image: std::env::var("ICEAGE_NODE_IMAGE")
+                .unwrap_or_else(|_| "node:20-slim".to_string()),
+            bash_image: std::env::var("ICEAGE_BASH_IMAGE")
+                .unwrap_or_else(|_| "debian:bookworm-slim".to_string()),
+            shared_tmp_dir,
+            allow_dev_fallback: allow_dev_fallback_arg || force_dev,
+            force_dev_fallback: force_dev,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PolyglotResult {
+    pub batches: Vec<RecordBatch>,
+    pub sandbox_mode: SandboxMode,
+    pub warning: Option<String>,
+    pub stderr_tail: String,
+}
+
+pub async fn docker_available_with(docker_cmd: &str) -> bool {
+    let mut cmd = Command::new(docker_cmd);
+    cmd.arg("info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), cmd.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+pub async fn docker_available() -> bool {
+    docker_available_with("docker").await
+}
+
+pub async fn available_runtimes() -> RuntimeAvailability {
+    RuntimeAvailability {
+        sql: true,
+        wasm: true,
+        python: find_host_binary(&["python", "python3"]).is_some(),
+        node: find_host_binary(&["node"]).is_some(),
+        bash: find_host_binary(&["bash"]).is_some(),
+        docker_sandbox: docker_available().await,
+    }
+}
+
+fn find_host_binary(candidates: &[&str]) -> Option<String> {
+    for c in candidates {
+        if which_exists(c) {
+            return Some((*c).to_string());
+        }
+    }
+    None
+}
+
+fn which_exists(bin: &str) -> bool {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join(bin);
+            if p.is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                for ext in [".exe", ".cmd", ".bat"] {
+                    let pe = dir.join(format!("{bin}{ext}"));
+                    if pe.is_file() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Execute a `kind == "exec"` polyglot bundle (`python`, `node`, or `bash`)
+/// using either container isolation (`docker run --network=none --read-only --cap-drop=ALL ...`)
+/// or an explicitly enabled/flagged `DevFallback` host subprocess.
+pub async fn execute_polyglot(
+    bundle: &Bundle,
+    entrypoint_override: Option<&str>,
+    inputs: &BTreeMap<String, Vec<RecordBatch>>,
+    config: &PolyglotConfig,
+) -> Result<PolyglotResult> {
+    let manifest = bundle.manifest()?;
+    if manifest.kind != "exec" {
+        return Err(IceAgeError::InvalidInput(format!(
+            "polyglot runner only handles kind=='exec', got {:?}",
+            manifest.kind
+        )));
+    }
+    let runtime = manifest.runtime.as_deref().ok_or_else(|| {
+        IceAgeError::Bundle("exec manifest missing 'runtime' (python|node|bash)".into())
+    })?;
+    if !matches!(runtime, "python" | "node" | "bash") {
+        return Err(IceAgeError::Bundle(format!(
+            "unsupported exec runtime {runtime:?}"
+        )));
+    }
+    let protocol = manifest.protocol.as_str();
+    if !matches!(protocol, "arrow" | "jsonl" | "tsv") {
+        return Err(IceAgeError::Bundle(format!(
+            "unsupported exec protocol {protocol:?}"
+        )));
+    }
+    let entry_name = entrypoint_override
+        .or(manifest.entrypoint.as_deref())
+        .ok_or_else(|| IceAgeError::Bundle("exec manifest missing 'entrypoint'".into()))?;
+
+    let temp_root = if let Some(shared) = &config.shared_tmp_dir {
+        std::fs::create_dir_all(shared)?;
+        tempfile::Builder::new()
+            .prefix("iceage_exec_")
+            .tempdir_in(shared)?
+    } else {
+        tempfile::Builder::new().prefix("iceage_exec_").tempdir()?
+    };
+
+    let in_dir = temp_root.path().join("in");
+    let code_dir = temp_root.path().join("code");
+    std::fs::create_dir_all(&in_dir)?;
+    std::fs::create_dir_all(&code_dir)?;
+
+    for (name, bytes) in &bundle.files {
+        let dest = safe_join_within(&code_dir, name)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, bytes)?;
+    }
+    let entry_path = safe_join_within(&code_dir, entry_name)?;
+    if !entry_path.is_file() {
+        return Err(IceAgeError::Bundle(format!(
+            "entrypoint {entry_name:?} not found in bundle"
+        )));
+    }
+
+    for (alias, batches) in inputs {
+        validate_alias(alias)?;
+        write_input(&in_dir, alias, batches, protocol)?;
+    }
+
+    let use_container = if config.force_dev_fallback {
+        false
+    } else {
+        docker_available_with(&config.docker_command).await
+    };
+
+    let (sandbox_mode, warning, stdout, stderr) = if use_container {
+        let (out, err) = run_in_container(
+            runtime,
+            entry_name,
+            &in_dir,
+            &code_dir,
+            config,
+        )
+        .await?;
+        (SandboxMode::ContainerIsolated, None, out, err)
+    } else {
+        if !config.allow_dev_fallback {
+            return Err(IceAgeError::SandboxUnavailable(
+                "Docker sandbox is unavailable and allow_dev_fallback is false (set ICEAGE_POLYGLOT_SANDBOX=dev_fallback or enable dev fallback explicitly)".into(),
+            ));
+        }
+        let warn = "Unisolated dev fallback — enable Docker socket for --network=none --read-only --cap-drop=ALL".to_string();
+        tracing::warn!(runtime = runtime, "{warn}");
+        let (out, err) = run_dev_fallback(
+            runtime,
+            &entry_path,
+            &in_dir,
+            &code_dir,
+            config.timeout_secs,
+        )
+        .await?;
+        (SandboxMode::DevFallback, Some(warn), out, err)
+    };
+
+    let stderr_tail = tail_redacted(&stderr, 500);
+    let schema = parse_output_schema(&manifest.output_schema)?;
+    let batches = parse_output(&stdout, protocol, schema.as_ref())?;
+
+    Ok(PolyglotResult {
+        batches,
+        sandbox_mode,
+        warning,
+        stderr_tail,
+    })
+}
+
+async fn run_in_container(
+    runtime: &str,
+    entry_name: &str,
+    in_dir: &Path,
+    code_dir: &Path,
+    config: &PolyglotConfig,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (image, bin_args): (&str, Vec<&str>) = match runtime {
+        "python" => (&config.python_image, vec!["python", "-I"]),
+        "node" => (&config.node_image, vec!["node"]),
+        "bash" => (&config.bash_image, vec!["bash"]),
+        other => {
+            return Err(IceAgeError::Bundle(format!(
+                "unsupported exec runtime {other:?}"
+            )))
+        }
+    };
+
+    let in_mount = format!("{}:/in:ro", in_dir.display());
+    let code_mount = format!("{}:/code:ro", code_dir.display());
+    let entry_in_container = format!("/code/{}", entry_name.trim_start_matches('/'));
+
+    let mut cmd = Command::new(&config.docker_command);
+    cmd.args([
+        "run",
+        "--rm",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--memory=512m",
+        "--cpus=1",
+        "--pids-limit=64",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
+        "-v",
+        &in_mount,
+        "-v",
+        &code_mount,
+        "-e",
+        "IN_DIR=/in",
+        "-w",
+        "/code",
+        image,
+    ]);
+    cmd.args(bin_args);
+    cmd.arg(&entry_in_container);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    run_child_with_timeout(cmd, config.timeout_secs, runtime).await
+}
+
+async fn run_dev_fallback(
+    runtime: &str,
+    entry_path: &Path,
+    in_dir: &Path,
+    code_dir: &Path,
+    timeout_secs: u64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (program, args): (String, Vec<&str>) = match runtime {
+        "python" => {
+            let py = find_host_binary(&["python", "python3"]).ok_or_else(|| {
+                IceAgeError::SandboxUnavailable("python runtime is not installed on host".into())
+            })?;
+            (py, vec!["-I"])
+        }
+        "node" => {
+            let node = find_host_binary(&["node"]).ok_or_else(|| {
+                IceAgeError::SandboxUnavailable("node runtime is not installed on host".into())
+            })?;
+            (node, vec![])
+        }
+        "bash" => {
+            let bash = find_host_binary(&["bash"]).ok_or_else(|| {
+                IceAgeError::SandboxUnavailable("bash runtime is not installed on host".into())
+            })?;
+            (bash, vec![])
+        }
+        other => {
+            return Err(IceAgeError::Bundle(format!(
+                "unsupported exec runtime {other:?}"
+            )))
+        }
+    };
+
+    let mut cmd = Command::new(&program);
+    cmd.args(args);
+    cmd.arg(entry_path);
+    cmd.current_dir(code_dir);
+    cmd.env_clear();
+    cmd.env("IN_DIR", in_dir);
+    cmd.env(
+        "PATH",
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+    );
+    cmd.env("LANG", "C.UTF-8");
+    cmd.env("LC_ALL", "C.UTF-8");
+    cmd.env("PYTHONNOUSERSITE", "1");
+    #[cfg(windows)]
+    if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", sysroot);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    run_child_with_timeout(cmd, timeout_secs, runtime).await
+}
+
+async fn run_child_with_timeout(
+    mut cmd: Command,
+    timeout_secs: u64,
+    runtime: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    cmd.kill_on_drop(true);
+    let child = cmd.spawn().map_err(|e| {
+        IceAgeError::Execution(format!("failed to spawn {runtime} process: {e}"))
+    })?;
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| {
+            IceAgeError::TransformFailed(format!("{runtime} timed out after {timeout_secs}s"))
+        })?
+        .map_err(|e| IceAgeError::Execution(format!("{runtime} wait failed: {e}")))?;
+
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        let tail = tail_redacted(&output.stderr, 500);
+        return Err(IceAgeError::TransformFailed(format!(
+            "{runtime} exit code {code}: {tail}"
+        )));
+    }
+    if output.stdout.len() > MAX_OUTPUT_BYTES {
+        return Err(IceAgeError::TransformFailed(format!(
+            "{runtime} stdout exceeds {MAX_OUTPUT_BYTES} byte cap"
+        )));
+    }
+    Ok((output.stdout, output.stderr))
+}
+
+fn tail_redacted(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(max_chars)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    redact_secrets(tail.trim())
+}
+
+fn write_input(
+    in_dir: &Path,
+    alias: &str,
+    batches: &[RecordBatch],
+    protocol: &str,
+) -> Result<()> {
+    let path = match protocol {
+        "arrow" => {
+            let p = in_dir.join(format!("{alias}.arrow"));
+            let normalized: Vec<RecordBatch> = batches
+                .iter()
+                .map(normalize_large_strings)
+                .collect::<Result<Vec<_>>>()?;
+            if normalized.is_empty() {
+                return Err(IceAgeError::Execution(format!(
+                    "input {alias:?} has no schema for Arrow IPC output"
+                )));
+            }
+            let bytes = encode_arrow_ipc_stream(&normalized)?;
+            std::fs::write(&p, bytes)?;
+            p
+        }
+        "jsonl" => {
+            let p = in_dir.join(format!("{alias}.jsonl"));
+            let mut out = String::new();
+            for b in batches {
+                let rows = batches_to_json_rows(std::slice::from_ref(b), b.num_rows());
+                for row in rows {
+                    out.push_str(&serde_json::to_string(&row)?);
+                    out.push('\n');
+                }
+            }
+            std::fs::write(&p, out.as_bytes())?;
+            p
+        }
+        "tsv" => {
+            let p = in_dir.join(format!("{alias}.tsv"));
+            let mut out = String::new();
+            if let Some(first) = batches.first() {
+                let first_schema = first.schema();
+                let cols: Vec<&str> = first_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect();
+                out.push_str(&cols.join("\t"));
+                out.push('\n');
+                for b in batches {
+                    let rows = batches_to_json_rows(std::slice::from_ref(b), b.num_rows());
+                    for row in rows {
+                        let line: Vec<String> = cols
+                            .iter()
+                            .map(|c| match row.get(*c) {
+                                None | Some(serde_json::Value::Null) => String::new(),
+                                Some(serde_json::Value::String(s)) => {
+                                    s.replace(['\t', '\n', '\r'], " ")
+                                }
+                                Some(v) => v.to_string(),
+                            })
+                            .collect();
+                        out.push_str(&line.join("\t"));
+                        out.push('\n');
+                    }
+                }
+            }
+            std::fs::write(&p, out.as_bytes())?;
+            p
+        }
+        other => {
+            return Err(IceAgeError::TransformFailed(format!(
+                "unknown io protocol {other:?}"
+            )))
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+
+    Ok(())
+}
+
+pub fn parse_output_schema(spec: &BTreeMap<String, String>) -> Result<Option<Schema>> {
+    if spec.is_empty() {
+        return Ok(None);
+    }
+    let mut fields = Vec::with_capacity(spec.len());
+    for (name, dtype) in spec {
+        let dt = match dtype.to_lowercase().as_str() {
+            "string" => DataType::Utf8,
+            "large_string" => DataType::LargeUtf8,
+            "int64" | "long" => DataType::Int64,
+            "int32" | "int" => DataType::Int32,
+            "float64" | "double" => DataType::Float64,
+            "float32" | "float" => DataType::Float32,
+            "bool" | "boolean" => DataType::Boolean,
+            "date32" | "date" => DataType::Date32,
+            "timestamp" => DataType::Timestamp(TimeUnit::Microsecond, None),
+            "binary" => DataType::Binary,
+            other => {
+                return Err(IceAgeError::Bundle(format!(
+                    "unsupported output_schema type {other:?} for column {name:?}"
+                )))
+            }
+        };
+        fields.push(Field::new(name, dt, true));
+    }
+    Ok(Some(Schema::new(fields)))
+}
+
+fn parse_output(
+    stdout: &[u8],
+    protocol: &str,
+    schema_opt: Option<&Schema>,
+) -> Result<Vec<RecordBatch>> {
+    match protocol {
+        "arrow" => {
+            let batches = decode_arrow_ipc_stream(stdout)?;
+            if let Some(schema) = schema_opt {
+                let target = Arc::new(schema.clone());
+                iceage_storage::iceberg::align_batches_to_schema(&batches, target)
+            } else {
+                Ok(batches)
+            }
+        }
+        "jsonl" => {
+            let text = std::str::from_utf8(stdout).map_err(|e| {
+                IceAgeError::TransformFailed(format!("non-UTF8 JSONL output: {e}"))
+            })?;
+            let mut rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                    IceAgeError::TransformFailed(format!("invalid JSONL row: {e}"))
+                })?;
+                let obj = val.as_object().ok_or_else(|| {
+                    IceAgeError::TransformFailed("JSONL row must be a JSON object".into())
+                })?;
+                rows.push(obj.clone());
+            }
+            let schema = match schema_opt {
+                Some(s) => s.clone(),
+                None => infer_schema_from_json_rows(&rows)?,
+            };
+            let batch = build_batch_from_json_rows(&rows, &schema)?;
+            Ok(vec![batch])
+        }
+        "tsv" => {
+            let text = std::str::from_utf8(stdout).map_err(|e| {
+                IceAgeError::TransformFailed(format!("non-UTF8 TSV output: {e}"))
+            })?;
+            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+            let Some(header_line) = lines.next() else {
+                if let Some(schema) = schema_opt {
+                    return Ok(vec![RecordBatch::new_empty(Arc::new(schema.clone()))]);
+                }
+                return Err(IceAgeError::TransformFailed(
+                    "empty TSV output with no output_schema".into(),
+                ));
+            };
+            let headers: Vec<String> = header_line.split('\t').map(|s| s.to_string()).collect();
+            let mut rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+            for line in lines {
+                let parts: Vec<&str> = line.split('\t').collect();
+                let mut map = serde_json::Map::new();
+                for (idx, h) in headers.iter().enumerate() {
+                    let raw = parts.get(idx).copied().unwrap_or("");
+                    if raw.is_empty() {
+                        map.insert(h.clone(), serde_json::Value::Null);
+                    } else {
+                        map.insert(h.clone(), serde_json::Value::String(raw.to_string()));
+                    }
+                }
+                rows.push(map);
+            }
+            let schema = match schema_opt {
+                Some(s) => s.clone(),
+                None => Schema::new(
+                    headers
+                        .iter()
+                        .map(|h| Field::new(h, DataType::Utf8, true))
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            let batch = build_batch_from_json_rows(&rows, &schema)?;
+            Ok(vec![batch])
+        }
+        other => Err(IceAgeError::TransformFailed(format!(
+            "unknown io protocol {other:?}"
+        ))),
+    }
+}
+
+fn infer_schema_from_json_rows(
+    rows: &[serde_json::Map<String, serde_json::Value>],
+) -> Result<Schema> {
+    let first = rows.first().ok_or_else(|| {
+        IceAgeError::TransformFailed("empty JSONL output with no output_schema".into())
+    })?;
+    let mut fields = Vec::with_capacity(first.len());
+    for (k, v) in first {
+        let dt = match v {
+            serde_json::Value::Bool(_) => DataType::Boolean,
+            serde_json::Value::Number(n) if n.is_i64() => DataType::Int64,
+            serde_json::Value::Number(_) => DataType::Float64,
+            _ => DataType::Utf8,
+        };
+        fields.push(Field::new(k, dt, true));
+    }
+    Ok(Schema::new(fields))
+}
+
+fn build_batch_from_json_rows(
+    rows: &[serde_json::Map<String, serde_json::Value>],
+    schema: &Schema,
+) -> Result<RecordBatch> {
+    if rows.is_empty() {
+        return Ok(RecordBatch::new_empty(Arc::new(schema.clone())));
+    }
+    let mut cols = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let name = field.name();
+        let arr = match field.data_type() {
+            DataType::Utf8 => {
+                let mut b = StringBuilder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::String(s)) => b.append_value(s),
+                        Some(other) => b.append_value(other.to_string()),
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::LargeUtf8 => {
+                let mut b = LargeStringBuilder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::String(s)) => b.append_value(s),
+                        Some(other) => b.append_value(other.to_string()),
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Int64 => {
+                let mut b = Int64Builder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(v) => b.append_value(parse_i64_val(v)?),
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Int32 => {
+                let mut b = Int32Builder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(v) => b.append_value(parse_i64_val(v)? as i32),
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Float64 => {
+                let mut b = Float64Builder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(v) => b.append_value(parse_f64_val(v)?),
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Float32 => {
+                let mut b = Float32Builder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(v) => b.append_value(parse_f64_val(v)? as f32),
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Boolean => {
+                let mut b = BooleanBuilder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Bool(v)) => b.append_value(*v),
+                        Some(serde_json::Value::String(s)) => {
+                            let lower = s.to_lowercase();
+                            b.append_value(matches!(lower.as_str(), "true" | "1" | "yes"));
+                        }
+                        Some(serde_json::Value::Number(n)) => {
+                            b.append_value(n.as_i64().unwrap_or(0) != 0);
+                        }
+                        Some(other) => {
+                            return Err(IceAgeError::TransformFailed(format!(
+                                "cannot parse boolean from {other:?}"
+                            )))
+                        }
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Date32 => {
+                let mut b = Date32Builder::new();
+                let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Number(n)) => {
+                            b.append_value(n.as_i64().unwrap_or(0) as i32)
+                        }
+                        Some(serde_json::Value::String(s)) => {
+                            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| {
+                                IceAgeError::TransformFailed(format!("invalid date {s:?}: {e}"))
+                            })?;
+                            b.append_value((d - epoch).num_days() as i32);
+                        }
+                        Some(other) => {
+                            return Err(IceAgeError::TransformFailed(format!(
+                                "invalid date value {other:?}"
+                            )))
+                        }
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Timestamp(_, _) => {
+                let mut b = TimestampMicrosecondBuilder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Number(n)) => {
+                            b.append_value(n.as_i64().unwrap_or(0))
+                        }
+                        Some(serde_json::Value::String(s)) => {
+                            let dt = DateTime::parse_from_rfc3339(s).map_err(|e| {
+                                IceAgeError::TransformFailed(format!(
+                                    "invalid timestamp {s:?}: {e}"
+                                ))
+                            })?;
+                            b.append_value(dt.timestamp_micros());
+                        }
+                        Some(other) => {
+                            return Err(IceAgeError::TransformFailed(format!(
+                                "invalid timestamp value {other:?}"
+                            )))
+                        }
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            DataType::Binary => {
+                let mut b = BinaryBuilder::new();
+                for r in rows {
+                    match r.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::String(s)) => {
+                            let bytes = hex::decode(s).unwrap_or_else(|_| s.as_bytes().to_vec());
+                            b.append_value(bytes);
+                        }
+                        Some(other) => b.append_value(other.to_string().as_bytes()),
+                    }
+                }
+                Arc::new(b.finish()) as arrow::array::ArrayRef
+            }
+            other => {
+                return Err(IceAgeError::TransformFailed(format!(
+                    "unsupported Arrow output column type {other:?}"
+                )))
+            }
+        };
+        let _ = <StringBuilder as ArrayBuilder>::len; // keep ArrayBuilder imported cleanly if needed
+        cols.push(arr);
+    }
+    RecordBatch::try_new(Arc::new(schema.clone()), cols)
+        .map_err(|e| IceAgeError::TransformFailed(format!("output batch build failed: {e}")))
+}
+
+fn parse_i64_val(v: &serde_json::Value) -> Result<i64> {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .ok_or_else(|| IceAgeError::TransformFailed(format!("invalid int64 {n}"))),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|e| IceAgeError::TransformFailed(format!("invalid int64 {s:?}: {e}"))),
+        other => Err(IceAgeError::TransformFailed(format!(
+            "expected int64, got {other:?}"
+        ))),
+    }
+}
+
+fn parse_f64_val(v: &serde_json::Value) -> Result<f64> {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| IceAgeError::TransformFailed(format!("invalid float64 {n}"))),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|e| IceAgeError::TransformFailed(format!("invalid float64 {s:?}: {e}"))),
+        other => Err(IceAgeError::TransformFailed(format!(
+            "expected float64, got {other:?}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Float64Array, StringArray};
+
+    fn sample_readings_batch() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("reading_id", DataType::Utf8, false),
+            Field::new("sensor", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let mut ids = Vec::new();
+        let mut sensors = Vec::new();
+        let mut vals = Vec::new();
+        for i in 0..9 {
+            ids.push(format!("r{i}"));
+            sensors.push("s1".to_string());
+            vals.push(10.0 + (i as f64) * 0.01);
+        }
+        ids.push("r_anom".to_string());
+        sensors.push("s1".to_string());
+        vals.push(100.0);
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(StringArray::from(sensors)),
+                Arc::new(Float64Array::from(vals)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn polyglot_jsonl_and_tsv_parse_and_dev_fallback_flag() {
+        // Test JSONL & TSV output parsing directly (independent of host python/node/bash binaries)
+        let mut spec = BTreeMap::new();
+        spec.insert("reading_id".into(), "string".into());
+        spec.insert("sensor".into(), "string".into());
+        spec.insert("value".into(), "float64".into());
+        spec.insert("z_score".into(), "float64".into());
+        let schema = parse_output_schema(&spec).unwrap().unwrap();
+
+        let jsonl = br#"{"reading_id":"r_anom","sensor":"s1","value":100.0,"z_score":3.0}
+"#;
+        let j_batches = parse_output(jsonl, "jsonl", Some(&schema)).unwrap();
+        assert_eq!(j_batches[0].num_rows(), 1);
+        assert_eq!(
+            j_batches[0]
+                .column_by_name("z_score")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0),
+            3.0
+        );
+
+        let tsv = b"reading_id\tsensor\tvalue\tz_score\nr_anom\ts1\t100.0\t3.00\n";
+        let t_batches = parse_output(tsv, "tsv", Some(&schema)).unwrap();
+        assert_eq!(t_batches[0].num_rows(), 1);
+
+        // Test DevFallback execution if python is present on host (stripping host env secrets)
+        if find_host_binary(&["python", "python3"]).is_some() {
+            let mut files = BTreeMap::new();
+            files.insert(
+                "manifest.json".into(),
+                br#"{
+                  "name": "py_jsonl_test",
+                  "version": "1.0.0",
+                  "kind": "exec",
+                  "runtime": "python",
+                  "protocol": "jsonl",
+                  "entrypoint": "run.py",
+                  "target": "iot.anomalies",
+                  "inputs": {"readings": "iot.sensor_readings"},
+                  "output_schema": {
+                    "reading_id": "string",
+                    "sensor": "string",
+                    "value": "float64",
+                    "z_score": "float64"
+                  }
+                }"#
+                .to_vec(),
+            );
+            files.insert(
+                "run.py".into(),
+                br#"import json, os, sys
+assert "AWS_SECRET_ACCESS_KEY" not in os.environ
+with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
+    for line in f:
+        r = json.loads(line)
+        if r["value"] > 50:
+            print(json.dumps({"reading_id": r["reading_id"], "sensor": r["sensor"], "value": r["value"], "z_score": 3.0}))
+"#
+                .to_vec(),
+            );
+            let bundle = Bundle::new(files).unwrap();
+            let mut inputs = BTreeMap::new();
+            inputs.insert("readings".into(), vec![sample_readings_batch()]);
+
+            // Fail-closed when allow_dev_fallback = false and force_dev_fallback = false if no docker
+            let cfg_fallback = PolyglotConfig {
+                allow_dev_fallback: true,
+                force_dev_fallback: true,
+                ..PolyglotConfig::default()
+            };
+            let res = execute_polyglot(&bundle, None, &inputs, &cfg_fallback)
+                .await
+                .unwrap();
+            assert_eq!(res.sandbox_mode, SandboxMode::DevFallback);
+            assert!(res.warning.as_deref().unwrap_or("").contains("dev fallback"));
+            assert_eq!(res.batches[0].num_rows(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn polyglot_fails_closed_when_sandbox_disabled_and_unavailable() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{"name":"t","version":"1.0.0","kind":"exec","runtime":"python","protocol":"jsonl","entrypoint":"run.py","target":"iot.out","inputs":{}}"#.to_vec(),
+        );
+        files.insert("run.py".into(), b"print('{}')".to_vec());
+        let bundle = Bundle::new(files).unwrap();
+
+        let cfg = PolyglotConfig {
+            docker_command: "iceage-nonexistent-docker-binary".to_string(),
+            allow_dev_fallback: false,
+            force_dev_fallback: false,
+            ..PolyglotConfig::default()
+        };
+        let err = execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::SandboxUnavailable(_)));
+    }
+}

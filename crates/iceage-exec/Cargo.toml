@@ -1,0 +1,34 @@
+[package]
+name = "iceage-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iceage-core = { workspace = true }
+iceage-storage = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+arrow = { workspace = true }
+arrow-ipc = { workspace = true }
+parquet = { workspace = true }
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+tempfile = { workspace = true }
+url = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+tar = { workspace = true }
+
+[dev-dependencies]
+object_store = { workspace = true }

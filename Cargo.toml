@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/iceage-core",
+    "crates/iceage-storage",
+    "crates/iceage-exec",
+    "crates/iceage-cicd",
+    "crates/iceage-ops",
+    "crates/iceage-server",
+    "crates/iceage-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/javaids33/iceage"
+
+[workspace.dependencies]
+iceage-core = { path = "crates/iceage-core" }
+iceage-storage = { path = "crates/iceage-storage" }
+iceage-exec = { path = "crates/iceage-exec" }
+iceage-cicd = { path = "crates/iceage-cicd" }
+iceage-ops = { path = "crates/iceage-ops" }
+iceage-server = { path = "crates/iceage-server" }
+
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+object_store = { version = "0.11", features = ["aws", "azure", "gcp"] }
+arrow = { version = "57", features = ["prettyprint"] }
+arrow-ipc = "57"
+parquet = { version = "57", features = ["arrow", "async"] }
+apache-avro = "0.17"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+zstd = "0.13"
+tar = "0.4"
+wasmtime = "29"
+wasmtime-wasi = "29"
+tonic = "0.12"
+prost = "0.13"
+chrono = { version = "0.4", features = ["serde"] }
+cron = "0.13"
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+hmac = "0.12"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+rust-embed = "8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tokio-postgres = "0.7"
+mysql_async = "0.34"
+futures = "0.3"
+async-trait = "0.1"
+bytes = "1"
+tempfile = "3"
+url = "2"

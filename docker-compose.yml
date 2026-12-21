@@ -1,0 +1,51 @@
+# IceAge Compose service joining the existing `exectable_default` network
+# (MinIO, Iceberg REST site-a & site-b, and LakeSail run in `../deploy/compose.yaml`
+# and are NOT duplicated here).
+#
+# Usage:
+#   docker compose -f docker-compose.yml up -d --build
+#
+# Web UI & REST API: http://127.0.0.1:18095
+
+services:
+  iceage:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: iceage:latest
+    container_name: iceage
+    ports:
+      - "127.0.0.1:18095:18095"
+    volumes:
+      - iceage-data:/var/lib/iceage
+      # Optional: mount Docker socket + a host-shared temp directory to enable
+      # container-isolated (`--network=none --read-only --cap-drop=ALL`) polyglot
+      # execution for Python/Node/Bash transforms from inside the IceAge container:
+      # - /var/run/docker.sock:/var/run/docker.sock
+      # - /tmp/iceage-shared:/tmp/iceage-shared
+    environment:
+      ICEAGE_BIND: "0.0.0.0:18095"
+      ICEAGE_DATA_DIR: "/var/lib/iceage"
+      ICEAGE_PLUGINS_DIR: "/app/plugins"
+      ICEAGE_CATALOG_A_URI: "http://iceberg-rest:8181"
+      ICEAGE_CATALOG_B_URI: "http://iceberg-rest-b:8181"
+      ICEAGE_S3_ENDPOINT: "http://minio:9000"
+      ICEAGE_SAIL_REMOTE: "sc://sail:50051"
+      AWS_ACCESS_KEY_ID: "admin"
+      AWS_SECRET_ACCESS_KEY: "password"
+      AWS_REGION: "us-east-1"
+      # In Compose without docker.sock mounted, polyglot exec runs in explicit
+      # dev_fallback mode (clearly flagged in logs & UI). Set ICEAGE_SHARED_TMP_DIR
+      # and mount /var/run/docker.sock above to use container-isolated mode.
+      ICEAGE_POLYGLOT_SANDBOX: "${ICEAGE_POLYGLOT_SANDBOX:-dev_fallback}"
+      # ICEAGE_SHARED_TMP_DIR: "/tmp/iceage-shared"
+    networks:
+      - exectable_default
+    restart: unless-stopped
+
+volumes:
+  iceage-data:
+
+networks:
+  exectable_default:
+    external: true

@@ -1,0 +1,630 @@
+export type CodeKind = 'sql' | 'wasm' | 'exec';
+export type ExecRuntime = 'python' | 'node' | 'bash';
+export type ExecProtocol = 'arrow' | 'jsonl' | 'tsv';
+export type KeyStatus = 'ACTIVE' | 'HISTORICAL_VERIFY_ONLY' | 'REVOKED';
+export type CodeStatus =
+  | 'SIGNED_VERIFIED'
+  | 'UNREGISTERED_SIGNER'
+  | 'REVOKED_SIGNER'
+  | 'COMPACTION_INHERITED'
+  | 'UNMANAGED_WRITE'
+  | 'STRIPPED_STATS'
+  | 'NONE';
+
+export type PrStatus =
+  | 'OPEN'
+  | 'CHECKS_RUNNING'
+  | 'READY'
+  | 'BLOCKED'
+  | 'MERGED'
+  | 'CLOSED'
+  | 'REJECTED';
+
+export type WorkflowStatus = 'QUEUED' | 'RUNNING' | 'PASSED' | 'FAILED' | 'CANCELLED';
+export type AlertSeverity = 'info' | 'warning' | 'critical';
+export type AlertStatus = 'OPEN' | 'ACKED' | 'RESOLVED';
+export type StorageProvider = 'minio' | 'aws_s3' | 'azure_blob' | 'gcp_gcs' | 'local';
+export type ConnectorType = 'object_store' | 'postgres' | 'mysql' | 'http_api';
+export type HookPoint = 'pre-build' | 'pre-merge' | 'post-merge' | 'pre-rollback' | 'post-rollback';
+export type HookKind = 'sql' | 'exec' | 'plugin' | 'http';
+export type SchemaChangePolicy = 'allow' | 'require_approval' | 'block_breaking';
+export type MigrationMode = 'compat_view' | 'dual_table';
+export type MigrationStatus = 'ACTIVE' | 'DEPRECATED' | 'SUNSET_READY' | 'RETIRED';
+
+export interface RuntimeAvailability {
+  sql: boolean;
+  wasm: boolean;
+  python: boolean;
+  node: boolean;
+  bash: boolean;
+  docker_sandbox: boolean;
+}
+
+export interface HealthzResponse {
+  status: string;
+  version?: string;
+  sail_reachable?: boolean;
+  runtimes?: Partial<RuntimeAvailability>;
+  catalogs_count?: number;
+  active_catalog?: string;
+  unread_alerts?: number;
+  overall_health_score?: number;
+}
+
+export interface CatalogConfig {
+  id: string;
+  name: string;
+  uri: string;
+  warehouse: string;
+  storage_route_id?: string | null;
+  sail_remote?: string | null;
+  auth_type?: string;
+  is_default?: boolean;
+  created_at?: string;
+}
+
+export interface CreateCatalogInput {
+  name: string;
+  uri: string;
+  warehouse: string;
+  storage_route_id?: string;
+  sail_remote?: string | null;
+  auth_type?: string;
+  auth_config?: Record<string, unknown>;
+  is_default?: boolean;
+}
+
+export interface StorageRoute {
+  id: string;
+  name: string;
+  scheme: string;
+  prefix: string;
+  provider: StorageProvider;
+  config_json?: Record<string, unknown> | string;
+  created_at?: string;
+}
+
+export interface CreateStorageRouteInput {
+  name: string;
+  scheme: string;
+  prefix: string;
+  provider: StorageProvider;
+  config?: Record<string, unknown>;
+  credentials?: Record<string, unknown>;
+}
+
+export interface TreeAsset {
+  fqn: string;
+  namespace: string;
+  name: string;
+  asset_kind: 'table' | 'view' | 'mv';
+  snapshot_count: number;
+  current_snapshot_id?: string | number | null;
+  code_status: CodeStatus;
+  code_kind?: CodeKind | null;
+  code_version?: string | null;
+  hold: boolean;
+  branches?: string[];
+  total_records?: number | null;
+  health_score?: number | null;
+}
+
+export interface TreeNamespace {
+  namespace: string;
+  assets: TreeAsset[];
+}
+
+export interface CatalogTreeResponse {
+  catalog_id: string;
+  namespaces: TreeNamespace[];
+}
+
+export interface SchemaField {
+  id?: number;
+  name: string;
+  type: string;
+  required?: boolean;
+  doc?: string;
+}
+
+export interface SnapshotRef {
+  name: string;
+  type: 'branch' | 'tag';
+  snapshot_id: string | number;
+  max_ref_age_ms?: number | null;
+}
+
+export interface GitProvenance {
+  repo_id?: string;
+  remote_url?: string;
+  branch?: string;
+  commit_sha?: string;
+  author?: string;
+  message?: string;
+  dirty?: boolean;
+  subpath?: string;
+}
+
+export interface TableManifest {
+  name?: string;
+  version?: string;
+  kind?: CodeKind;
+  runtime?: ExecRuntime;
+  protocol?: ExecProtocol;
+  target?: string;
+  entrypoint?: string;
+  inputs?: Record<string, string>;
+  outputs?: Array<{ name: string; target: string; entrypoint: string }>;
+  schedule?: string;
+  gates?: Array<Record<string, unknown>>;
+  after?: Array<Record<string, unknown>>;
+  git?: GitProvenance;
+}
+
+export interface CommitNode {
+  snapshot_id: string | number;
+  parent_snapshot_id?: string | number | null;
+  sequence_number?: number;
+  timestamp_ms: number;
+  operation: string;
+  summary: Record<string, string>;
+  refs: string[];
+  has_puffin_stats: boolean;
+  code_status: CodeStatus;
+  signer?: string | null;
+  bundle_sha256?: string | null;
+  manifest?: TableManifest | null;
+  git_provenance?: GitProvenance | null;
+  entrypoint_preview?: string | null;
+  source_files?: Record<string, string>;
+}
+
+export interface CronStatus {
+  schedule?: string | null;
+  next_fire?: string | null;
+  last_run?: string | null;
+  is_due?: boolean;
+  held?: boolean;
+}
+
+export interface QueryResult {
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  elapsed_ms?: number;
+}
+
+export interface TableDetailResponse {
+  catalog_id: string;
+  fqn: string;
+  asset_kind: 'table' | 'view' | 'mv';
+  location?: string;
+  current_snapshot_id?: string | number | null;
+  hold: boolean;
+  schema: SchemaField[];
+  refs: SnapshotRef[];
+  snapshots: CommitNode[];
+  active_manifest?: TableManifest | null;
+  active_source?: string | null;
+  active_files?: Record<string, string>;
+  active_signer?: string | null;
+  active_code_status?: CodeStatus;
+  git_provenance?: GitProvenance | null;
+  cron_status?: CronStatus | null;
+  preview?: QueryResult | null;
+  properties?: Record<string, string>;
+}
+
+export interface CheckinRequest {
+  name?: string;
+  version: string;
+  kind: CodeKind;
+  runtime?: ExecRuntime;
+  protocol?: ExecProtocol;
+  entrypoint: string;
+  code: string;
+  extra_files?: Record<string, string>;
+  inputs?: Record<string, string>;
+  schedule?: string;
+  gates?: Array<Record<string, unknown>>;
+  output_schema?: Record<string, string>;
+  signing_key_id?: string;
+  branch_name?: string;
+  open_pr?: boolean;
+  pr_title?: string;
+  pr_description?: string;
+  from_git?: {
+    repo_id: string;
+    git_ref: string;
+    subpath?: string;
+  };
+}
+
+export interface CheckinResponse {
+  ok: boolean;
+  branch_name: string;
+  snapshot_id?: string | number | null;
+  bundle_sha256?: string;
+  pr_id?: string | null;
+  pr_number?: number | null;
+  sandbox_mode?: string;
+  message?: string;
+}
+
+export interface ReproduceResponse {
+  reproduced: boolean;
+  snapshot_id: string | number;
+  diff_rows: number;
+  elapsed_ms?: number;
+  details?: string;
+}
+
+export interface RevertRequest {
+  snapshot_id?: string | number;
+  run_id?: string;
+  hold?: boolean;
+}
+
+export interface RevertResponse {
+  ok: boolean;
+  fqn: string;
+  reverted_to_snapshot_id: string | number;
+  hold: boolean;
+  elapsed_ms?: number;
+}
+
+export interface LineageNode {
+  id: string;
+  fqn: string;
+  catalog_id: string;
+  namespace: string;
+  name: string;
+  node_type: 'Table' | 'View' | 'MaterializedView' | 'IntegrationSource' | 'ExternalBucket' | string;
+  code_status?: CodeStatus;
+  hold?: boolean;
+  health_score?: number | null;
+}
+
+export interface LineageEdge {
+  from: string;
+  to: string;
+  edge_type: string;
+  alias?: string;
+}
+
+export interface LineageResponse {
+  nodes: LineageNode[];
+  edges: LineageEdge[];
+}
+
+export interface BlastRadiusResponse {
+  target: string;
+  direct_dependents: string[];
+  transitive_dependents: Array<{ fqn: string; depth: number; catalog_id?: string } | string>;
+  affected_schemas: string[];
+  affected_catalogs: string[];
+  affected_views: string[];
+  held_tables: string[];
+  scheduled_pipelines_impacted: string[];
+}
+
+export interface MigrationRecord {
+  id: string;
+  name: string;
+  catalog_id: string;
+  v1_table: string;
+  v2_table: string;
+  compat_view?: string | null;
+  mode: MigrationMode;
+  status: MigrationStatus;
+  sunset_at?: string | null;
+  v1_reads_estimate?: number;
+  notes?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CreateMigrationInput {
+  name: string;
+  catalog_id: string;
+  v1_table: string;
+  v2_table: string;
+  compat_view?: string;
+  mode: MigrationMode;
+  sunset_at?: string;
+  notes?: string;
+}
+
+export interface SchemaDiffItem {
+  column: string;
+  change: 'added' | 'removed' | 'type_changed' | 'nullability_changed';
+  before_type?: string | null;
+  after_type?: string | null;
+  breaking: boolean;
+}
+
+export interface PrDiffSummary {
+  code_diff?: string;
+  schema_diff?: SchemaDiffItem[];
+  row_diff?: {
+    base_rows: number;
+    head_rows: number;
+    except_all_count: number;
+    delta_percent?: number;
+    sample_added?: Array<Record<string, unknown>>;
+    sample_removed?: Array<Record<string, unknown>>;
+  };
+  guardrail_verdict?: {
+    passed: boolean;
+    violations: string[];
+    warnings?: string[];
+  };
+}
+
+export interface PullRequest {
+  id: string;
+  number: number;
+  title: string;
+  description?: string;
+  catalog_id: string;
+  author: string;
+  status: PrStatus;
+  branch_name: string;
+  targets: string[];
+  base_snapshots: Record<string, string | number>;
+  head_snapshots: Record<string, string | number>;
+  bundle_sha256?: string | null;
+  git_repo_id?: string | null;
+  git_ref?: string | null;
+  git_commit_sha?: string | null;
+  diff_summary?: PrDiffSummary | null;
+  blast_radius?: BlastRadiusResponse | null;
+  approvals: Array<{ approver: string; approved_at: string } | string>;
+  workflow_runs?: WorkflowRun[];
+  expires_at?: string | null;
+  created_at: string;
+  updated_at?: string;
+  merged_at?: string | null;
+}
+
+export interface CreatePrInput {
+  title: string;
+  description?: string;
+  catalog_id: string;
+  target?: string;
+  targets?: string[];
+  branch_name?: string;
+  author?: string;
+  kind?: CodeKind;
+  runtime?: ExecRuntime;
+  entrypoint?: string;
+  code?: string;
+  version?: string;
+  inputs?: Record<string, string>;
+  signing_key_id?: string;
+  ab_candidates?: Array<{ label: string; kind: CodeKind; runtime?: ExecRuntime; entrypoint: string; code: string }>;
+}
+
+export interface WorkflowDef {
+  id: string;
+  name: string;
+  source_path?: string | null;
+  definition_yaml: string;
+  triggers: Record<string, unknown>;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface WorkflowStep {
+  id: string;
+  run_id: string;
+  step_index: number;
+  name: string;
+  action_type: string;
+  status: WorkflowStatus;
+  exit_code?: number | null;
+  duration_ms?: number | null;
+  log_text?: string;
+  output_json?: unknown;
+  started_at?: string;
+  finished_at?: string;
+}
+
+export interface WorkflowRun {
+  id: string;
+  workflow_id: string;
+  workflow_name?: string;
+  trigger_type: string;
+  trigger_ref?: string | null;
+  pr_id?: string | null;
+  status: WorkflowStatus;
+  started_at: string;
+  finished_at?: string | null;
+  summary_json?: Record<string, unknown>;
+  steps?: WorkflowStep[];
+}
+
+export interface GitRepo {
+  id: string;
+  name: string;
+  source_type: 'local' | 'remote';
+  location: string;
+  local_checkout_path?: string | null;
+  default_branch: string;
+  transforms_root?: string | null;
+  last_synced_at?: string | null;
+  created_at?: string;
+}
+
+export interface GitCommit {
+  sha: string;
+  short_sha?: string;
+  author: string;
+  timestamp: string;
+  message: string;
+  files?: string[];
+}
+
+export interface DataIntegration {
+  id: string;
+  name: string;
+  connector_type: ConnectorType;
+  config: Record<string, unknown>;
+  target_catalog_id: string;
+  target_table: string;
+  write_mode: 'append' | 'overwrite';
+  schedule?: string | null;
+  trigger_downstream: boolean;
+  enabled: boolean;
+  last_run_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreateIntegrationInput {
+  name: string;
+  connector_type: ConnectorType;
+  config: Record<string, unknown>;
+  credentials?: Record<string, unknown>;
+  target_catalog_id: string;
+  target_table: string;
+  write_mode: 'append' | 'overwrite';
+  schedule?: string;
+  trigger_downstream?: boolean;
+}
+
+export interface IntegrationRun {
+  id: string;
+  integration_id: string;
+  status: 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+  rows_ingested: number;
+  snapshot_id?: string | number | null;
+  downstream_triggered: string[];
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface AssetHealthItem {
+  id?: string;
+  catalog_id: string;
+  asset_fqn: string;
+  asset_kind: 'table' | 'view' | 'mv' | 'integration';
+  score: number;
+  freshness_score: number;
+  quality_score: number;
+  contract_score: number;
+  maintenance_score: number;
+  stale_branches_count: number;
+  unsigned_writes_count: number;
+  issues: Array<{ severity: AlertSeverity; category: string; message: string } | string>;
+  checked_at: string;
+}
+
+export interface AssetHealthSummary {
+  overall_score: number;
+  total_assets: number;
+  healthy_count: number;
+  warning_count: number;
+  critical_count: number;
+  assets: AssetHealthItem[];
+}
+
+export interface GuardrailPolicy {
+  id?: string;
+  scope: string;
+  require_signed_bundle: boolean;
+  require_active_signer: boolean;
+  require_gates_pass: boolean;
+  schema_change_policy: SchemaChangePolicy;
+  max_row_delta_percent: number | null;
+  require_git_clean: boolean;
+  max_branch_age_hours: number;
+  require_approvals: number;
+  updated_at?: string;
+}
+
+export interface LifecycleHook {
+  id: string;
+  name: string;
+  point: HookPoint;
+  scope: string;
+  kind: HookKind;
+  command_or_ref: string;
+  critical: boolean;
+  enabled: boolean;
+  timeout_sec: number;
+  created_at?: string;
+}
+
+export interface HookExecution {
+  id: string;
+  hook_id: string;
+  hook_name?: string;
+  point: HookPoint;
+  context_id: string;
+  status: string;
+  auto_rolled_back: boolean;
+  output_text?: string;
+  duration_ms?: number;
+  executed_at: string;
+}
+
+export interface TrustedKey {
+  key_id: string;
+  public_key_hex: string;
+  label: string;
+  owner: string;
+  status: KeyStatus;
+  created_at: string;
+  rotated_at?: string | null;
+  revoked_at?: string | null;
+  reason?: string | null;
+}
+
+export interface AlertItem {
+  id: string;
+  severity: AlertSeverity;
+  category: string;
+  catalog_id?: string | null;
+  asset_fqn?: string | null;
+  title: string;
+  message: string;
+  details?: Record<string, unknown>;
+  status: AlertStatus;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface WebhookConfig {
+  id: string;
+  name: string;
+  url: string;
+  secret?: string;
+  events: string[];
+  enabled: boolean;
+  last_status?: number | null;
+  last_error?: string | null;
+  last_delivered_at?: string | null;
+  created_at?: string;
+}
+
+export interface PluginItem {
+  id: string;
+  name: string;
+  version: string;
+  kind: 'cli_jsonrpc' | 'wasi' | 'http';
+  description?: string;
+  manifest_path?: string;
+  capabilities: string[];
+  actions: Array<{ name: string; description?: string; inputs_schema?: Record<string, unknown> }>;
+  enabled: boolean;
+  installed_at?: string;
+}
+
+export interface PluginExecuteResult {
+  status: string;
+  logs: string[];
+  artifacts?: Record<string, unknown>;
+  checks?: Array<{ name: string; ok: boolean; detail?: string }>;
+}

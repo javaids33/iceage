@@ -1,0 +1,30 @@
+id: dbt-iceage
+name: dbt Adapter for IceAge
+version: 0.1.0
+description: Run dbt models and schema tests and register compiled SQL, lineage, and gates into IceAge Data PRs
+kind: cli_jsonrpc
+entrypoint: ./run.py
+capabilities:
+  - workflow_action
+  - quality_check
+  - table_transform
+actions:
+  - name: compile_and_test
+    description: Compile dbt project models and evaluate dbt schema tests against LakeSail/Iceberg or static/sample validation
+    inputs_schema:
+      project_dir: string
+      target_profile: string
+      select: string
+      use_dbt_cli: boolean
+  - name: run_model_pr
+    description: Package compiled dbt model SQL, lineage inputs, and quality gates into an IceAge manifest patch and bundle payload for a Data PR
+    inputs_schema:
+      project_dir: string
+      select: string
+      target_table: string
+      schedule: string
+      use_dbt_cli: boolean
+  - name: health_check
+    description: Verify dbt-iceage plugin readiness, project discovery, and optional dbt CLI availability
+    inputs_schema:
+      project_dir: string

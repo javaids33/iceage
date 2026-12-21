@@ -1,0 +1,1930 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Cursor;
+use std::time::Duration;
+
+use arrow::array::{
+    Array, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray,
+    LargeStringArray, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
+};
+use arrow::datatypes::{DataType, SchemaRef};
+use arrow::record_batch::RecordBatch;
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
+use chrono::{DateTime, NaiveDate};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use tonic::transport::{Channel, Endpoint};
+use url::Url;
+use uuid::Uuid;
+
+use iceage_core::security::{validate_alias, validate_identifier};
+use iceage_core::{IceAgeError, Result};
+use iceage_storage::iceberg::{scan_table, write_arrow_snapshot, IcebergRestClient};
+use iceage_storage::routes::StorageRouter;
+
+/// Minimal vendored Spark Connect 4.1.4 / LakeSail 0.8.0 protobuf definitions.
+/// Field numbers match `spark/connect/{base,relations,commands,expressions}.proto`
+/// without requiring `protoc` on the build host.
+pub mod proto {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct UserContext {
+        #[prost(string, tag = "1")]
+        pub user_id: String,
+        #[prost(string, tag = "2")]
+        pub user_name: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Plan {
+        #[prost(oneof = "plan::OpType", tags = "1, 2")]
+        pub op_type: Option<plan::OpType>,
+    }
+
+    pub mod plan {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum OpType {
+            #[prost(message, tag = "1")]
+            Root(super::Relation),
+            #[prost(message, tag = "2")]
+            Command(super::Command),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Relation {
+        #[prost(oneof = "relation::RelType", tags = "10, 11")]
+        pub rel_type: Option<relation::RelType>,
+    }
+
+    pub mod relation {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum RelType {
+            #[prost(message, tag = "10")]
+            Sql(super::Sql),
+            #[prost(message, tag = "11")]
+            LocalRelation(super::LocalRelation),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Sql {
+        #[prost(string, tag = "1")]
+        pub query: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct LocalRelation {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub data: Option<Vec<u8>>,
+        #[prost(string, optional, tag = "2")]
+        pub schema: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Command {
+        #[prost(oneof = "command::CommandType", tags = "4, 5")]
+        pub command_type: Option<command::CommandType>,
+    }
+
+    pub mod command {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum CommandType {
+            #[prost(message, tag = "4")]
+            WriteOperationV2(super::WriteOperationV2),
+            #[prost(message, tag = "5")]
+            SqlCommand(super::SqlCommand),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct SqlCommand {
+        #[prost(string, tag = "1")]
+        pub sql: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct WriteOperationV2 {
+        #[prost(message, optional, tag = "1")]
+        pub input: Option<Relation>,
+        #[prost(string, tag = "2")]
+        pub table_name: String,
+        #[prost(string, optional, tag = "3")]
+        pub provider: Option<String>,
+        #[prost(btree_map = "string, string", tag = "5")]
+        pub options: BTreeMap<String, String>,
+        #[prost(btree_map = "string, string", tag = "6")]
+        pub table_properties: BTreeMap<String, String>,
+        #[prost(enumeration = "WriteMode", tag = "7")]
+        pub mode: i32,
+        #[prost(message, optional, tag = "8")]
+        pub overwrite_condition: Option<Expression>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+    #[repr(i32)]
+    pub enum WriteMode {
+        Unspecified = 0,
+        Create = 1,
+        Overwrite = 2,
+        OverwritePartitions = 3,
+        Append = 4,
+        Replace = 5,
+        CreateOrReplace = 6,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Expression {
+        #[prost(oneof = "expression::ExprType", tags = "1")]
+        pub expr_type: Option<expression::ExprType>,
+    }
+
+    pub mod expression {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum ExprType {
+            #[prost(message, tag = "1")]
+            Literal(super::Literal),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Literal {
+        #[prost(oneof = "literal::LiteralType", tags = "3")]
+        pub literal_type: Option<literal::LiteralType>,
+    }
+
+    pub mod literal {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum LiteralType {
+            #[prost(bool, tag = "3")]
+            Boolean(bool),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExecutePlanRequest {
+        #[prost(string, tag = "1")]
+        pub session_id: String,
+        #[prost(message, optional, tag = "2")]
+        pub user_context: Option<UserContext>,
+        #[prost(message, optional, tag = "3")]
+        pub plan: Option<Plan>,
+        #[prost(string, optional, tag = "4")]
+        pub client_type: Option<String>,
+        #[prost(string, optional, tag = "6")]
+        pub operation_id: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ArrowBatch {
+        #[prost(int64, tag = "1")]
+        pub row_count: i64,
+        #[prost(bytes = "vec", tag = "2")]
+        pub data: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct SqlCommandResult {
+        #[prost(message, optional, tag = "1")]
+        pub relation: Option<Relation>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ResultComplete {}
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ExecutePlanResponse {
+        #[prost(string, tag = "1")]
+        pub session_id: String,
+        #[prost(message, optional, tag = "2")]
+        pub arrow_batch: Option<ArrowBatch>,
+        #[prost(message, optional, tag = "5")]
+        pub sql_command_result: Option<SqlCommandResult>,
+        #[prost(string, tag = "12")]
+        pub operation_id: String,
+        #[prost(string, tag = "13")]
+        pub response_id: String,
+        #[prost(message, optional, tag = "14")]
+        pub result_complete: Option<ResultComplete>,
+        #[prost(string, tag = "15")]
+        pub server_side_session_id: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ReleaseSessionRequest {
+        #[prost(string, tag = "1")]
+        pub session_id: String,
+        #[prost(message, optional, tag = "2")]
+        pub user_context: Option<UserContext>,
+        #[prost(string, optional, tag = "3")]
+        pub client_type: Option<String>,
+        #[prost(bool, tag = "4")]
+        pub allow_reconnect: bool,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ReleaseSessionResponse {
+        #[prost(string, tag = "1")]
+        pub session_id: String,
+        #[prost(string, tag = "2")]
+        pub server_side_session_id: String,
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiffPreview {
+    pub symmetric_diff_count: i64,
+    pub left_only_count: i64,
+    pub right_only_count: i64,
+    pub added_sample: Vec<serde_json::Map<String, serde_json::Value>>,
+    pub removed_sample: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SailClient {
+    remote_uri: String,
+    endpoint_uri: String,
+    channel: Channel,
+    session_id: String,
+    user_id: String,
+}
+
+impl SailClient {
+    pub async fn connect(remote_uri: &str) -> Result<Self> {
+        let endpoint_uri = spark_connect_uri_to_http(remote_uri)?;
+        let ep = Endpoint::from_shared(endpoint_uri.clone())
+            .map_err(|e| IceAgeError::Execution(format!("invalid Sail endpoint {endpoint_uri:?}: {e}")))?
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120));
+        let channel = ep
+            .connect()
+            .await
+            .map_err(|e| IceAgeError::Execution(format!("failed to connect to LakeSail at {remote_uri}: {e}")))?;
+        Ok(Self {
+            remote_uri: remote_uri.to_string(),
+            endpoint_uri,
+            channel,
+            session_id: Uuid::new_v4().to_string(),
+            user_id: "iceage".to_string(),
+        })
+    }
+
+    pub fn connect_lazy(remote_uri: &str) -> Result<Self> {
+        let endpoint_uri = spark_connect_uri_to_http(remote_uri)?;
+        let ep = Endpoint::from_shared(endpoint_uri.clone())
+            .map_err(|e| IceAgeError::Execution(format!("invalid Sail endpoint {endpoint_uri:?}: {e}")))?
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120));
+        let channel = ep.connect_lazy();
+        Ok(Self {
+            remote_uri: remote_uri.to_string(),
+            endpoint_uri,
+            channel,
+            session_id: Uuid::new_v4().to_string(),
+            user_id: "iceage".to_string(),
+        })
+    }
+
+    pub fn remote_uri(&self) -> &str {
+        &self.remote_uri
+    }
+
+    pub fn endpoint_uri(&self) -> &str {
+        &self.endpoint_uri
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    async fn execute_plan(
+        &self,
+        plan: proto::Plan,
+    ) -> Result<(Vec<RecordBatch>, Option<proto::Relation>)> {
+        let mut grpc = tonic::client::Grpc::new(self.channel.clone());
+        grpc.ready().await.map_err(|e| {
+            IceAgeError::Execution(format!("LakeSail gRPC channel not ready ({}): {e}", self.remote_uri))
+        })?;
+
+        let req = proto::ExecutePlanRequest {
+            session_id: self.session_id.clone(),
+            user_context: Some(proto::UserContext {
+                user_id: self.user_id.clone(),
+                user_name: self.user_id.clone(),
+            }),
+            plan: Some(plan),
+            client_type: Some("iceage-rust".to_string()),
+            operation_id: Some(Uuid::new_v4().to_string()),
+        };
+
+        let path = tonic::codegen::http::uri::PathAndQuery::from_static(
+            "/spark.connect.SparkConnectService/ExecutePlan",
+        );
+        let codec = tonic::codec::ProstCodec::<
+            proto::ExecutePlanRequest,
+            proto::ExecutePlanResponse,
+        >::default();
+
+        let resp = grpc
+            .server_streaming(tonic::Request::new(req), path, codec)
+            .await
+            .map_err(|status| {
+                IceAgeError::Execution(format!(
+                    "LakeSail ExecutePlan failed ({}): {}",
+                    status.code(),
+                    status.message()
+                ))
+            })?;
+
+        let mut stream = resp.into_inner();
+        let mut batches = Vec::new();
+        let mut cmd_relation = None;
+
+        while let Some(msg) = stream.message().await.map_err(|status| {
+            IceAgeError::Execution(format!(
+                "LakeSail ExecutePlan stream error ({}): {}",
+                status.code(),
+                status.message()
+            ))
+        })? {
+            if let Some(ab) = msg.arrow_batch {
+                if !ab.data.is_empty() {
+                    let reader = StreamReader::try_new(Cursor::new(ab.data), None).map_err(|e| {
+                        IceAgeError::Execution(format!("LakeSail Arrow IPC decode error: {e}"))
+                    })?;
+                    for batch_res in reader {
+                        let batch = batch_res.map_err(|e| {
+                            IceAgeError::Execution(format!("LakeSail Arrow batch error: {e}"))
+                        })?;
+                        batches.push(batch);
+                    }
+                }
+            }
+            if let Some(sql_res) = msg.sql_command_result {
+                if sql_res.relation.is_some() {
+                    cmd_relation = sql_res.relation;
+                }
+            }
+        }
+
+        Ok((batches, cmd_relation))
+    }
+
+    pub async fn release_session(&self) -> Result<()> {
+        let mut grpc = tonic::client::Grpc::new(self.channel.clone());
+        grpc.ready().await.map_err(|e| {
+            IceAgeError::Execution(format!("LakeSail gRPC channel not ready: {e}"))
+        })?;
+
+        let req = proto::ReleaseSessionRequest {
+            session_id: self.session_id.clone(),
+            user_context: Some(proto::UserContext {
+                user_id: self.user_id.clone(),
+                user_name: self.user_id.clone(),
+            }),
+            client_type: Some("iceage-rust".to_string()),
+            allow_reconnect: false,
+        };
+        let path = tonic::codegen::http::uri::PathAndQuery::from_static(
+            "/spark.connect.SparkConnectService/ReleaseSession",
+        );
+        let codec = tonic::codec::ProstCodec::<
+            proto::ReleaseSessionRequest,
+            proto::ReleaseSessionResponse,
+        >::default();
+
+        grpc.unary(tonic::Request::new(req), path, codec)
+            .await
+            .map_err(|status| {
+                IceAgeError::Execution(format!(
+                    "LakeSail ReleaseSession failed ({}): {}",
+                    status.code(),
+                    status.message()
+                ))
+            })?;
+        Ok(())
+    }
+
+    pub async fn sql_query(&self, sql: &str) -> Result<Vec<RecordBatch>> {
+        let plan = proto::Plan {
+            op_type: Some(proto::plan::OpType::Root(proto::Relation {
+                rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                    query: sql.to_string(),
+                })),
+            })),
+        };
+        let (batches, _) = self.execute_plan(plan).await?;
+        Ok(batches)
+    }
+
+    pub async fn sql_exec(&self, sql: &str) -> Result<Vec<RecordBatch>> {
+        let plan = proto::Plan {
+            op_type: Some(proto::plan::OpType::Command(proto::Command {
+                command_type: Some(proto::command::CommandType::SqlCommand(
+                    proto::SqlCommand {
+                        sql: sql.to_string(),
+                    },
+                )),
+            })),
+        };
+        let (mut batches, rel_opt) = self.execute_plan(plan).await?;
+        if let Some(rel) = rel_opt {
+            let follow_plan = proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(rel)),
+            };
+            let (follow_batches, _) = self.execute_plan(follow_plan).await?;
+            batches.extend(follow_batches);
+        }
+        Ok(batches)
+    }
+
+    pub async fn sail_jobs_count(&self) -> Result<i64> {
+        let batches = self
+            .sql_query("SELECT COUNT(*) AS n FROM system.execution.jobs")
+            .await?;
+        extract_scalar_i64(&batches)
+    }
+
+    pub async fn ensure_table_from_schema(
+        &self,
+        rest: &IcebergRestClient,
+        target: &str,
+        schema: &arrow::datatypes::Schema,
+    ) -> Result<()> {
+        validate_identifier(target, true)?;
+        match rest.load_table_fqn(target).await {
+            Ok(_) => Ok(()),
+            Err(IceAgeError::NotFound(_)) => {
+                rest.create_table_from_arrow(target, schema, BTreeMap::new())
+                    .await?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn write_arrow_to_branch(
+        &self,
+        target: &str,
+        branch: Option<&str>,
+        batches: &[RecordBatch],
+        snapshot_props: BTreeMap<String, String>,
+        append: bool,
+    ) -> Result<()> {
+        validate_identifier(target, true)?;
+        let table_name = if let Some(b) = branch {
+            validate_identifier(b, false)?;
+            format!("{target}.branch_{b}")
+        } else {
+            target.to_string()
+        };
+
+        let ipc_bytes = encode_arrow_ipc_stream(batches)?;
+        let mut options = BTreeMap::new();
+        for (k, v) in snapshot_props {
+            options.insert(format!("snapshot-property.{k}"), v);
+        }
+
+        let (mode, overwrite_condition) = if append {
+            (proto::WriteMode::Append as i32, None)
+        } else {
+            (
+                proto::WriteMode::Overwrite as i32,
+                Some(proto::Expression {
+                    expr_type: Some(proto::expression::ExprType::Literal(proto::Literal {
+                        literal_type: Some(proto::literal::LiteralType::Boolean(true)),
+                    })),
+                }),
+            )
+        };
+
+        let plan = proto::Plan {
+            op_type: Some(proto::plan::OpType::Command(proto::Command {
+                command_type: Some(proto::command::CommandType::WriteOperationV2(
+                    proto::WriteOperationV2 {
+                        input: Some(proto::Relation {
+                            rel_type: Some(proto::relation::RelType::LocalRelation(
+                                proto::LocalRelation {
+                                    data: Some(ipc_bytes),
+                                    schema: None,
+                                },
+                            )),
+                        }),
+                        table_name,
+                        provider: Some("iceberg".to_string()),
+                        options,
+                        table_properties: BTreeMap::new(),
+                        mode,
+                        overwrite_condition,
+                    },
+                )),
+            })),
+        };
+        let _ = self.execute_plan(plan).await?;
+        Ok(())
+    }
+
+    pub async fn create_branch(&self, target: &str, branch: &str) -> Result<()> {
+        validate_identifier(target, true)?;
+        validate_identifier(branch, false)?;
+        self.sql_exec(&format!("ALTER TABLE {target} CREATE BRANCH {branch}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fast_forward_branch(&self, target: &str, branch: &str) -> Result<()> {
+        validate_identifier(target, true)?;
+        validate_identifier(branch, false)?;
+        self.sql_exec(&format!(
+            "CALL lake.system.fast_forward('{target}', 'main', '{branch}')"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    pub async fn drop_branch(&self, target: &str, branch: &str) -> Result<()> {
+        validate_identifier(target, true)?;
+        validate_identifier(branch, false)?;
+        if branch == "main" {
+            return Err(IceAgeError::InvalidInput("cannot drop 'main' branch".into()));
+        }
+        self.sql_exec(&format!("ALTER TABLE {target} DROP BRANCH {branch}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rollback_to_snapshot(&self, target: &str, snapshot_id: i64) -> Result<()> {
+        validate_identifier(target, true)?;
+        self.sql_exec(&format!(
+            "CALL lake.system.rollback_to_snapshot('{target}', {snapshot_id})"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    pub async fn except_all_diff_count(&self, left_sql: &str, right_sql: &str) -> Result<i64> {
+        let query = format!(
+            "SELECT COUNT(*) AS n FROM ((({left_sql}) EXCEPT ALL ({right_sql})) UNION ALL (({right_sql}) EXCEPT ALL ({left_sql})))"
+        );
+        let batches = self.sql_query(&query).await?;
+        extract_scalar_i64(&batches)
+    }
+
+    pub async fn sample_diff_rows(
+        &self,
+        left_sql: &str,
+        right_sql: &str,
+        limit: usize,
+    ) -> Result<DiffPreview> {
+        let left_only_batches = self
+            .sql_query(&format!("SELECT COUNT(*) AS n FROM (({left_sql}) EXCEPT ALL ({right_sql}))"))
+            .await?;
+        let right_only_batches = self
+            .sql_query(&format!("SELECT COUNT(*) AS n FROM (({right_sql}) EXCEPT ALL ({left_sql}))"))
+            .await?;
+        let left_only_count = extract_scalar_i64(&left_only_batches)?;
+        let right_only_count = extract_scalar_i64(&right_only_batches)?;
+
+        let added_batches = if left_only_count > 0 && limit > 0 {
+            self.sql_query(&format!(
+                "SELECT * FROM (({left_sql}) EXCEPT ALL ({right_sql})) LIMIT {limit}"
+            ))
+            .await?
+        } else {
+            Vec::new()
+        };
+        let removed_batches = if right_only_count > 0 && limit > 0 {
+            self.sql_query(&format!(
+                "SELECT * FROM (({right_sql}) EXCEPT ALL ({left_sql})) LIMIT {limit}"
+            ))
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        Ok(DiffPreview {
+            symmetric_diff_count: left_only_count + right_only_count,
+            left_only_count,
+            right_only_count,
+            added_sample: batches_to_json_rows(&added_batches, limit),
+            removed_sample: batches_to_json_rows(&removed_batches, limit),
+        })
+    }
+
+    pub async fn check_gates(
+        &self,
+        table_or_branch_ref: &str,
+        gates: &[serde_json::Value],
+    ) -> Result<Vec<String>> {
+        validate_table_or_branch_ref(table_or_branch_ref)?;
+        let mut failures = Vec::new();
+        for gate in gates {
+            let check = gate
+                .get("check")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| IceAgeError::InvalidInput("gate missing 'check' field".into()))?;
+            let col = gate.get("column").and_then(|v| v.as_str());
+            match check {
+                "min_rows" => {
+                    let val = gate
+                        .get("value")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| IceAgeError::InvalidInput("min_rows gate missing integer 'value'".into()))?;
+                    let sql = format!("SELECT COUNT(*) >= {val} AS ok FROM {table_or_branch_ref}");
+                    let batches = self.sql_query(&sql).await?;
+                    if !extract_scalar_bool(&batches)? {
+                        failures.push(format!("min_rows({val})"));
+                    }
+                }
+                "unique" => {
+                    let c = col.ok_or_else(|| IceAgeError::InvalidInput("unique gate missing 'column'".into()))?;
+                    validate_identifier(c, false)?;
+                    let sql = format!(
+                        "SELECT COUNT(DISTINCT `{c}`) = COUNT(`{c}`) AS ok FROM {table_or_branch_ref}"
+                    );
+                    let batches = self.sql_query(&sql).await?;
+                    if !extract_scalar_bool(&batches)? {
+                        failures.push(format!("unique({c})"));
+                    }
+                }
+                "not_null" => {
+                    let c = col.ok_or_else(|| IceAgeError::InvalidInput("not_null gate missing 'column'".into()))?;
+                    validate_identifier(c, false)?;
+                    let sql = format!(
+                        "SELECT COUNT(`{c}`) = COUNT(*) AS ok FROM {table_or_branch_ref}"
+                    );
+                    let batches = self.sql_query(&sql).await?;
+                    if !extract_scalar_bool(&batches)? {
+                        failures.push(format!("not_null({c})"));
+                    }
+                }
+                "max_null_percent" => {
+                    let c = col.ok_or_else(|| {
+                        IceAgeError::InvalidInput("max_null_percent gate missing 'column'".into())
+                    })?;
+                    validate_identifier(c, false)?;
+                    let max_pct = gate
+                        .get("max_percent")
+                        .or_else(|| gate.get("value"))
+                        .and_then(|v| v.as_f64())
+                        .ok_or_else(|| {
+                            IceAgeError::InvalidInput("max_null_percent gate missing 'max_percent'".into())
+                        })?;
+                    let sql = format!(
+                        "SELECT CASE WHEN COUNT(*) = 0 THEN true ELSE ((COUNT(*) - COUNT(`{c}`)) * 100.0 / COUNT(*)) <= {max_pct} END AS ok FROM {table_or_branch_ref}"
+                    );
+                    let batches = self.sql_query(&sql).await?;
+                    if !extract_scalar_bool(&batches)? {
+                        failures.push(format!("max_null_percent({c}<={max_pct}%)"));
+                    }
+                }
+                "sql_assert" => {
+                    let raw_sql = gate
+                        .get("sql")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| IceAgeError::InvalidInput("sql_assert gate missing 'sql'".into()))?;
+                    let rendered = raw_sql.replace("{{table}}", table_or_branch_ref);
+                    let trimmed = rendered.trim();
+                    let query = if trimmed.to_ascii_uppercase().starts_with("SELECT ") {
+                        format!("SELECT * FROM ({trimmed}) AS gate_q")
+                    } else {
+                        format!("SELECT ({trimmed}) AS ok FROM {table_or_branch_ref}")
+                    };
+                    let batches = self.sql_query(&query).await?;
+                    if !extract_scalar_bool(&batches)? {
+                        failures.push(format!("sql_assert({raw_sql})"));
+                    }
+                }
+                "plugin" => {
+                    // Plugin gates are handled by CI/CD or caller with PluginExecutor.
+                    return Err(IceAgeError::Plugin(
+                        "plugin gate requires PluginExecutor".into(),
+                    ));
+                }
+                other => {
+                    return Err(IceAgeError::InvalidInput(format!("unknown gate {other:?}")));
+                }
+            }
+        }
+        Ok(failures)
+    }
+}
+
+/// Convert `sc://host:port` (or `sc+tls://`) to `http://host:port` (or `https://`).
+pub fn spark_connect_uri_to_http(uri: &str) -> Result<String> {
+    let trimmed = uri.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| IceAgeError::InvalidInput(format!("invalid Sail URL {uri:?}: {e}")))?;
+        return Ok(parsed.to_string().trim_end_matches('/').to_string());
+    }
+    let replaced = if let Some(rest) = trimmed.strip_prefix("sc+tls://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("sc://") {
+        format!("http://{rest}")
+    } else {
+        return Err(IceAgeError::InvalidInput(format!(
+            "unsupported Sail URI scheme (expected sc://): {uri:?}"
+        )));
+    };
+    let parsed = Url::parse(&replaced)
+        .map_err(|e| IceAgeError::InvalidInput(format!("invalid Sail URL {uri:?}: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| IceAgeError::InvalidInput(format!("Sail URL missing host: {uri:?}")))?;
+    let port = parsed.port().unwrap_or(15002);
+    Ok(format!("{}://{}:{}", parsed.scheme(), host, port))
+}
+
+/// Validate `ns.table` or `ns.table.branch_<name>` Spark Connect Iceberg table reference.
+pub fn validate_table_or_branch_ref(ref_str: &str) -> Result<&str> {
+    if let Some((base, branch_part)) = ref_str.rsplit_once(".branch_") {
+        validate_identifier(base, true)?;
+        validate_identifier(branch_part, false)?;
+        Ok(ref_str)
+    } else {
+        validate_identifier(ref_str, true)
+    }
+}
+
+/// Render a SQL transform template replacing `{{alias}}` with `<validated_table> VERSION AS OF <i64>`
+/// and wrapping in `SELECT * FROM (...) AS transform` so only a SELECT parses.
+pub fn render_bound_sql(
+    query: &str,
+    inputs: &BTreeMap<String, String>,
+    pins: &BTreeMap<String, i64>,
+) -> Result<String> {
+    let re = Regex::new(r"\{\{([^}]*)\}\}").expect("valid placeholder regex");
+    let mut out = String::with_capacity(query.len() + 64);
+    let mut last_end = 0;
+
+    for cap in re.captures_iter(query) {
+        let m = cap.get(0).unwrap();
+        out.push_str(&query[last_end..m.start()]);
+        let raw_alias = cap.get(1).unwrap().as_str().trim();
+        validate_alias(raw_alias)?;
+        let table = inputs.get(raw_alias).ok_or_else(|| {
+            IceAgeError::InvalidInput(format!("unknown input alias {{{{{raw_alias}}}}}",))
+        })?;
+        validate_identifier(table, true)?;
+        let pin = pins.get(raw_alias).ok_or_else(|| {
+            IceAgeError::InvalidInput(format!("missing snapshot pin for alias {raw_alias:?}"))
+        })?;
+        out.push_str(&format!("{table} VERSION AS OF {pin}"));
+        last_end = m.end();
+    }
+    out.push_str(&query[last_end..]);
+
+    if out.contains("{{") || out.contains("}}") {
+        return Err(IceAgeError::Security(
+            "malformed template placeholder in SQL query".into(),
+        ));
+    }
+
+    if has_unquoted_semicolon(&out) {
+        return Err(IceAgeError::Security(
+            "unquoted ';' (multi-statement SQL) is not allowed in SQL transforms".into(),
+        ));
+    }
+
+    Ok(format!("SELECT * FROM (\n{out}\n) AS transform"))
+}
+
+fn has_unquoted_semicolon(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b';' => return true,
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate quality gates directly on in-memory Arrow `RecordBatch`es (non-Sail fallback).
+/// Returns `SailNotConfigured` for `sql_assert` when Sail is absent.
+pub fn check_gates_arrow(
+    batches: &[RecordBatch],
+    gates: &[serde_json::Value],
+    catalog_id: &str,
+) -> Result<Vec<String>> {
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let mut failures = Vec::new();
+
+    for gate in gates {
+        let check = gate
+            .get("check")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IceAgeError::InvalidInput("gate missing 'check'".into()))?;
+        let col_name = gate.get("column").and_then(|v| v.as_str());
+
+        match check {
+            "min_rows" => {
+                let min_val = gate
+                    .get("value")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| IceAgeError::InvalidInput("min_rows missing integer 'value'".into()))?;
+                if (total_rows as u64) < min_val {
+                    failures.push(format!("min_rows({min_val})"));
+                }
+            }
+            "not_null" => {
+                let c = col_name
+                    .ok_or_else(|| IceAgeError::InvalidInput("not_null missing 'column'".into()))?;
+                validate_identifier(c, false)?;
+                let mut found_col = false;
+                let mut null_count = 0usize;
+                for b in batches {
+                    if let Ok(idx) = b.schema().index_of(c) {
+                        found_col = true;
+                        null_count += b.column(idx).null_count();
+                    }
+                }
+                if !found_col && total_rows > 0 {
+                    return Err(IceAgeError::InvalidInput(format!("column {c:?} not found in output")));
+                }
+                if null_count > 0 {
+                    failures.push(format!("not_null({c})"));
+                }
+            }
+            "unique" => {
+                let c = col_name
+                    .ok_or_else(|| IceAgeError::InvalidInput("unique missing 'column'".into()))?;
+                validate_identifier(c, false)?;
+                let mut seen: HashSet<CanonicalCell> = HashSet::new();
+                let mut duplicate = false;
+                let mut found_col = false;
+                for b in batches {
+                    if let Ok(idx) = b.schema().index_of(c) {
+                        found_col = true;
+                        let arr = b.column(idx).as_ref();
+                        for row in 0..b.num_rows() {
+                            if arr.is_null(row) {
+                                continue;
+                            }
+                            let cell = cell_value(arr, row);
+                            if !seen.insert(cell) {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                    }
+                    if duplicate {
+                        break;
+                    }
+                }
+                if !found_col && total_rows > 0 {
+                    return Err(IceAgeError::InvalidInput(format!("column {c:?} not found in output")));
+                }
+                if duplicate {
+                    failures.push(format!("unique({c})"));
+                }
+            }
+            "max_null_percent" => {
+                let c = col_name.ok_or_else(|| {
+                    IceAgeError::InvalidInput("max_null_percent missing 'column'".into())
+                })?;
+                validate_identifier(c, false)?;
+                let max_pct = gate
+                    .get("max_percent")
+                    .or_else(|| gate.get("value"))
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| {
+                        IceAgeError::InvalidInput("max_null_percent missing 'max_percent'".into())
+                    })?;
+                let mut found_col = false;
+                let mut nulls = 0usize;
+                for b in batches {
+                    if let Ok(idx) = b.schema().index_of(c) {
+                        found_col = true;
+                        nulls += b.column(idx).null_count();
+                    }
+                }
+                if !found_col && total_rows > 0 {
+                    return Err(IceAgeError::InvalidInput(format!("column {c:?} not found in output")));
+                }
+                let pct = if total_rows == 0 {
+                    0.0
+                } else {
+                    (nulls as f64 / total_rows as f64) * 100.0
+                };
+                if pct > max_pct {
+                    failures.push(format!("max_null_percent({c}<={max_pct}%)"));
+                }
+            }
+            "sql_assert" => {
+                return Err(IceAgeError::SailNotConfigured(catalog_id.to_string()));
+            }
+            "plugin" => {
+                return Err(IceAgeError::Plugin(
+                    "plugin gate requires PluginExecutor".into(),
+                ));
+            }
+            other => {
+                return Err(IceAgeError::InvalidInput(format!("unknown gate {other:?}")));
+            }
+        }
+    }
+    Ok(failures)
+}
+
+/// Arrow-native multiset (`EXCEPT ALL`) row diff between `left` and `right` batches.
+/// Aligns across the union of column names (treating missing columns as NULL), matching SQL `EXCEPT ALL`.
+pub fn arrow_diff_rows(
+    left: &[RecordBatch],
+    right: &[RecordBatch],
+    limit: usize,
+) -> Result<DiffPreview> {
+    let left_cols: BTreeSet<String> = left
+        .iter()
+        .flat_map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>())
+        .collect();
+    let right_cols: BTreeSet<String> = right
+        .iter()
+        .flat_map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>())
+        .collect();
+
+    let union_cols: Vec<String> = left_cols.union(&right_cols).cloned().collect();
+
+    let mut left_counts: HashMap<
+        Vec<(String, CanonicalCell)>,
+        (i64, serde_json::Map<String, serde_json::Value>),
+    > = HashMap::new();
+    let mut right_counts: HashMap<
+        Vec<(String, CanonicalCell)>,
+        (i64, serde_json::Map<String, serde_json::Value>),
+    > = HashMap::new();
+
+    for b in left {
+        for r in 0..b.num_rows() {
+            let key = named_row_key(b, r, &union_cols);
+            let entry = left_counts
+                .entry(key)
+                .or_insert_with(|| (0, row_to_json(b, r)));
+            entry.0 += 1;
+        }
+    }
+    for b in right {
+        for r in 0..b.num_rows() {
+            let key = named_row_key(b, r, &union_cols);
+            let entry = right_counts
+                .entry(key)
+                .or_insert_with(|| (0, row_to_json(b, r)));
+            entry.0 += 1;
+        }
+    }
+
+    let mut left_only_count = 0i64;
+    let mut right_only_count = 0i64;
+    let mut added_sample = Vec::new();
+    let mut removed_sample = Vec::new();
+
+    for (k, (l_cnt, json_row)) in &left_counts {
+        let r_cnt = right_counts.get(k).map(|(c, _)| *c).unwrap_or(0);
+        if *l_cnt > r_cnt {
+            let diff = l_cnt - r_cnt;
+            left_only_count += diff;
+            for _ in 0..diff {
+                if added_sample.len() < limit {
+                    added_sample.push(json_row.clone());
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (k, (r_cnt, json_row)) in &right_counts {
+        let l_cnt = left_counts.get(k).map(|(c, _)| *c).unwrap_or(0);
+        if *r_cnt > l_cnt {
+            let diff = r_cnt - l_cnt;
+            right_only_count += diff;
+            for _ in 0..diff {
+                if removed_sample.len() < limit {
+                    removed_sample.push(json_row.clone());
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(DiffPreview {
+        symmetric_diff_count: left_only_count + right_only_count,
+        left_only_count,
+        right_only_count,
+        added_sample,
+        removed_sample,
+    })
+}
+
+/// Catalog-aware execution bridge supporting both LakeSail-connected catalogs (e.g. `site-a`)
+/// and non-Sail catalogs (e.g. `site-b`) via Iceberg REST + `StorageRouter` + Arrow.
+pub struct CatalogBridge<'a> {
+    pub catalog_id: &'a str,
+    pub rest: &'a IcebergRestClient,
+    pub router: &'a StorageRouter,
+    pub sail: Option<&'a SailClient>,
+}
+
+impl<'a> CatalogBridge<'a> {
+    pub async fn create_branch(&self, fqn: &str, branch: &str) -> Result<()> {
+        if let Some(sail) = self.sail {
+            sail.create_branch(fqn, branch).await
+        } else {
+            self.rest.create_branch(fqn, branch, None).await?;
+            Ok(())
+        }
+    }
+
+    pub async fn fast_forward_branch(
+        &self,
+        fqn: &str,
+        branch: &str,
+        expected_main_snapshot: Option<i64>,
+    ) -> Result<()> {
+        if let Some(sail) = self.sail {
+            if let Some(expected) = expected_main_snapshot {
+                let loaded = self.rest.load_table_fqn(fqn).await?;
+                let actual = loaded.metadata.current_snapshot().map(|s| s.snapshot_id);
+                if actual != Some(expected) {
+                    return Err(IceAgeError::Conflict(format!(
+                        "main snapshot on {fqn} moved from {expected} to {actual:?}"
+                    )));
+                }
+            }
+            sail.fast_forward_branch(fqn, branch).await
+        } else {
+            self.rest
+                .fast_forward_branch(fqn, branch, expected_main_snapshot)
+                .await?;
+            Ok(())
+        }
+    }
+
+    pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<()> {
+        if let Some(sail) = self.sail {
+            sail.drop_branch(fqn, branch).await
+        } else {
+            self.rest.drop_branch(fqn, branch).await?;
+            Ok(())
+        }
+    }
+
+    pub async fn rollback_to_snapshot(&self, fqn: &str, snapshot_id: i64) -> Result<()> {
+        if let Some(sail) = self.sail {
+            sail.rollback_to_snapshot(fqn, snapshot_id).await
+        } else {
+            self.rest.rollback_to_snapshot(fqn, snapshot_id).await?;
+            Ok(())
+        }
+    }
+
+    pub async fn write_arrow_to_branch(
+        &self,
+        fqn: &str,
+        branch: Option<&str>,
+        batches: &[RecordBatch],
+        snapshot_props: BTreeMap<String, String>,
+    ) -> Result<i64> {
+        // Align schema & create table if missing via Iceberg REST first
+        let (loaded, aligned) = self.rest.align_arrow_to_table(fqn, batches).await?;
+        if let Some(sail) = self.sail {
+            // Brand-new tables (0 snapshots) cannot execute ALTER TABLE ... CREATE BRANCH on Sail;
+            // only fall back to REST + Parquet/Avro when writing onto a named branch of a 0-snapshot table.
+            if loaded.metadata.snapshots.is_empty() && branch.is_some() {
+                return write_arrow_snapshot(
+                    self.rest,
+                    self.router,
+                    fqn,
+                    branch,
+                    &aligned,
+                    snapshot_props,
+                )
+                .await;
+            }
+            if let Some(b) = branch {
+                if !loaded.metadata.refs.contains_key(b) {
+                    sail.create_branch(fqn, b).await?;
+                }
+            }
+            sail.write_arrow_to_branch(fqn, branch, &aligned, snapshot_props, false)
+                .await?;
+            let refreshed = self.rest.load_table_fqn(fqn).await?;
+            let snap_id = if let Some(b) = branch {
+                refreshed
+                    .metadata
+                    .refs
+                    .get(b)
+                    .map(|r| r.snapshot_id)
+                    .ok_or_else(|| IceAgeError::Iceberg(format!("branch {b} missing after Sail write")))?
+            } else {
+                refreshed
+                    .metadata
+                    .current_snapshot()
+                    .map(|s| s.snapshot_id)
+                    .ok_or_else(|| IceAgeError::Iceberg("main snapshot missing after Sail write".into()))?
+            };
+            Ok(snap_id)
+        } else {
+            write_arrow_snapshot(self.rest, self.router, fqn, branch, &aligned, snapshot_props).await
+        }
+    }
+
+    pub async fn check_gates(
+        &self,
+        fqn: &str,
+        branch: Option<&str>,
+        batches: Option<&[RecordBatch]>,
+        gates: &[serde_json::Value],
+    ) -> Result<Vec<String>> {
+        if let Some(sail) = self.sail {
+            let target_ref = match branch {
+                Some(b) => format!("{fqn}.branch_{b}"),
+                None => fqn.to_string(),
+            };
+            sail.check_gates(&target_ref, gates).await
+        } else if let Some(b) = batches {
+            check_gates_arrow(b, gates, self.catalog_id)
+        } else {
+            let loaded = self.rest.load_table_fqn(fqn).await?;
+            let scanned = scan_table(self.router, &loaded.metadata, branch, None).await?;
+            check_gates_arrow(&scanned, gates, self.catalog_id)
+        }
+    }
+
+    pub async fn diff_branch(
+        &self,
+        fqn: &str,
+        branch: &str,
+        limit: usize,
+    ) -> Result<DiffPreview> {
+        validate_identifier(fqn, true)?;
+        validate_identifier(branch, false)?;
+        let loaded = self.rest.load_table_fqn(fqn).await?;
+        let has_main = loaded.metadata.refs.contains_key("main")
+            || loaded.metadata.current_snapshot().is_some();
+
+        if let Some(sail) = self.sail {
+            if !has_main {
+                let count_batches = sail
+                    .sql_query(&format!("SELECT COUNT(*) AS n FROM {fqn}.branch_{branch}"))
+                    .await?;
+                let left_only_count = extract_scalar_i64(&count_batches)?;
+                let added_batches = if left_only_count > 0 && limit > 0 {
+                    sail.sql_query(&format!(
+                        "SELECT * FROM {fqn}.branch_{branch} LIMIT {limit}"
+                    ))
+                    .await?
+                } else {
+                    Vec::new()
+                };
+                return Ok(DiffPreview {
+                    symmetric_diff_count: left_only_count,
+                    left_only_count,
+                    right_only_count: 0,
+                    added_sample: batches_to_json_rows(&added_batches, limit),
+                    removed_sample: Vec::new(),
+                });
+            }
+
+            let branch_schema = loaded
+                .metadata
+                .refs
+                .get(branch)
+                .and_then(|r| loaded.metadata.snapshot_by_id(r.snapshot_id))
+                .and_then(|s| s.schema_id)
+                .and_then(|sid| loaded.metadata.schemas.iter().find(|sc| sc.schema_id == sid))
+                .or_else(|| loaded.metadata.current_schema());
+            let main_schema = loaded
+                .metadata
+                .current_snapshot()
+                .and_then(|s| s.schema_id)
+                .and_then(|sid| loaded.metadata.schemas.iter().find(|sc| sc.schema_id == sid))
+                .or_else(|| loaded.metadata.current_schema());
+
+            let (left_proj, right_proj) = match (branch_schema, main_schema) {
+                (Some(bs), Some(ms))
+                    if bs.fields.len() != ms.fields.len()
+                        || bs
+                            .fields
+                            .iter()
+                            .zip(&ms.fields)
+                            .any(|(a, b)| a.name != b.name || a.field_type != b.field_type) =>
+                {
+                    build_diff_projections(bs, ms)?
+                }
+                _ => ("*".to_string(), "*".to_string()),
+            };
+
+            let left = format!("SELECT {left_proj} FROM {fqn}.branch_{branch}");
+            let right = format!("SELECT {right_proj} FROM {fqn}");
+            sail.sample_diff_rows(&left, &right, limit).await
+        } else {
+            let left = scan_table(self.router, &loaded.metadata, Some(branch), None).await?;
+            let right = if has_main {
+                scan_table(self.router, &loaded.metadata, Some("main"), None).await?
+            } else {
+                Vec::new()
+            };
+            arrow_diff_rows(&left, &right, limit)
+        }
+    }
+}
+
+fn iceberg_type_to_spark_sql(val: &serde_json::Value) -> Option<String> {
+    let s = val.as_str()?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "boolean" => Some("BOOLEAN".to_string()),
+        "int" => Some("INT".to_string()),
+        "long" => Some("BIGINT".to_string()),
+        "float" => Some("FLOAT".to_string()),
+        "double" => Some("DOUBLE".to_string()),
+        "string" => Some("STRING".to_string()),
+        "date" => Some("DATE".to_string()),
+        "timestamp" | "timestamptz" => Some("TIMESTAMP".to_string()),
+        "binary" => Some("BINARY".to_string()),
+        _ if s.starts_with("decimal(") && s.ends_with(')') => {
+            let inner = &s[8..s.len() - 1];
+            let (p_s, sc_s) = inner.split_once(',')?;
+            let p: u8 = p_s.trim().parse().ok()?;
+            let sc: i8 = sc_s.trim().parse().ok()?;
+            Some(format!("DECIMAL({p}, {sc})"))
+        }
+        _ => None,
+    }
+}
+
+/// Build aligned `(left_projection, right_projection)` SQL select lists over the ordered union
+/// of `bs` (branch) and `ms` (main) schemas so `EXCEPT ALL` detects additive/removed/widened columns.
+pub fn build_diff_projections(
+    bs: &iceage_storage::iceberg::IcebergSchema,
+    ms: &iceage_storage::iceberg::IcebergSchema,
+) -> Result<(String, String)> {
+    let bs_map: HashMap<&str, &iceage_storage::iceberg::IcebergField> =
+        bs.fields.iter().map(|f| (f.name.as_str(), f)).collect();
+    let ms_map: HashMap<&str, &iceage_storage::iceberg::IcebergField> =
+        ms.fields.iter().map(|f| (f.name.as_str(), f)).collect();
+
+    let mut ordered_names: Vec<&str> = Vec::with_capacity(bs.fields.len() + ms.fields.len());
+    let mut seen: HashSet<&str> = HashSet::new();
+    for f in &bs.fields {
+        if seen.insert(f.name.as_str()) {
+            ordered_names.push(f.name.as_str());
+        }
+    }
+    for f in &ms.fields {
+        if seen.insert(f.name.as_str()) {
+            ordered_names.push(f.name.as_str());
+        }
+    }
+
+    let mut left_cols = Vec::with_capacity(ordered_names.len());
+    let mut right_cols = Vec::with_capacity(ordered_names.len());
+    for name in ordered_names {
+        validate_identifier(name, false)?;
+        match (bs_map.get(name), ms_map.get(name)) {
+            (Some(bf), Some(mf)) => {
+                if bf.field_type == mf.field_type {
+                    left_cols.push(format!("`{name}`"));
+                    right_cols.push(format!("`{name}`"));
+                } else {
+                    left_cols.push(format!("CAST(`{name}` AS STRING) AS `{name}`"));
+                    right_cols.push(format!("CAST(`{name}` AS STRING) AS `{name}`"));
+                }
+            }
+            (Some(bf), None) => match iceberg_type_to_spark_sql(&bf.field_type) {
+                Some(ty) => {
+                    left_cols.push(format!("`{name}`"));
+                    right_cols.push(format!("CAST(NULL AS {ty}) AS `{name}`"));
+                }
+                None => {
+                    left_cols.push(format!("CAST(`{name}` AS STRING) AS `{name}`"));
+                    right_cols.push(format!("CAST(NULL AS STRING) AS `{name}`"));
+                }
+            },
+            (None, Some(mf)) => match iceberg_type_to_spark_sql(&mf.field_type) {
+                Some(ty) => {
+                    left_cols.push(format!("CAST(NULL AS {ty}) AS `{name}`"));
+                    right_cols.push(format!("`{name}`"));
+                }
+                None => {
+                    left_cols.push(format!("CAST(NULL AS STRING) AS `{name}`"));
+                    right_cols.push(format!("CAST(`{name}` AS STRING) AS `{name}`"));
+                }
+            },
+            (None, None) => unreachable!(),
+        }
+    }
+
+    Ok((left_cols.join(", "), right_cols.join(", ")))
+}
+
+pub fn encode_arrow_ipc_stream(batches: &[RecordBatch]) -> Result<Vec<u8>> {
+    let schema: SchemaRef = batches
+        .first()
+        .map(|b| b.schema())
+        .ok_or_else(|| IceAgeError::Execution("cannot encode empty batch list without schema".into()))?;
+    let mut buf = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut buf, &schema)
+            .map_err(|e| IceAgeError::Execution(format!("Arrow IPC stream writer init failed: {e}")))?;
+        for b in batches {
+            writer
+                .write(b)
+                .map_err(|e| IceAgeError::Execution(format!("Arrow IPC stream write failed: {e}")))?;
+        }
+        writer
+            .finish()
+            .map_err(|e| IceAgeError::Execution(format!("Arrow IPC stream finish failed: {e}")))?;
+    }
+    Ok(buf)
+}
+
+pub fn decode_arrow_ipc_stream(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
+    if bytes.is_empty() {
+        return Err(IceAgeError::TransformFailed("empty Arrow IPC output".into()));
+    }
+    let reader = StreamReader::try_new(Cursor::new(bytes), None)
+        .map_err(|e| IceAgeError::TransformFailed(format!("invalid Arrow IPC stream: {e}")))?;
+    let mut out = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res
+            .map_err(|e| IceAgeError::TransformFailed(format!("Arrow IPC batch decode error: {e}")))?;
+        out.push(batch);
+    }
+    Ok(out)
+}
+
+fn extract_scalar_i64(batches: &[RecordBatch]) -> Result<i64> {
+    for b in batches {
+        if b.num_rows() > 0 && b.num_columns() > 0 {
+            let col = b.column(0);
+            if col.is_null(0) {
+                return Err(IceAgeError::Execution("expected integer result, got NULL".into()));
+            }
+            if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+                return Ok(a.value(0));
+            }
+            if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+                return Ok(a.value(0) as i64);
+            }
+            if let Some(a) = col.as_any().downcast_ref::<UInt64Array>() {
+                return Ok(a.value(0) as i64);
+            }
+            if let Some(a) = col.as_any().downcast_ref::<UInt32Array>() {
+                return Ok(a.value(0) as i64);
+            }
+            return Err(IceAgeError::Execution(format!(
+                "unexpected scalar integer type {:?}",
+                col.data_type()
+            )));
+        }
+    }
+    Err(IceAgeError::Execution("query returned no rows".into()))
+}
+
+fn extract_scalar_bool(batches: &[RecordBatch]) -> Result<bool> {
+    for b in batches {
+        if b.num_rows() > 0 && b.num_columns() > 0 {
+            let col = b.column(0);
+            if col.is_null(0) {
+                return Ok(false);
+            }
+            if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
+                return Ok(a.value(0));
+            }
+            if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+                return Ok(a.value(0) != 0);
+            }
+            if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+                return Ok(a.value(0) != 0);
+            }
+            return Err(IceAgeError::Execution(format!(
+                "unexpected scalar boolean type {:?}",
+                col.data_type()
+            )));
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonicalCell {
+    Null,
+    Bool(bool),
+    Int(i128),
+    FloatBits(u64),
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
+fn cell_value(arr: &dyn Array, row: usize) -> CanonicalCell {
+    if arr.is_null(row) {
+        return CanonicalCell::Null;
+    }
+    match arr.data_type() {
+        DataType::Boolean => CanonicalCell::Bool(
+            arr.as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .value(row),
+        ),
+        DataType::Int8 => CanonicalCell::Int(arr.as_any().downcast_ref::<Int8Array>().unwrap().value(row) as i128),
+        DataType::Int16 => CanonicalCell::Int(arr.as_any().downcast_ref::<Int16Array>().unwrap().value(row) as i128),
+        DataType::Int32 => CanonicalCell::Int(arr.as_any().downcast_ref::<Int32Array>().unwrap().value(row) as i128),
+        DataType::Int64 => CanonicalCell::Int(arr.as_any().downcast_ref::<Int64Array>().unwrap().value(row) as i128),
+        DataType::UInt8 => CanonicalCell::Int(arr.as_any().downcast_ref::<UInt8Array>().unwrap().value(row) as i128),
+        DataType::UInt16 => CanonicalCell::Int(arr.as_any().downcast_ref::<UInt16Array>().unwrap().value(row) as i128),
+        DataType::UInt32 => CanonicalCell::Int(arr.as_any().downcast_ref::<UInt32Array>().unwrap().value(row) as i128),
+        DataType::UInt64 => CanonicalCell::Int(arr.as_any().downcast_ref::<UInt64Array>().unwrap().value(row) as i128),
+        DataType::Float32 => {
+            let v = arr.as_any().downcast_ref::<Float32Array>().unwrap().value(row) as f64;
+            let norm = if v == 0.0 { 0.0 } else { v };
+            CanonicalCell::FloatBits(norm.to_bits())
+        }
+        DataType::Float64 => {
+            let v = arr.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
+            let norm = if v == 0.0 { 0.0 } else { v };
+            CanonicalCell::FloatBits(norm.to_bits())
+        }
+        DataType::Decimal128(_, _) => CanonicalCell::Int(
+            arr.as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(row),
+        ),
+        DataType::Utf8 => CanonicalCell::Str(
+            arr.as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(row)
+                .to_string(),
+        ),
+        DataType::LargeUtf8 => CanonicalCell::Str(
+            arr.as_any()
+                .downcast_ref::<LargeStringArray>()
+                .unwrap()
+                .value(row)
+                .to_string(),
+        ),
+        DataType::Date32 => CanonicalCell::Int(arr.as_any().downcast_ref::<Date32Array>().unwrap().value(row) as i128),
+        DataType::Date64 => CanonicalCell::Int(arr.as_any().downcast_ref::<Date64Array>().unwrap().value(row) as i128),
+        DataType::Timestamp(u, _) => match u {
+            arrow::datatypes::TimeUnit::Second => CanonicalCell::Int(
+                arr.as_any()
+                    .downcast_ref::<TimestampSecondArray>()
+                    .unwrap()
+                    .value(row) as i128,
+            ),
+            arrow::datatypes::TimeUnit::Millisecond => CanonicalCell::Int(
+                arr.as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .value(row) as i128,
+            ),
+            arrow::datatypes::TimeUnit::Microsecond => CanonicalCell::Int(
+                arr.as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .value(row) as i128,
+            ),
+            arrow::datatypes::TimeUnit::Nanosecond => CanonicalCell::Int(
+                arr.as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .unwrap()
+                    .value(row) as i128,
+            ),
+        },
+        DataType::Binary => CanonicalCell::Bytes(
+            arr.as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .value(row)
+                .to_vec(),
+        ),
+        DataType::LargeBinary => CanonicalCell::Bytes(
+            arr.as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .unwrap()
+                .value(row)
+                .to_vec(),
+        ),
+        _ => CanonicalCell::Str(format!("{:?}", cell_json(arr, row))),
+    }
+}
+
+fn named_row_key(
+    batch: &RecordBatch,
+    row: usize,
+    cols: &[String],
+) -> Vec<(String, CanonicalCell)> {
+    cols.iter()
+        .map(|name| {
+            let cell = match batch.schema().index_of(name) {
+                Ok(idx) => cell_value(batch.column(idx).as_ref(), row),
+                Err(_) => CanonicalCell::Null,
+            };
+            (name.clone(), cell)
+        })
+        .collect()
+}
+
+pub fn cell_json(arr: &dyn Array, row: usize) -> serde_json::Value {
+    if arr.is_null(row) {
+        return serde_json::Value::Null;
+    }
+    match arr.data_type() {
+        DataType::Boolean => serde_json::json!(arr.as_any().downcast_ref::<BooleanArray>().unwrap().value(row)),
+        DataType::Int8 => serde_json::json!(arr.as_any().downcast_ref::<Int8Array>().unwrap().value(row)),
+        DataType::Int16 => serde_json::json!(arr.as_any().downcast_ref::<Int16Array>().unwrap().value(row)),
+        DataType::Int32 => serde_json::json!(arr.as_any().downcast_ref::<Int32Array>().unwrap().value(row)),
+        DataType::Int64 => serde_json::json!(arr.as_any().downcast_ref::<Int64Array>().unwrap().value(row)),
+        DataType::UInt8 => serde_json::json!(arr.as_any().downcast_ref::<UInt8Array>().unwrap().value(row)),
+        DataType::UInt16 => serde_json::json!(arr.as_any().downcast_ref::<UInt16Array>().unwrap().value(row)),
+        DataType::UInt32 => serde_json::json!(arr.as_any().downcast_ref::<UInt32Array>().unwrap().value(row)),
+        DataType::UInt64 => serde_json::json!(arr.as_any().downcast_ref::<UInt64Array>().unwrap().value(row)),
+        DataType::Float32 => serde_json::json!(arr.as_any().downcast_ref::<Float32Array>().unwrap().value(row)),
+        DataType::Float64 => serde_json::json!(arr.as_any().downcast_ref::<Float64Array>().unwrap().value(row)),
+        DataType::Utf8 => serde_json::json!(arr.as_any().downcast_ref::<StringArray>().unwrap().value(row)),
+        DataType::LargeUtf8 => serde_json::json!(arr.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row)),
+        DataType::Date32 => {
+            let days = arr.as_any().downcast_ref::<Date32Array>().unwrap().value(row);
+            let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let d = epoch + chrono::Duration::days(days as i64);
+            serde_json::json!(d.to_string())
+        }
+        DataType::Date64 => {
+            let ms = arr.as_any().downcast_ref::<Date64Array>().unwrap().value(row);
+            let dt = DateTime::from_timestamp_millis(ms).unwrap_or_default();
+            serde_json::json!(dt.date_naive().to_string())
+        }
+        DataType::Timestamp(u, _) => {
+            let raw = match u {
+                arrow::datatypes::TimeUnit::Second => {
+                    arr.as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(row) * 1_000_000
+                }
+                arrow::datatypes::TimeUnit::Millisecond => {
+                    arr.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(row) * 1_000
+                }
+                arrow::datatypes::TimeUnit::Microsecond => {
+                    arr.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row)
+                }
+                arrow::datatypes::TimeUnit::Nanosecond => {
+                    arr.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row) / 1_000
+                }
+            };
+            let dt = DateTime::from_timestamp_micros(raw).unwrap_or_default();
+            serde_json::json!(dt.to_rfc3339())
+        }
+        DataType::Decimal128(_, sc) => {
+            let raw = arr.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
+            let scale = (*sc).max(0) as u32;
+            let div = 10f64.powi(scale as i32);
+            serde_json::json!((raw as f64) / div)
+        }
+        DataType::Binary => serde_json::json!(hex::encode(
+            arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row)
+        )),
+        DataType::LargeBinary => serde_json::json!(hex::encode(
+            arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row)
+        )),
+        _ => serde_json::json!(format!("{:?}", arr.data_type())),
+    }
+}
+
+pub fn row_to_json(batch: &RecordBatch, row: usize) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for (idx, field) in batch.schema().fields().iter().enumerate() {
+        map.insert(field.name().clone(), cell_json(batch.column(idx).as_ref(), row));
+    }
+    map
+}
+
+pub fn batches_to_json_rows(
+    batches: &[RecordBatch],
+    limit: usize,
+) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    let mut out = Vec::new();
+    for b in batches {
+        for r in 0..b.num_rows() {
+            if out.len() >= limit {
+                return out;
+            }
+            out.push(row_to_json(b, r));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::Field;
+    use std::sync::Arc;
+
+    #[test]
+    fn render_bound_sql_validates_and_pins() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("orders".into(), "raw.orders".into());
+        let mut pins = BTreeMap::new();
+        pins.insert("orders".into(), 987654321i64);
+
+        let sql = render_bound_sql("SELECT id, amount FROM {{ orders }}", &inputs, &pins).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM (\nSELECT id, amount FROM raw.orders VERSION AS OF 987654321\n) AS transform"
+        );
+    }
+
+    #[test]
+    fn render_bound_sql_rejects_injection_and_unknown_alias() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("orders".into(), "raw.orders; DROP TABLE x".into());
+        let mut pins = BTreeMap::new();
+        pins.insert("orders".into(), 1);
+        assert!(render_bound_sql("SELECT * FROM {{orders}}", &inputs, &pins).is_err());
+
+        let mut safe_inputs = BTreeMap::new();
+        safe_inputs.insert("orders".into(), "raw.orders".into());
+        assert!(render_bound_sql("SELECT * FROM {{bad; DROP}}", &safe_inputs, &pins).is_err());
+        assert!(render_bound_sql("SELECT * FROM {{missing}}", &safe_inputs, &pins).is_err());
+        assert!(render_bound_sql("SELECT * FROM {{orders", &safe_inputs, &pins).is_err());
+        // Unquoted semicolon (multi-statement SQL) must be rejected
+        assert!(render_bound_sql("SELECT * FROM {{orders}}; DROP TABLE raw.orders", &safe_inputs, &pins).is_err());
+        assert!(render_bound_sql("SELECT * FROM {{orders}};", &safe_inputs, &pins).is_err());
+        // Quoted/comment semicolons must still be allowed
+        assert!(render_bound_sql("SELECT * FROM {{orders}} WHERE note = 'a;b' -- ok;comment", &safe_inputs, &pins).is_ok());
+    }
+
+    #[test]
+    fn arrow_native_gates_and_sail_not_configured_for_sql_assert() {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("val", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(2)])),
+                Arc::new(Float64Array::from(vec![Some(1.0), None, Some(3.0)])),
+            ],
+        )
+        .unwrap();
+
+        let pass = check_gates_arrow(
+            &[batch.clone()],
+            &[
+                serde_json::json!({"check": "min_rows", "value": 3}),
+                serde_json::json!({"check": "not_null", "column": "id"}),
+                serde_json::json!({"check": "max_null_percent", "column": "val", "max_percent": 34.0}),
+            ],
+            "site-b",
+        )
+        .unwrap();
+        assert!(pass.is_empty());
+
+        let fail = check_gates_arrow(
+            &[batch.clone()],
+            &[
+                serde_json::json!({"check": "min_rows", "value": 10}),
+                serde_json::json!({"check": "unique", "column": "id"}),
+                serde_json::json!({"check": "not_null", "column": "val"}),
+                serde_json::json!({"check": "max_null_percent", "column": "val", "max_percent": 10.0}),
+            ],
+            "site-b",
+        )
+        .unwrap();
+        assert_eq!(fail.len(), 4);
+
+        let err = check_gates_arrow(
+            &[batch],
+            &[serde_json::json!({"check": "sql_assert", "sql": "COUNT(*) > 0"})],
+            "site-b",
+        )
+        .unwrap_err();
+        assert!(matches!(err, IceAgeError::SailNotConfigured(ref c) if c == "site-b"));
+    }
+
+    #[test]
+    fn arrow_diff_rows_computes_multiset_except_all() {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let left = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "a", "b", "c"])),
+            ],
+        )
+        .unwrap();
+        let right = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 4])),
+                Arc::new(StringArray::from(vec!["a", "b", "d"])),
+            ],
+        )
+        .unwrap();
+
+        let diff = arrow_diff_rows(&[left], &[right], 10).unwrap();
+        // Left has extra (1, "a") and (3, "c") -> 2
+        // Right has extra (4, "d") -> 1
+        assert_eq!(diff.left_only_count, 2);
+        assert_eq!(diff.right_only_count, 1);
+        assert_eq!(diff.symmetric_diff_count, 3);
+        assert_eq!(diff.added_sample.len(), 2);
+        assert_eq!(diff.removed_sample.len(), 1);
+    }
+
+    #[test]
+    fn arrow_diff_rows_aligns_reordered_and_divergent_columns_by_name() {
+        let left_schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let right_schema_reordered = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let left = RecordBatch::try_new(
+            left_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        let right = RecordBatch::try_new(
+            right_schema_reordered,
+            vec![
+                Arc::new(StringArray::from(vec!["b", "a"])),
+                Arc::new(Int64Array::from(vec![2, 1])),
+            ],
+        )
+        .unwrap();
+
+        let diff = arrow_diff_rows(&[left.clone()], &[right], 10).unwrap();
+        assert_eq!(diff.symmetric_diff_count, 0);
+
+        // Divergent schema: additive column with non-null values is detected via column union
+        let evolved_schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("extra", DataType::Int64, true),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let evolved = RecordBatch::try_new(
+            evolved_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ],
+        )
+        .unwrap();
+        let diff_evolved = arrow_diff_rows(&[evolved], &[left.clone()], 10).unwrap();
+        assert_eq!(diff_evolved.left_only_count, 2);
+        assert_eq!(diff_evolved.right_only_count, 2);
+        assert_eq!(diff_evolved.symmetric_diff_count, 4);
+
+        // Additive nullable column with all NULL values matches missing column in EXCEPT ALL semantics
+        let evolved_nulls = RecordBatch::try_new(
+            evolved_schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(Int64Array::from(vec![None, None])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ],
+        )
+        .unwrap();
+        let diff_nulls = arrow_diff_rows(&[evolved_nulls], &[left], 10).unwrap();
+        assert_eq!(diff_nulls.symmetric_diff_count, 0);
+    }
+
+    #[test]
+    fn build_diff_projections_handles_additive_removed_and_widened_columns() {
+        use iceage_storage::iceberg::{IcebergField, IcebergSchema};
+
+        let ms = IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: 0,
+            fields: vec![
+                IcebergField { id: 1, name: "id".into(), required: true, field_type: serde_json::json!("int"), doc: None },
+                IcebergField { id: 2, name: "amount".into(), required: false, field_type: serde_json::json!("double"), doc: None },
+                IcebergField { id: 3, name: "legacy".into(), required: false, field_type: serde_json::json!("long"), doc: None },
+            ],
+        };
+        let bs = IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: 1,
+            fields: vec![
+                IcebergField { id: 1, name: "id".into(), required: true, field_type: serde_json::json!("long"), doc: None },
+                IcebergField { id: 2, name: "amount".into(), required: false, field_type: serde_json::json!("double"), doc: None },
+                IcebergField { id: 4, name: "tag".into(), required: false, field_type: serde_json::json!("string"), doc: None },
+            ],
+        };
+
+        let (left_proj, right_proj) = build_diff_projections(&bs, &ms).unwrap();
+        assert_eq!(
+            left_proj,
+            "CAST(`id` AS STRING) AS `id`, `amount`, `tag`, CAST(NULL AS BIGINT) AS `legacy`"
+        );
+        assert_eq!(
+            right_proj,
+            "CAST(`id` AS STRING) AS `id`, `amount`, CAST(NULL AS STRING) AS `tag`, `legacy`"
+        );
+    }
+
+    #[test]
+    fn spark_connect_uri_conversion() {
+        assert_eq!(
+            spark_connect_uri_to_http("sc://127.0.0.1:15051").unwrap(),
+            "http://127.0.0.1:15051"
+        );
+        assert_eq!(
+            spark_connect_uri_to_http("sc+tls://sail.internal:15002").unwrap(),
+            "https://sail.internal:15002"
+        );
+        assert!(spark_connect_uri_to_http("ftp://bad:123").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live LakeSail at sc://127.0.0.1:15051"]
+    async fn live_sail_jobs_count_smoke() {
+        let client = SailClient::connect("sc://127.0.0.1:15051").await.unwrap();
+        let n = client.sail_jobs_count().await.unwrap();
+        assert!(n >= 0);
+        let batches = client.sql_query("SELECT 1 AS ok").await.unwrap();
+        assert_eq!(extract_scalar_i64(&batches).unwrap(), 1);
+        client.release_session().await.unwrap();
+    }
+}

@@ -1,0 +1,11 @@
+target/
+.iceage/
+node_modules/
+web/dist/
+__pycache__/
+*.pyc
+playwright-report/
+test-results/
+*.log
+*.db-wal
+*.db-shm

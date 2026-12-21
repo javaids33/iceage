@@ -1,0 +1,53 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: "Raw ingestion tables managed by IceAge"
+    tables:
+      - name: orders
+        description: "Raw incoming e-commerce orders"
+
+models:
+  - name: stg_orders
+    description: "Staging orders model normalized from raw.orders"
+    columns:
+      - name: order_id
+        description: "Primary key for orders"
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        description: "Customer identifier"
+        tests:
+          - not_null
+      - name: status
+        description: "Normalized order lifecycle status"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['paid', 'shipped', 'pending', 'refunded']
+      - name: amount_usd
+        description: "Order gross amount in USD"
+        tests:
+          - not_null
+
+  - name: mart_orders_summary
+    description: "Daily order count and revenue summary by status"
+    columns:
+      - name: order_date
+        description: "Calendar date of order"
+        tests:
+          - not_null
+      - name: status
+        description: "Order status bucket"
+        tests:
+          - not_null
+      - name: order_count
+        description: "Total orders in bucket"
+        tests:
+          - not_null
+      - name: total_revenue_usd
+        description: "Sum of order USD amounts"
+        tests:
+          - not_null
