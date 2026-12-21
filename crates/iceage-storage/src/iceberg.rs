@@ -1418,6 +1418,9 @@ pub const MAX_NATIVE_FORMAT_VERSION: i32 = 2;
 /// Field id of the `file_path` column of position delete files.
 const POS_DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
 
+/// Arrow field metadata key under which the Parquet reader exposes Iceberg field ids.
+const PARQUET_FIELD_ID_KEY: &str = parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
 /// Refuse tables in a format version the native reader and writer do not implement.
 pub fn check_native_format_version(metadata: &TableMetadata, what: &str) -> Result<()> {
     if metadata.format_version > MAX_NATIVE_FORMAT_VERSION {
@@ -1777,6 +1780,96 @@ async fn load_position_delete_file(
     Ok(out)
 }
 
+/// How data file columns map onto the snapshot's Iceberg schema.
+struct ReadProjection {
+    fields: Vec<IcebergField>,
+    /// Arrow type per field (`None` for types kept as the file has them, e.g. nested).
+    types: Vec<Option<DataType>>,
+    /// Per field: whether matching by name is safe for files without field ids (no column of
+    /// the table's history was renamed to or from this name, or dropped and re-added under it).
+    name_match_safe: Vec<bool>,
+}
+
+impl ReadProjection {
+    fn new(metadata: &TableMetadata, schema: &IcebergSchema) -> Self {
+        let mut name_match_safe = Vec::with_capacity(schema.fields.len());
+        for f in &schema.fields {
+            let renamed = metadata
+                .schemas
+                .iter()
+                .flat_map(|s| s.fields.iter())
+                .any(|o| (o.id == f.id) != (o.name == f.name));
+            name_match_safe.push(!renamed);
+        }
+        Self {
+            types: schema
+                .fields
+                .iter()
+                .map(|f| {
+                    f.field_type
+                        .is_string()
+                        .then(|| iceberg_type_to_arrow(&f.field_type).ok())
+                        .flatten()
+                })
+                .collect(),
+            fields: schema.fields.clone(),
+            name_match_safe,
+        }
+    }
+
+    /// Project one batch of `path` onto the schema: by Iceberg field id when the file carries
+    /// field ids, else by name where that is safe; columns the file lacks are NULL.
+    fn apply(&self, path: &str, batch: &RecordBatch) -> Result<RecordBatch> {
+        let schema = batch.schema();
+        let ids: Vec<Option<i32>> = schema
+            .fields()
+            .iter()
+            .map(|f| {
+                f.metadata()
+                    .get(PARQUET_FIELD_ID_KEY)
+                    .and_then(|v| v.parse().ok())
+            })
+            .collect();
+        let has_ids = ids.iter().any(Option::is_some);
+        let mut cols = Vec::with_capacity(self.fields.len());
+        let mut out_fields = Vec::with_capacity(self.fields.len());
+        for (i, f) in self.fields.iter().enumerate() {
+            let idx = if has_ids {
+                ids.iter().position(|id| *id == Some(f.id))
+            } else {
+                let idx = schema.index_of(&f.name).ok();
+                if !self.name_match_safe[i] {
+                    return Err(IceAgeError::UnsupportedTable(format!(
+                        "data file {path} has no Iceberg field ids, and column {:?} was renamed or \
+                         dropped and re-added in the table's history, so matching it by name could \
+                         return another column's values. Rewrite the table's data files with an \
+                         Iceberg writer (for example rewrite_data_files) first.",
+                        f.name
+                    )));
+                }
+                idx
+            };
+            let col = match (idx, &self.types[i]) {
+                (Some(c), Some(dt)) if batch.column(c).data_type() != dt => {
+                    cast(batch.column(c).as_ref(), dt).map_err(|e| {
+                        IceAgeError::Iceberg(format!(
+                            "data file {path}: column {:?} cannot be read as {dt:?}: {e}",
+                            f.name
+                        ))
+                    })?
+                }
+                (Some(c), _) => batch.column(c).clone(),
+                (None, Some(dt)) => new_null_array(dt, batch.num_rows()),
+                (None, None) => new_null_array(&DataType::Utf8, batch.num_rows()),
+            };
+            out_fields.push(ArrowField::new(&f.name, col.data_type().clone(), true));
+            cols.push(col);
+        }
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(out_fields)), cols)
+            .map_err(|e| IceAgeError::Iceberg(format!("data file {path}: projection failed: {e}")))
+    }
+}
+
 /// Read an Iceberg snapshot's rows (Avro manifest-list -> Avro manifests -> Parquet) directly via
 /// `StorageRouter`. Works identically on `site-a` and non-Sail `site-b`.
 ///
@@ -1807,6 +1900,9 @@ pub async fn scan_table(
             metadata.location, snap.snapshot_id
         )));
     }
+    let projection = metadata
+        .snapshot_schema(snap.snapshot_id)
+        .map(|s| ReadProjection::new(metadata, s));
     let mut cache = PositionDeleteCache::default();
 
     let mut batches = Vec::new();
@@ -1863,6 +1959,10 @@ pub async fn scan_table(
                 if batch.num_rows() == 0 {
                     continue;
                 }
+                let batch = match &projection {
+                    Some(p) => p.apply(&df.file_path, &batch)?,
+                    None => batch,
+                };
                 if let Some(max) = limit {
                     let remain = max.saturating_sub(rows_collected);
                     if remain == 0 {
@@ -1957,6 +2057,8 @@ pub async fn write_arrow_snapshot(
     let (loaded, aligned) = rest.align_arrow_to_table(fqn, batches).await?;
     let meta = loaded.metadata;
     check_native_format_version(&meta, "writer")?;
+    // The branch this snapshot replaces, as read now: the commit asserts it has not moved.
+    let branch_head = meta.refs.get(branch_name).map(|r| r.snapshot_id);
     let location = meta.location.trim_end_matches('/');
 
     let parent_snapshot_id = meta
@@ -2105,11 +2207,21 @@ pub async fn write_arrow_snapshot(
     );
 
     let (ns, table) = TableIdent::parse(fqn)?;
+    // Refuse, instead of overwrite, if another writer moved (or created) the branch meanwhile.
+    let mut requirements = vec![serde_json::json!({
+        "type": "assert-ref-snapshot-id",
+        "ref": branch_name,
+        "snapshot-id": branch_head,
+    })];
+    if !meta.table_uuid.is_empty() {
+        requirements
+            .push(serde_json::json!({"type": "assert-table-uuid", "uuid": meta.table_uuid}));
+    }
     rest.commit_table(
         &ns,
         &table,
         &CommitTableRequest {
-            requirements: vec![],
+            requirements,
             updates: vec![
                 serde_json::json!({
                     "action": "add-snapshot",
@@ -3017,6 +3129,147 @@ mod tests {
         assert!(d.may_apply_to(&c));
         let newer = entry(0, "s3://b/t/data/c.parquet", 3);
         assert!(!d.may_apply_to(&newer), "sequence number rule comes first");
+    }
+
+    /// One `long` column, optionally tagged with an Iceberg field id.
+    fn long_parquet(name: &str, field_id: Option<i32>, vals: &[i64]) -> Vec<u8> {
+        let mut field = ArrowField::new(name, DataType::Int64, false);
+        if let Some(id) = field_id {
+            field = field.with_metadata(std::collections::HashMap::from([(
+                PARQUET_FIELD_ID_KEY.to_string(),
+                id.to_string(),
+            )]));
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vals.to_vec()))],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    }
+
+    fn long_field(id: i32, name: &str) -> IcebergField {
+        IcebergField {
+            id,
+            name: name.into(),
+            required: false,
+            field_type: serde_json::json!("long"),
+            doc: None,
+        }
+    }
+
+    /// Replace the single data file of a `mor_table` with `bytes`, and give the table the schema
+    /// history `schemas` (the last one current, and the snapshot's).
+    async fn with_file_and_schemas(
+        router: &StorageRouter,
+        mut meta: TableMetadata,
+        data_path: &str,
+        bytes: Vec<u8>,
+        schemas: Vec<IcebergSchema>,
+    ) -> TableMetadata {
+        router.put_bytes(data_path, bytes).await.unwrap();
+        let current = schemas.last().unwrap().schema_id;
+        meta.current_schema_id = current;
+        // The scan reads with the snapshot's schema.
+        meta.snapshots[0].schema_id = Some(current);
+        meta.schemas = schemas;
+        meta
+    }
+
+    fn schema_of(id: i32, fields: Vec<IcebergField>) -> IcebergSchema {
+        IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: id,
+            fields,
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_maps_columns_by_field_id_across_a_rename() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        let history = vec![
+            schema_of(0, vec![long_field(1, "id")]),
+            schema_of(1, vec![long_field(1, "key")]),
+        ];
+
+        // Written before the rename, with field ids: read as `key`.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", Some(1), &[1, 2, 3]),
+            history.clone(),
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(rows[0].schema().field(0).name(), "key");
+        assert_eq!(ids_of(&rows), vec![1, 2, 3]);
+
+        // Without field ids the name `id` cannot be trusted after a rename: refused.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", None, &[1, 2, 3]),
+            history,
+        )
+        .await;
+        match scan_table(&router, &meta, None, None).await.unwrap_err() {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("no Iceberg field ids"), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_read_a_dropped_column_into_its_readded_namesake() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        // `v` (field 1) was dropped and a new `v` (field 2) added.
+        let history = vec![
+            schema_of(0, vec![long_field(1, "v")]),
+            schema_of(1, vec![]),
+            schema_of(2, vec![long_field(2, "v")]),
+        ];
+
+        // A file written before the drop carries field 1: the new `v` reads as NULL.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("v", Some(1), &[10, 20, 30]),
+            history.clone(),
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(rows[0].num_rows(), 3);
+        assert_eq!(rows[0].column(0).null_count(), 3);
+
+        // The same file without field ids cannot be told apart from a new one: refused.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("v", None, &[10, 20, 30]),
+            history,
+        )
+        .await;
+        assert!(matches!(
+            scan_table(&router, &meta, None, None).await,
+            Err(IceAgeError::UnsupportedTable(_))
+        ));
+
+        // With no rename or re-add in the history, files without ids are still matched by name.
+        let (meta, _) = mor_table(&router, 1, None).await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(ids_of(&rows), vec![1, 2, 3]);
     }
 
     #[tokio::test]
