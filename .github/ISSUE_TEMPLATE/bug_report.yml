@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in IceAge does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **For a security vulnerability, do not use this form**: use the
+        Security tab's "Report a vulnerability" button instead (see .github/SECURITY.md).
+
+        Please remove tokens, passwords, internal hostnames and other private details from
+        anything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: IceAge version
+      description: "`iceage --version`, the image tag you ran (for example `ghcr.io/javaids33/iceage:0.1.1`), or the commit if you built from source."
+      placeholder: "0.1.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you run IceAge
+      options:
+        - Quickstart compose with the published image
+        - Quickstart compose with --build
+        - Release binary
+        - Built from source
+        - Other (say below)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, catalog (Iceberg REST fixture, Basin Catalog, other), object store, and Spark Connect engine if any.
+      placeholder: |
+        OS: Ubuntu 24.04
+        Catalog: quickstart Iceberg REST fixture
+        Engine: LakeSail 0.8.0 (quickstart)
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands, API calls or UI clicks, starting from a known state (for example right after `iceage demo seed-multibranch`).
+      placeholder: |
+        1. docker compose -f docker-compose.quickstart.yml up -d
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include error messages and relevant log lines (`docker compose -f docker-compose.quickstart.yml logs iceage`).
+      render: text
+    validations:
+      required: true

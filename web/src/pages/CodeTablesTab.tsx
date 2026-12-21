@@ -568,10 +568,9 @@ export const CodeTablesTab: React.FC<CodeTablesTabProps> = ({
                           </div>
                         ) : (
                           <div className="empty-state">
-                            This table currently has no attached{' '}
-                            <code>rustlake-table-code-v1</code> Puffin executable on its active
-                            snapshot. Use <strong>Check-In Code</strong> to attach SQL, WASM, or
-                            polyglot code.
+                            This table currently has no signed code bundle attached to its
+                            active snapshot. Use <strong>Check-In Code</strong> to attach SQL,
+                            WASM, or polyglot code.
                           </div>
                         )}
                       </div>

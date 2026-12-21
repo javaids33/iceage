@@ -1,0 +1,34 @@
+name: Feature request
+description: Suggest a new feature or a change to how IceAge works.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [docs/ROADMAP.md](https://github.com/javaids33/iceage/blob/main/docs/ROADMAP.md)
+        first: some features are already planned. If your idea needs a change to the Apache Iceberg
+        spec, say so; that part has to be proposed on the Iceberg dev list, not here.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: How you would like it to work, from a user's point of view (CLI, API or UI).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Workarounds you use now, or other tools that do this.
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Your catalog, engines and scale, if they matter for this.

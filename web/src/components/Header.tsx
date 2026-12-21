@@ -216,7 +216,7 @@ export const Header: React.FC<HeaderProps> = ({
               e.preventDefault();
               onSelectTab('mission');
             }}
-            title="IceAge — Executable Iceberg Git Platform"
+            title="IceAge — code-aware change control for Apache Iceberg™"
           >
             <img
               src={`${import.meta.env.BASE_URL}iceage-logo.svg`}

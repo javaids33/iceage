@@ -285,11 +285,15 @@ def main() -> None:
     ap.add_argument("--seed", action="store_true", help="POST /api/demo/seed-multibranch first")
     ap.add_argument("--adoption", action="store_true",
                     help="also record adopting a table written by PyIceberg (needs Docker)")
-    ap.add_argument("--pyiceberg-image", default="exectable-demo:latest",
-                    help="any image with pyiceberg 0.12 and pyarrow, used by --adoption")
+    ap.add_argument("--pyiceberg-image", default=None,
+                    help="any image with pyiceberg 0.12 and pyarrow (required with --adoption)")
     ap.add_argument("--network", default="iceage-quickstart_default")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = ap.parse_args()
+    if args.adoption and not args.pyiceberg_image:
+        ap.error("--adoption needs --pyiceberg-image: any image with pyiceberg 0.12 and pyarrow, "
+                 "for example one built FROM python:3.12-slim with "
+                 "`pip install pyiceberg==0.12.0 pyarrow`")
 
     server = Server(args.api_url)
     health = server.get("/api/healthz")

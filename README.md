@@ -29,9 +29,9 @@ non-SQL transforms also ran without it on Cloudflare Basin Catalog (see [docs/EX
 - **LTS release channels.** Keep a `v1-lts` view or branch on the v1 columns while `main` moves to v2,
   track the readers you register, and refuse to retire a channel while they still read it.
 - **Scheduled rebuilds** that skip the commit when the output is unchanged.
-- **Web UI and CLI** served on port `18095`; an audit log with a verifiable hash chain.
+- **Web UI** served on port `18095`, an `iceage` CLI, and an audit log with a verifiable hash chain.
 
-See [CHANGELOG.md](CHANGELOG.md) for the full v0.1.0 list and its known limitations, and
+See [CHANGELOG.md](CHANGELOG.md) for what each release changed and v0.1's known limitations, and
 [docs/ROADMAP.md](docs/ROADMAP.md) for what is planned but not built (A/B and canary releases,
 automatic reader capture, multi-replica HA, SSO, AWS). [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 shows an on-premises install and what a serverless version would take.
@@ -42,23 +42,27 @@ shows an on-premises install and what a serverless version would take.
 
 [![IceAge Live Narrated Walkthrough](docs/demo/iceage-walkthrough-preview.gif)](docs/demo/iceage-walkthrough.mp4)
 
-> The video was recorded on an earlier build, before v0.1.0's wording and status changes; the
-> product works the same way but some labels differ.
+> The video was recorded on an earlier build, before v0.1.0's wording and status changes, and on a
+> larger demo workspace than the quickstart seed; the product works the same way but some labels
+> and tables differ.
 >
-> **[Watch / Download the full 3m 27s narrated HD walkthrough with voiceover (`docs/demo/iceage-walkthrough.mp4`, 7.8 MB)](docs/demo/iceage-walkthrough.mp4)** — recorded live against IceAge (`:18095`), MinIO (`s3://warehouse/` + `s3://othersite/`), Iceberg REST (`site-a` + `site-b`), LakeSail, Wasmtime, and the `dbt-iceage` plugin. Re-record anytime with `python scripts/record_demo.py`.
->
-> *Tip for native inline GitHub playback with audio:* because `docs/demo/iceage-walkthrough.mp4` is under GitHub's 10 MB upload cap, you can drag-and-drop it directly into GitHub's web editor on this `README.md` to turn it into an inline HTML5 `<video>` player.
+> **[Watch / Download the full 3m 27s narrated HD walkthrough with voiceover (`docs/demo/iceage-walkthrough.mp4`, 7.8 MB)](docs/demo/iceage-walkthrough.mp4)**
 
 <details>
-<summary><strong>Walkthrough Chapters & Screenshots</strong></summary>
+<summary><strong>What you can see after <code>iceage demo seed-multibranch</code></strong></summary>
 
-1. **Multi-Catalog & Multi-Bucket Explorer** — Browse `site-a` (`s3://warehouse/`) and `site-b` (`s3://othersite/`), live schemas, embedded Puffin executables, and cron schedules ([screenshot](docs/demo/iceage-code-tables.png)).
-2. **Git-Style Commit DAG & Revert** — Full Iceberg snapshot history showing Python v1, Rust-WASM v2, 5-language branches, and rollbacks ([screenshot](docs/demo/iceage-commits-dag.png)).
-3. **Planned Releases & CI Pipeline** — Engineer pushes a planned release + cron schedule onto an isolated Iceberg branch, signs with Ed25519, builds on LakeSail, and runs declarative YAML workflows ([screenshot](docs/demo/iceage-cicd-pipeline.png)).
-4. **Data Pull Requests & Guardrails** — Side-by-side code diff, schema check, LakeSail `EXCEPT ALL` row diff, guardrail verdict, and approvals ([screenshot](docs/demo/iceage-pull-request.png)).
-5. **Cross-Schema Lineage & Dual-Version Migrations** — Blast-radius graph + `v1` -> `v2` compatibility views and sunset tracking ([screenshot](docs/demo/iceage-lineage-migrations.png)).
-6. **Data Integrations & 0–100 Asset Health** — Built-in object-store/DB/HTTP connectors + live freshness, quality, contract, and maintenance scores ([screenshot](docs/demo/iceage-asset-health.png)).
-7. **Plugin Ecosystem (`dbt-iceage`) & Settings** — Live `dbt-iceage` JSON-RPC compilation/testing + Guardrails, Lifecycle Hooks, Ed25519 Keyring, Git links, Alert Webhooks, and storage routing (only MinIO has been run) ([screenshot](docs/demo/iceage-settings-multicloud.png)).
+1. **Code & Tables** — `mart.orders_revenue` on `site-a`, built from `raw.orders`, with its signed
+   SQL bundle attached to its snapshots and its `cron(*/10 * * * ? *)` schedule
+   ([screenshot](docs/demo/iceage-code-tables.png), earlier build).
+2. **Commits and Branches** — `mart.orders_revenue`'s snapshots and refs: `main`, the
+   `release_v1_0` tag, the `lts_v1` branch and the two PR branches; revert a table to an earlier
+   snapshot ([screenshot](docs/demo/iceage-commits-dag.png), earlier build).
+3. **Pull Requests and guardrails** — PR #1 (`feat_v2_enrichment`, adds `avg_order_value`) with
+   its code, schema and row diff, approved and ready to merge; PR #2 (`hotfix_bad_nulls`) blocked
+   by its failing `not_null(revenue)` check ([screenshot](docs/demo/iceage-pull-request.png),
+   earlier build).
+4. **Release Channels** — `v2-current` on `main`, and `v1-lts` with its compatibility view
+   `mart.orders_revenue_v1_lts` and three registered readers at different migration stages.
 
 </details>
 
@@ -66,10 +70,15 @@ shows an on-premises install and what a serverless version would take.
 
 ## Install
 
-- **Container image:** `ghcr.io/javaids33/iceage` (tags `latest`, `0`, `0.1`, `0.1.0`), public, no
-  login needed: `docker pull ghcr.io/javaids33/iceage:latest`. From 0.1.1, the image run on its own
-  needs an auth setting before it starts (see [Security Model](#security-model)); the quickstart
-  below sets it.
+- **Container image:** `ghcr.io/javaids33/iceage` (tags `latest`, `0`, `0.1`, `0.1.1`, `0.1.0`;
+  `latest`, `0` and `0.1` point to 0.1.1), public, no login needed:
+  `docker pull ghcr.io/javaids33/iceage:0.1.1`. From 0.1.1, the image run on its own needs an auth
+  setting before it starts (see [Security Model](#security-model)); the quickstart below sets it.
+- **Which version you get:** the published image is v0.1.1. Building with `--build` (as in
+  [Try it](#try-it)) gives you `main`, which also has the role and audit fixes listed under
+  *Unreleased* in [CHANGELOG.md](CHANGELOG.md); they ship in v0.1.2. Read the security notice on
+  the [v0.1.1 release](https://github.com/javaids33/iceage/releases/tag/v0.1.1) before giving
+  anyone else an API token for a v0.1.1 server.
 - **Binaries:** binaries for each release are attached on the
   [Releases page](https://github.com/javaids33/iceage/releases).
 - **From source:** see [Build and run from source](#2-build-and-run-from-source).
@@ -90,7 +99,7 @@ minutes. Later runs reuse the build cache.
 
 **Skip the build:** run `docker compose -f docker-compose.quickstart.yml up -d` without `--build`.
 Compose then uses the published `ghcr.io/javaids33/iceage:latest` image instead of compiling
-IceAge; set `ICEAGE_VERSION=0.1.0` to pin a release. If an image with that name is already on your
+IceAge; set `ICEAGE_VERSION=0.1.1` to pin a release. If an image with that name is already on your
 machine (including one you built with `--build`), Compose uses it; otherwise it pulls it. The small
 LakeSail image is still built locally (it installs `pysail` with pip).
 
@@ -104,8 +113,8 @@ Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding
 
 - Open **Pull Requests**: try to merge PR #2 and see it refused because its `not_null(revenue)`
   check fails, then merge PR #1.
-- Open **Commits & Branches** and revert `mart.orders_revenue`; the reason you give goes into the
-  audit log.
+- Open **Commits** and revert `mart.orders_revenue`; the reason you give goes into the audit log.
+  **Branches** shows the table's `main`, LTS, tag and PR refs.
 - Follow [docs/BRANCHES_AND_RELEASES.md](docs/BRANCHES_AND_RELEASES.md) for review, merge, LTS
   backport and restore, step by step, with the Iceberg refs at each step.
 - Point IceAge at a table you already have: [docs/ADOPTING.md](docs/ADOPTING.md).
@@ -210,16 +219,18 @@ volume mounts in the compose file and set `ICEAGE_SHARED_TMP_DIR`. Mounting the 
 gives the IceAge container control of the host's Docker daemon.
 
 > **Advanced / development:** `docker-compose.yml` runs IceAge alone and joins an external Docker
-> network named `exectable_default` from the private development stack IceAge grew out of. It is
-> not needed to evaluate IceAge.
+> network named `exectable_default` (a legacy name, kept for compatibility) where it expects MinIO,
+> the two Iceberg REST catalogs and LakeSail to be running already. It is not needed to evaluate
+> IceAge.
 
 ### 2. Build and run from source
 
-Prerequisites: **Rust (stable)**, **Node.js 20+**, and `protoc` (Protocol Buffers compiler).
+Prerequisites: **Rust (stable)** and **Node.js 20+**. `protoc` is not needed: the Spark Connect
+messages IceAge uses are defined directly in Rust.
+
+From the repository root:
 
 ```bash
-cd iceage
-
 # 1. Build the Web UI bundle (embedded into the Rust binary)
 cd web && npm ci && npm run build && cd ..
 
@@ -260,6 +271,10 @@ Global flags: `--catalog <id>`, `--json`, `--state-db <path>`, `--api-url <url>`
 | `iceage alerts <list\|ack\|resolve\|webhooks\|test-webhook>` | Inspect alerts and test HMAC-signed HTTP webhooks |
 | `iceage keys <list\|generate\|import\|trust\|rotate\|revoke\|export>` | Manage Ed25519 keyring (`ACTIVE`, `HISTORICAL_VERIFY_ONLY`, `REVOKED`) |
 | `iceage plugins <list\|discover\|enable\|disable\|run>` | Discover and execute plugins (`dbt-iceage`, custom extensions) |
+| `iceage channels <list\|create\|show\|backport\|promote\|retire\|consumers\|heartbeat\|mark-migrated>` | LTS and release channels: registered readers, backports, and retiring a channel |
+| `iceage gitops <export\|diff\|import>` | Export settings to a git branch or directory with secrets replaced by placeholders; preview (`diff`, `import --dry-run`) and apply a restore |
+| `iceage audit <list\|verify>` | List audit events and verify the hash chain |
+| `iceage demo seed-multibranch` | Reset and seed the quickstart demo (`mart.orders_revenue`, branches, LTS channels, two PRs) |
 | `iceage serve [--bind 127.0.0.1:18095]` | Launch Axum REST API + embedded React/TS Web UI + background scheduler |
 
 ---
@@ -279,6 +294,10 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
 
 ## Security Model
 
+To report a vulnerability, use GitHub's private reporting (**Security** tab, **Report a
+vulnerability**), not a public issue. See [.github/SECURITY.md](.github/SECURITY.md) for supported
+versions and what to expect.
+
 1. **Ed25519 Signed Bundles & Keyring Lifecycle:**
    - Bundles are deterministic USTAR tars hashed with SHA-256 and signed with Ed25519.
    - Keys transition through `ACTIVE` -> `HISTORICAL_VERIFY_ONLY` -> `REVOKED`.
@@ -286,7 +305,7 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
 2. **Puffin Bounds & Path Safety:**
    - Enforces `64 MiB` zstd decompression bomb caps, offset/footer bounds, and `1024` blob caps.
    - Tar unpacking rejects `..`, absolute paths, symlinks, and hardlinks.
-   - Puffin `blob-metadata` omits `rustlake-table-code-v1` in Iceberg `metadata.json` for PyIceberg `0.12` compatibility.
+   - Puffin `blob-metadata` omits the code blob type `rustlake-table-code-v1` (a legacy wire name, kept for compatibility) in Iceberg `metadata.json` for PyIceberg `0.12` compatibility.
 3. **Execution Sandboxes:**
    - **WASI (`wasmtime`):** Zero network, no host env vars, read-only `/in` Arrow IPC directory, deterministic fuel limit, and `512 MiB` memory cap.
    - **Polyglot (`python`, `node`, `bash`):** Container-isolated via `docker run --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=64`. When Docker is unavailable the run fails, unless `ICEAGE_POLYGLOT_SANDBOX=dev_fallback` is set: then IceAge runs an explicitly flagged `dev_fallback` mode with cleared host environment and surfaces a warning badge in logs and UI. A fallback script runs as the IceAge process, next to its state database and signing keys, so use it for local evaluation only.
@@ -375,7 +394,7 @@ cargo test --workspace
 # Web UI build check
 cd web && npm run build
 
-# Starter plugin smoke test
+# Starter plugin smoke test (on Windows, use `python` instead of `python3`)
 echo '{"jsonrpc":"2.0","id":"1","method":"execute_action","params":{"action":"compile_and_test","inputs":{},"context":{}}}' \
   | python3 plugins/dbt-iceage/run.py --iceage-plugin
 ```

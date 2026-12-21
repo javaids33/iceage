@@ -15,7 +15,10 @@ docker compose -f docker-compose.quickstart.yml up -d --build
 The first build compiles the Rust binary and the web UI inside Docker and takes several minutes.
 To skip it, leave out `--build`: Compose then uses the published
 `ghcr.io/javaids33/iceage:${ICEAGE_VERSION:-latest}` image, pulling it if it is not already on your
-machine (set `ICEAGE_VERSION=0.1.0` to pin a release), and only builds the small LakeSail image.
+machine (set `ICEAGE_VERSION=0.1.1` to pin a release), and only builds the small LakeSail image.
+The published image is v0.1.1; `--build` gives you `main`, which also has the role and audit fixes
+under *Unreleased* in [CHANGELOG.md](../CHANGELOG.md). See the security notice on the
+[v0.1.1 release](https://github.com/javaids33/iceage/releases/tag/v0.1.1).
 
 > **Dev mode, local only.** The stack runs IceAge with `ICEAGE_AUTH_MODE=dev_header`: no login, and
 > anyone who can reach port 18095 can act as any user. IceAge refuses to start that way on a
@@ -48,7 +51,7 @@ curl -fsS http://127.0.0.1:18095/api/healthz
 
 ## 2. Seed the Multi-Branch Iceberg Demo Workspace
 
-Populate `site-a` with signed executable Iceberg tables, several Iceberg branches, an approved data pull request, and a hotfix PR whose quality gate fails. The seed first removes the previous demo (its PRs, channels, view and tables), so running it again resets the demo to the same state:
+Populate `site-a` with Iceberg tables that carry their signed code, several Iceberg branches, an approved data pull request, and a hotfix PR whose quality gate fails. The seed first removes the previous demo (its PRs, channels, view and tables), so running it again resets the demo to the same state:
 
 ```bash
 docker compose -f docker-compose.quickstart.yml exec iceage \
@@ -62,8 +65,9 @@ iceage --api-url http://127.0.0.1:18095 demo seed-multibranch
 ```
 
 Open **http://127.0.0.1:18095** to explore:
-- **Code & Tables** — Inspect schemas, embedded Ed25519-signed Puffin code bundles (`rustlake-table-code-v1`), and active schedules across `site-a` and `site-b`.
-- **Commits & Branches** — Inspect the Git-style Iceberg snapshot DAG across all seeded branches and revert a table (you are asked to confirm and give a reason, which goes into the audit log).
+- **Code & Tables** — Inspect schemas, embedded Ed25519-signed Puffin code bundles (blob type `rustlake-table-code-v1`, a legacy wire name, kept for compatibility), and active schedules across `site-a` and `site-b`.
+- **Commits** — Inspect the Iceberg snapshot history and revert a table (you are asked to confirm and give a reason, which goes into the audit log).
+- **Branches** — See the seeded branches and tags (`main`, `lts_v1`, `release_v1_0` and the two PR branches) and the snapshots they point to.
 - **Pull Requests** — Review side-by-side code diffs, schema evolution verdicts, and LakeSail `EXCEPT ALL` row diffs before merging.
 
 ### Multi-Branch Iceberg State Diagram

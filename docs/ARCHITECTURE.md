@@ -1,6 +1,6 @@
 # IceAge Architecture & Enterprise Readiness
 
-IceAge (`iceage`) packages **Git-native Apache Iceberg CI/CD**, **Executable Iceberg Tables** (signed code bundles carried in Puffin sidecars), **multi-branch release channels**, **polyglot execution**, **data integrations**, and **asset health observability** into a single statically linked Rust binary with an embedded React/TypeScript Web UI.
+IceAge (`iceage`) is code-aware change control for Apache Iceberg™ tables. It packages **branch, check and review for Iceberg changes**, **tables that carry their code** (signed code bundles carried in Puffin sidecars), **multi-branch release channels**, **polyglot execution**, **data integrations**, and **asset health observability** into a single statically linked Rust binary with an embedded React/TypeScript Web UI.
 
 ---
 
@@ -42,9 +42,9 @@ flowchart TD
 
 ---
 
-## 2. Executable Iceberg Tables & Interop Invariants
+## 2. Tables That Carry Their Code & Interop Invariants
 
-Every IceAge table release bundles its transformation code (`sql`, `wasm`, or `exec`), `manifest.json` (inputs, gates, `after` post-merge rules, optional cron schedule, Git provenance), and Ed25519 signature into a **deterministic USTAR tar** compressed with zstd and stored as a **`rustlake-table-code-v1`** blob inside an Apache Iceberg **Puffin v1** statistics file alongside the snapshot.
+Every IceAge table release bundles its transformation code (`sql`, `wasm`, or `exec`), `manifest.json` (inputs, gates, `after` post-merge rules, optional cron schedule, Git provenance), and Ed25519 signature into a **deterministic USTAR tar** compressed with zstd and stored as a **`rustlake-table-code-v1`** blob (a legacy wire name, kept for compatibility) inside an Apache Iceberg **Puffin v1** statistics file alongside the snapshot.
 
 ### Critical Interoperability Invariant
 

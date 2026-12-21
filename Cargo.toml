@@ -50,7 +50,6 @@ wasmtime-wasi = "29"
 tonic = "0.12"
 prost = "0.13"
 chrono = { version = "0.4", features = ["serde"] }
-cron = "0.13"
 uuid = { version = "1", features = ["v4", "serde"] }
 regex = "1"
 hmac = "0.12"
