@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -28,12 +29,19 @@ static JSON_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
 static BEARER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bBearer\s+[^\s"']+"#).expect("valid bearer regex"));
 static BASIC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(Authorization\s*[:=]\s*Basic\s+)[^\s"']+"#).expect("valid basic auth regex")
+    Regex::new(r#"(?i)\b(Authorization\s*[:=]\s*Basic\s+)[^\s"']+"#)
+        .expect("valid basic auth regex")
 });
 static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)")
-        .expect("valid pem private key regex")
+    Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+    )
+    .expect("valid pem private key regex")
 });
+static PAT_RAW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\biceage_pat_[A-Za-z0-9_-]{8,}\b").expect("valid pat regex"));
+static WHSEC_RAW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bwhsec_[A-Za-z0-9_-]{8,}\b").expect("valid whsec regex"));
 
 /// Reject SQL/branch/column names containing quotes, semicolons, spaces, or traversal.
 pub fn validate_identifier(name: &str, allow_dotted: bool) -> Result<&str> {
@@ -46,7 +54,9 @@ pub fn validate_identifier(name: &str, allow_dotted: bool) -> Result<&str> {
         vec![name]
     };
     if parts.is_empty() || parts.iter().any(|p| !IDENT_PART_RE.is_match(p)) {
-        return Err(IceAgeError::Security(format!("invalid identifier: {name:?}")));
+        return Err(IceAgeError::Security(format!(
+            "invalid identifier: {name:?}"
+        )));
     }
     Ok(name)
 }
@@ -54,7 +64,9 @@ pub fn validate_identifier(name: &str, allow_dotted: bool) -> Result<&str> {
 /// Reject input aliases that could escape the sandbox input directory.
 pub fn validate_alias(alias: &str) -> Result<&str> {
     if !ALIAS_RE.is_match(alias) {
-        return Err(IceAgeError::Security(format!("invalid input alias: {alias:?}")));
+        return Err(IceAgeError::Security(format!(
+            "invalid input alias: {alias:?}"
+        )));
     }
     Ok(alias)
 }
@@ -89,7 +101,9 @@ pub fn safe_join_within(root: &Path, rel_path: &str) -> Result<PathBuf> {
         }
     }
     if clean.as_os_str().is_empty() {
-        return Err(IceAgeError::Security("empty normalized relative path".into()));
+        return Err(IceAgeError::Security(
+            "empty normalized relative path".into(),
+        ));
     }
 
     let joined = root.join(&clean);
@@ -124,6 +138,331 @@ pub fn redact_secrets(text: &str) -> String {
     let s = PEM_PRIVATE_KEY_RE.replace_all(&s, "***");
     let s = KV_SECRET_RE.replace_all(&s, "$1$2***");
     s.into_owned()
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if matches!(
+        k.as_str(),
+        "public_key_hex"
+            | "key_id"
+            | "access_key_id"
+            | "external_key_ref"
+            | "signing_key_id"
+            | "provider"
+            | "algorithm"
+            | "auth_type"
+            | "token_url"
+            | "token_type"
+            | "fencing_token"
+    ) {
+        return false;
+    }
+    matches!(
+        k.as_str(),
+        "secret"
+            | "password"
+            | "passwd"
+            | "token"
+            | "access_token"
+            | "sas_token"
+            | "sas"
+            | "sig"
+            | "api_key"
+            | "private_key"
+            | "private_key_hex"
+            | "secret_access_key"
+            | "client_secret"
+            | "sa_key_json"
+            | "dsn"
+            | "connection_string"
+            | "webhook_secret"
+            | "vault_token"
+            | "authorization"
+    ) || k.ends_with("_secret")
+        || k.ends_with("_token")
+        || k.ends_with("_password")
+        || k.ends_with("_passwd")
+        || k.ends_with("_private_key")
+        || k.ends_with("_api_key")
+}
+
+fn sanitize_env_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_us = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn is_placeholder_or_masked(val: &str) -> bool {
+    let t = val.trim();
+    t.is_empty()
+        || t == "***"
+        || t == "null"
+        || t == "~"
+        || t == "{}"
+        || t == "[]"
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("false")
+        || (t.starts_with("${ICEAGE_SECRET_") && t.ends_with('}'))
+}
+
+/// Recursively scrub all secret fields, URI passwords, Bearer tokens, and PEM keys from a JSON
+/// value into `${ICEAGE_SECRET_<VAR>}` placeholders suitable for GitOps export.
+/// Populates `collected_vars` with `<VAR_NAME> -> description` (never storing the raw secret!).
+pub fn scrub_for_gitops(
+    value: &serde_json::Value,
+    env_prefix: &str,
+    collected_vars: &mut BTreeMap<String, String>,
+) -> serde_json::Value {
+    let prefix = sanitize_env_segment(env_prefix);
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let seg = sanitize_env_segment(k);
+                let next_prefix = if prefix.is_empty() {
+                    seg.clone()
+                } else if seg.is_empty() {
+                    prefix.clone()
+                } else {
+                    format!("{prefix}_{seg}")
+                };
+
+                if is_sensitive_key_name(k) {
+                    match v {
+                        serde_json::Value::Null => {
+                            out.insert(k.clone(), serde_json::Value::Null);
+                        }
+                        serde_json::Value::String(s) if s.trim().is_empty() => {
+                            out.insert(k.clone(), serde_json::Value::String(String::new()));
+                        }
+                        serde_json::Value::String(s)
+                            if s.trim().starts_with("${ICEAGE_SECRET_")
+                                && s.trim().ends_with('}') =>
+                        {
+                            let t = s.trim();
+                            let var_name = t[2..t.len() - 1].to_string();
+                            collected_vars
+                                .entry(var_name)
+                                .or_insert_with(|| format!("Secret value for {k}"));
+                            out.insert(k.clone(), serde_json::Value::String(t.to_string()));
+                        }
+                        _ => {
+                            let var_name = format!("ICEAGE_SECRET_{next_prefix}");
+                            collected_vars
+                                .entry(var_name.clone())
+                                .or_insert_with(|| format!("Secret value for {k}"));
+                            out.insert(
+                                k.clone(),
+                                serde_json::Value::String(format!("${{{var_name}}}")),
+                            );
+                        }
+                    }
+                } else {
+                    out.insert(k.clone(), scrub_for_gitops(v, &next_prefix, collected_vars));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let next = if prefix.is_empty() {
+                        format!("ITEM_{i}")
+                    } else {
+                        format!("{prefix}_{i}")
+                    };
+                    scrub_for_gitops(item, &next, collected_vars)
+                })
+                .collect(),
+        ),
+        serde_json::Value::String(s) => {
+            let mut scrubbed = s.clone();
+            if PEM_PRIVATE_KEY_RE.is_match(&scrubbed) {
+                let var_name = if prefix.is_empty() {
+                    "ICEAGE_SECRET_PRIVATE_KEY".to_string()
+                } else {
+                    format!("ICEAGE_SECRET_{prefix}_PRIVATE_KEY")
+                };
+                collected_vars
+                    .entry(var_name.clone())
+                    .or_insert_with(|| "PEM private key material".to_string());
+                scrubbed = PEM_PRIVATE_KEY_RE
+                    .replace_all(&scrubbed, format!("${{{var_name}}}"))
+                    .into_owned();
+            }
+            if URI_CRED_RE.is_match(&scrubbed) {
+                let var_name = if prefix.is_empty() {
+                    "ICEAGE_SECRET_URI_PASSWORD".to_string()
+                } else {
+                    format!("ICEAGE_SECRET_{prefix}_PASSWORD")
+                };
+                let replaced = URI_CRED_RE
+                    .replace_all(&scrubbed, |caps: &regex::Captures| {
+                        let pass = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                        if is_placeholder_or_masked(pass) {
+                            caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                        } else {
+                            collected_vars.entry(var_name.clone()).or_insert_with(|| {
+                                "Password embedded in connection URI".to_string()
+                            });
+                            format!("{}${{{}}}{}", &caps[1], var_name, &caps[3])
+                        }
+                    })
+                    .into_owned();
+                scrubbed = replaced;
+            }
+            if PAT_RAW_RE.is_match(&scrubbed) {
+                let var_name = if prefix.is_empty() {
+                    "ICEAGE_SECRET_PAT".to_string()
+                } else {
+                    format!("ICEAGE_SECRET_{prefix}_PAT")
+                };
+                collected_vars
+                    .entry(var_name.clone())
+                    .or_insert_with(|| "IceAge Personal Access Token".to_string());
+                scrubbed = PAT_RAW_RE
+                    .replace_all(&scrubbed, format!("${{{var_name}}}"))
+                    .into_owned();
+            }
+            if WHSEC_RAW_RE.is_match(&scrubbed) {
+                let var_name = if prefix.is_empty() {
+                    "ICEAGE_SECRET_WEBHOOK_SECRET".to_string()
+                } else {
+                    format!("ICEAGE_SECRET_{prefix}_WEBHOOK_SECRET")
+                };
+                collected_vars
+                    .entry(var_name.clone())
+                    .or_insert_with(|| "Webhook HMAC signing secret".to_string());
+                scrubbed = WHSEC_RAW_RE
+                    .replace_all(&scrubbed, format!("${{{var_name}}}"))
+                    .into_owned();
+            }
+            if BEARER_RE.is_match(&scrubbed) {
+                let var_name = if prefix.is_empty() {
+                    "ICEAGE_SECRET_BEARER_TOKEN".to_string()
+                } else {
+                    format!("ICEAGE_SECRET_{prefix}_BEARER_TOKEN")
+                };
+                let replaced = BEARER_RE
+                    .replace_all(&scrubbed, |caps: &regex::Captures| {
+                        let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                        let tok = full.split_whitespace().nth(1).unwrap_or("");
+                        if is_placeholder_or_masked(tok) {
+                            full.to_string()
+                        } else {
+                            collected_vars
+                                .entry(var_name.clone())
+                                .or_insert_with(|| "HTTP Bearer token".to_string());
+                            format!("Bearer ${{{var_name}}}")
+                        }
+                    })
+                    .into_owned();
+                scrubbed = replaced;
+            }
+            serde_json::Value::String(scrubbed)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Format collected GitOps secret placeholders into a `.env.example` template.
+pub fn format_secrets_env_template(vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::from(
+        "# IceAge GitOps Secrets Template\n# Populate these environment variables before running `iceage gitops import`.\n# NEVER commit real secret values to Git.\n\n",
+    );
+    if vars.is_empty() {
+        out.push_str("# (No external secrets referenced in this deployment snapshot)\n");
+        return out;
+    }
+    for (var, desc) in vars {
+        out.push_str(&format!("# {desc}\n{var}=\n\n"));
+    }
+    out
+}
+
+/// Verify that a serialized GitOps export text contains NO raw private keys, raw PATs,
+/// unmasked URI passwords, or unmasked JSON/YAML secret values.
+pub fn assert_no_raw_secrets(text: &str) -> Result<()> {
+    if PEM_PRIVATE_KEY_RE.is_match(text) {
+        return Err(IceAgeError::Security(
+            "GitOps export blocked: detected raw PEM private key material".into(),
+        ));
+    }
+    if PAT_RAW_RE.is_match(text) {
+        return Err(IceAgeError::Security(
+            "GitOps export blocked: detected raw iceage_pat_ token".into(),
+        ));
+    }
+    if WHSEC_RAW_RE.is_match(text) {
+        return Err(IceAgeError::Security(
+            "GitOps export blocked: detected raw webhook secret (whsec_...)".into(),
+        ));
+    }
+    for caps in URI_CRED_RE.captures_iter(text) {
+        let pass = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if !is_placeholder_or_masked(pass) {
+            return Err(IceAgeError::Security(
+                "GitOps export blocked: detected unmasked password in connection URI".into(),
+            ));
+        }
+    }
+    for caps in BEARER_RE.captures_iter(text) {
+        let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        let tok = matched.split_whitespace().nth(1).unwrap_or("");
+        if !is_placeholder_or_masked(tok) {
+            return Err(IceAgeError::Security(
+                "GitOps export blocked: detected unmasked Bearer token".into(),
+            ));
+        }
+    }
+    for caps in JSON_SECRET_RE.captures_iter(text) {
+        let key = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if !is_sensitive_key_name(key) {
+            continue;
+        }
+        if !is_placeholder_or_masked(val) {
+            return Err(IceAgeError::Security(format!(
+                "GitOps export blocked: detected unmasked secret value for JSON field {key:?}"
+            )));
+        }
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((raw_k, raw_v)) = trimmed.split_once(':') {
+            let k = raw_k.trim().trim_matches('"').trim_matches('\'');
+            if !is_sensitive_key_name(k) {
+                continue;
+            }
+            let v = raw_v
+                .trim()
+                .trim_end_matches(',')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if is_placeholder_or_masked(v) {
+                continue;
+            }
+            return Err(IceAgeError::Security(format!(
+                "GitOps export blocked: detected unmasked secret value for field {k:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -197,12 +536,53 @@ mod tests {
             "part2",
             "MIIEowIBAAKCAQEAsecretkeymaterial",
         ] {
-            assert!(!scrubbed.contains(secret), "leaked {secret:?} in {scrubbed:?}");
+            assert!(
+                !scrubbed.contains(secret),
+                "leaked {secret:?} in {scrubbed:?}"
+            );
         }
         assert!(scrubbed.contains("AKIAPUBLIC"));
         assert!(scrubbed.contains("Authorization: Basic ***"));
         assert!(scrubbed.contains("Authorization: Bearer ***"));
         assert!(scrubbed.contains("sig=***&ok=1"));
         assert!(!scrubbed.contains("BEGIN RSA PRIVATE KEY"));
+    }
+
+    #[test]
+    fn gitops_scrubbing_and_secret_assertion() {
+        let raw = serde_json::json!({
+            "access_key_id": "AKIA_PUBLIC_ID",
+            "secret_access_key": "super_secret_aws_key",
+            "dsn": "postgres://svc:dbpass123@db.internal:5432/iceage",
+            "nested": {
+                "public_key_hex": "deadbeef",
+                "webhook_secret": "whsec_live999999"
+            }
+        });
+        let mut vars = BTreeMap::new();
+        let scrubbed = scrub_for_gitops(&raw, "route_prod", &mut vars);
+        let serialized = serde_json::to_string_pretty(&scrubbed).unwrap();
+        assert!(serialized.contains("AKIA_PUBLIC_ID"));
+        assert!(serialized.contains("deadbeef"));
+        assert!(!serialized.contains("super_secret_aws_key"));
+        assert!(!serialized.contains("dbpass123"));
+        assert!(!serialized.contains("whsec_live999999"));
+        assert!(serialized.contains("${ICEAGE_SECRET_ROUTE_PROD_SECRET_ACCESS_KEY}"));
+        assert!(assert_no_raw_secrets(&serialized).is_ok());
+
+        let env_tmpl = format_secrets_env_template(&vars);
+        assert!(env_tmpl.contains("ICEAGE_SECRET_ROUTE_PROD_SECRET_ACCESS_KEY="));
+
+        // Raw secret must be rejected
+        assert!(assert_no_raw_secrets("secret_access_key: plain_leaked_key").is_err());
+        assert!(assert_no_raw_secrets("token: iceage_pat_abcdef1234567890").is_err());
+        assert!(assert_no_raw_secrets(
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
+        )
+        .is_err());
+        assert!(assert_no_raw_secrets("postgres://user:rawpass@host:5432/db").is_err());
+        assert!(
+            assert_no_raw_secrets("postgres://user:${ICEAGE_SECRET_DB_PASS}@host:5432/db").is_ok()
+        );
     }
 }

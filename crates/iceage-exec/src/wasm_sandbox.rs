@@ -109,9 +109,8 @@ pub fn execute_wasm(
     if tokio::runtime::Handle::try_current().is_ok() {
         let wasm_owned = wasm_bytes.to_vec();
         let inputs_owned = inputs.clone();
-        let handle = std::thread::spawn(move || {
-            execute_wasm_inner(&wasm_owned, &inputs_owned, fuel)
-        });
+        let handle =
+            std::thread::spawn(move || execute_wasm_inner(&wasm_owned, &inputs_owned, fuel));
         return handle
             .join()
             .map_err(|_| IceAgeError::Execution("WASM sandbox thread panicked".into()))?;
@@ -152,9 +151,9 @@ fn execute_wasm_inner(
                 IceAgeError::Execution(format!("Arrow IPC input write failed: {e}"))
             })?;
         }
-        writer.finish().map_err(|e| {
-            IceAgeError::Execution(format!("Arrow IPC input finish failed: {e}"))
-        })?;
+        writer
+            .finish()
+            .map_err(|e| IceAgeError::Execution(format!("Arrow IPC input finish failed: {e}")))?;
     }
 
     let stdout_pipe = MemoryOutputPipe::new(MAX_STDOUT_BYTES);

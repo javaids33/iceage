@@ -33,6 +33,10 @@ pub struct CommitNode {
     pub operation: Option<String>,
     pub summary: BTreeMap<String, String>,
     pub refs: Vec<String>,
+    #[serde(default)]
+    pub ref_types: BTreeMap<String, String>,
+    #[serde(default)]
+    pub schema_id: Option<i32>,
     pub on_main_path: bool,
     pub has_puffin_stats: bool,
     pub code_status: CodeStatus,
@@ -42,6 +46,21 @@ pub struct CommitNode {
     pub manifest: Option<Manifest>,
     pub git_provenance: Option<GitProvenance>,
     pub entrypoint_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchSummary {
+    pub name: String,
+    pub ref_type: String, // "branch" | "tag"
+    pub snapshot_id: i64,
+    pub schema_id: Option<i32>,
+    pub max_ref_age_ms: Option<i64>,
+    pub code_version: Option<String>,
+    pub code_status: CodeStatus,
+    pub row_count: Option<i64>,
+    #[serde(default)]
+    pub channel_tier: Option<String>,
+    pub role: String, // "production" | "lts" | "release_tag" | "candidate" | "quarantined" | "branch"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +77,10 @@ pub struct TableDag {
     pub held: bool,
     pub main_snapshot_id: Option<i64>,
     pub branches: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub branch_summaries: Vec<BranchSummary>,
+    #[serde(default)]
+    pub raw_refs: serde_json::Value,
     pub nodes: Vec<CommitNode>,
     pub edges: Vec<CommitEdge>,
 }
@@ -69,9 +92,17 @@ pub async fn reconstruct_table_dag(
     keyring: &Keyring,
 ) -> Result<TableDag> {
     let mut refs_by_snap: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let mut ref_types_by_snap: BTreeMap<i64, BTreeMap<String, String>> = BTreeMap::new();
     let mut branches: BTreeMap<String, i64> = BTreeMap::new();
     for (name, r) in &metadata.refs {
-        refs_by_snap.entry(r.snapshot_id).or_default().push(name.clone());
+        refs_by_snap
+            .entry(r.snapshot_id)
+            .or_default()
+            .push(name.clone());
+        ref_types_by_snap
+            .entry(r.snapshot_id)
+            .or_default()
+            .insert(name.clone(), r.ref_type.clone());
         branches.insert(name.clone(), r.snapshot_id);
     }
     let main_snapshot_id = metadata
@@ -128,7 +159,9 @@ pub async fn reconstruct_table_dag(
         let mut git_provenance: Option<GitProvenance> = None;
         let mut entrypoint_preview: Option<String> = None;
 
-        if let Some(code_blob) = blobs.into_iter().find(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1)
+        if let Some(code_blob) = blobs
+            .into_iter()
+            .find(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1)
         {
             code_sha256 = code_blob.properties.get("sha256").cloned().or(code_sha256);
             code_version = code_blob
@@ -165,8 +198,7 @@ pub async fn reconstruct_table_dag(
                             .or_else(|| outs.first());
                         if let Some(out_spec) = chosen {
                             if let Some(ep_bytes) = bundle.files.get(&out_spec.entrypoint) {
-                                entrypoint_preview =
-                                    Some(preview_entrypoint(&m.kind, ep_bytes));
+                                entrypoint_preview = Some(preview_entrypoint(&m.kind, ep_bytes));
                             }
                         }
                     }
@@ -197,6 +229,11 @@ pub async fn reconstruct_table_dag(
                 .get(&snap.snapshot_id)
                 .cloned()
                 .unwrap_or_default(),
+            ref_types: ref_types_by_snap
+                .get(&snap.snapshot_id)
+                .cloned()
+                .unwrap_or_default(),
+            schema_id: snap.schema_id,
             on_main_path: main_path.contains(&snap.snapshot_id),
             has_puffin_stats,
             code_status,
@@ -211,15 +248,93 @@ pub async fn reconstruct_table_dag(
 
     nodes.sort_by_key(|n| (n.sequence_number, n.timestamp_ms));
 
+    let node_by_id: BTreeMap<i64, &CommitNode> = nodes.iter().map(|n| (n.snapshot_id, n)).collect();
+    let mut branch_summaries = Vec::with_capacity(metadata.refs.len());
+    for (name, r) in &metadata.refs {
+        let node_opt = node_by_id.get(&r.snapshot_id).copied();
+        let row_count = node_opt.and_then(|n| {
+            n.summary
+                .get("total-records")
+                .and_then(|v| v.parse::<i64>().ok())
+        });
+        let role = classify_ref_role(name, &r.ref_type);
+        let channel_tier = if name == "main" {
+            Some("CURRENT".to_string())
+        } else if name.to_ascii_lowercase().contains("lts") {
+            Some("LTS".to_string())
+        } else if name.to_ascii_lowercase().contains("canary") {
+            Some("CANARY".to_string())
+        } else {
+            None
+        };
+        branch_summaries.push(BranchSummary {
+            name: name.clone(),
+            ref_type: r.ref_type.clone(),
+            snapshot_id: r.snapshot_id,
+            schema_id: node_opt.and_then(|n| n.schema_id),
+            max_ref_age_ms: r.max_ref_age_ms,
+            code_version: node_opt.and_then(|n| n.code_version.clone()),
+            code_status: node_opt
+                .map(|n| n.code_status.clone())
+                .unwrap_or(CodeStatus::NoSnapshots),
+            row_count,
+            channel_tier,
+            role,
+        });
+    }
+    branch_summaries.sort_by(|a, b| {
+        let rank = |s: &BranchSummary| match s.role.as_str() {
+            "production" => 0,
+            "lts" => 1,
+            "release_tag" => 2,
+            "candidate" => 3,
+            "quarantined" => 4,
+            _ => 5,
+        };
+        (rank(a), &a.name).cmp(&(rank(b), &b.name))
+    });
+
+    let raw_refs = serde_json::to_value(&metadata.refs).unwrap_or_else(|_| serde_json::json!({}));
+
     Ok(TableDag {
         fqn: fqn.to_string(),
         location: metadata.location.clone(),
         held: metadata.is_held(),
         main_snapshot_id,
         branches,
+        branch_summaries,
+        raw_refs,
         nodes,
         edges,
     })
+}
+
+fn classify_ref_role(name: &str, ref_type: &str) -> String {
+    if name == "main" {
+        return "production".to_string();
+    }
+    if ref_type.eq_ignore_ascii_case("tag") {
+        return "release_tag".to_string();
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("lts") || lower.contains("_lts") || lower.contains("-lts") {
+        return "lts".to_string();
+    }
+    if lower.starts_with("bad_")
+        || lower.starts_with("hotfix_bad")
+        || lower.contains("quarantine")
+        || lower.contains("broken")
+    {
+        return "quarantined".to_string();
+    }
+    if lower.starts_with("pr_")
+        || lower.starts_with("try_")
+        || lower.starts_with("feat_")
+        || lower.starts_with("canary")
+    {
+        return "candidate".to_string();
+    }
+    "branch".to_string()
 }
 
 fn preview_entrypoint(kind: &str, bytes: &[u8]) -> String {
@@ -300,7 +415,10 @@ mod tests {
                     sequence_number: 1,
                     timestamp_ms: 1000,
                     manifest_list: "".into(),
-                    summary: SnapshotSummary { operation: Some("overwrite".into()), additional_properties: BTreeMap::new() },
+                    summary: SnapshotSummary {
+                        operation: Some("overwrite".into()),
+                        additional_properties: BTreeMap::new(),
+                    },
                     schema_id: None,
                 },
                 Snapshot {
@@ -309,23 +427,38 @@ mod tests {
                     sequence_number: 2,
                     timestamp_ms: 2000,
                     manifest_list: "".into(),
-                    summary: SnapshotSummary { operation: Some("overwrite".into()), additional_properties: BTreeMap::new() },
+                    summary: SnapshotSummary {
+                        operation: Some("overwrite".into()),
+                        additional_properties: BTreeMap::new(),
+                    },
                     schema_id: None,
                 },
             ],
             properties: BTreeMap::new(),
-            refs: BTreeMap::from([("main".into(), SnapshotRef { snapshot_id: 20, ref_type: "branch".into() })]),
+            refs: BTreeMap::from([(
+                "main".into(),
+                SnapshotRef {
+                    snapshot_id: 20,
+                    ref_type: "branch".into(),
+                    max_ref_age_ms: None,
+                },
+            )]),
             statistics: vec![
                 build_statistics_file_metadata(10, sp1, p1.len(), f1, &[blob1]),
                 build_statistics_file_metadata(20, sp2, p2.len(), f2, &[blob2]),
             ],
         };
 
-        let dag = reconstruct_table_dag(&router, "story.anomalies", &meta, &kr).await.unwrap();
+        let dag = reconstruct_table_dag(&router, "story.anomalies", &meta, &kr)
+            .await
+            .unwrap();
         assert_eq!(dag.nodes.len(), 2);
         assert_eq!(dag.nodes[0].code_status, CodeStatus::UnregisteredSigner);
         assert_eq!(dag.nodes[1].code_status, CodeStatus::SignedVerified);
-        assert_eq!(dag.nodes[1].entrypoint_preview.as_deref(), Some("SELECT * FROM {{r}}"));
+        assert_eq!(
+            dag.nodes[1].entrypoint_preview.as_deref(),
+            Some("SELECT * FROM {{r}}")
+        );
         assert_eq!(dag.edges.len(), 1);
     }
 

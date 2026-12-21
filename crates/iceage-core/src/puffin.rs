@@ -195,16 +195,22 @@ pub fn read(data: &[u8]) -> Result<Vec<Blob>> {
             .map_err(|_| IceAgeError::Puffin("corrupt footer size".into()))?,
     );
     if footer_size < 0 {
-        return Err(IceAgeError::Puffin("corrupt Puffin footer: negative size".into()));
+        return Err(IceAgeError::Puffin(
+            "corrupt Puffin footer: negative size".into(),
+        ));
     }
     let footer_size_usize = footer_size as usize;
     let footer_end = data.len() - 12;
     if footer_size_usize + 8 > footer_end {
-        return Err(IceAgeError::Puffin("corrupt Puffin footer: out of bounds".into()));
+        return Err(IceAgeError::Puffin(
+            "corrupt Puffin footer: out of bounds".into(),
+        ));
     }
     let start = footer_end - footer_size_usize;
     if start < 8 || &data[start - 4..start] != MAGIC {
-        return Err(IceAgeError::Puffin("corrupt Puffin footer: missing footer magic".into()));
+        return Err(IceAgeError::Puffin(
+            "corrupt Puffin footer: missing footer magic".into(),
+        ));
     }
 
     let footer_json: FooterJson = serde_json::from_slice(&data[start..footer_end])
@@ -237,11 +243,13 @@ pub fn read(data: &[u8]) -> Result<Vec<Blob>> {
         let remaining_budget = MAX_DECOMPRESSED_BYTES.saturating_sub(total_decompressed);
         let raw = &data[m.offset..end];
         let payload = decompress(m.compression_codec.as_deref(), raw, remaining_budget)?;
-        total_decompressed = total_decompressed.checked_add(payload.len()).ok_or_else(|| {
-            IceAgeError::Puffin(format!(
+        total_decompressed = total_decompressed
+            .checked_add(payload.len())
+            .ok_or_else(|| {
+                IceAgeError::Puffin(format!(
                 "Puffin file total decompressed bytes exceed {MAX_DECOMPRESSED_BYTES} byte limit"
             ))
-        })?;
+            })?;
         if total_decompressed > MAX_DECOMPRESSED_BYTES {
             return Err(IceAgeError::Puffin(format!(
                 "Puffin file total decompressed bytes exceed {MAX_DECOMPRESSED_BYTES} byte limit"
@@ -330,19 +338,35 @@ mod tests {
             properties: BTreeMap::new(),
         };
 
-        let (bytes, footer_size) = write(&[stats_blob.clone(), code_blob.clone()], "iceage 0.1").unwrap();
+        let (bytes, footer_size) =
+            write(&[stats_blob.clone(), code_blob.clone()], "iceage 0.1").unwrap();
         assert!(footer_size > 20);
         let decoded = read(&bytes).unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0], stats_blob);
         assert_eq!(decoded[1], code_blob);
 
-        let only_code_meta = build_statistics_file_metadata(42, "s3://warehouse/ns/t/metadata/42.stats", bytes.len(), footer_size, &[code_blob]);
+        let only_code_meta = build_statistics_file_metadata(
+            42,
+            "s3://warehouse/ns/t/metadata/42.stats",
+            bytes.len(),
+            footer_size,
+            &[code_blob],
+        );
         assert!(only_code_meta.blob_metadata.is_empty());
 
-        let mixed_meta = build_statistics_file_metadata(42, "s3://warehouse/ns/t/metadata/42.stats", bytes.len(), footer_size, &decoded);
+        let mixed_meta = build_statistics_file_metadata(
+            42,
+            "s3://warehouse/ns/t/metadata/42.stats",
+            bytes.len(),
+            footer_size,
+            &decoded,
+        );
         assert_eq!(mixed_meta.blob_metadata.len(), 1);
-        assert_eq!(mixed_meta.blob_metadata[0].blob_type, "apache-datasketches-theta-v1");
+        assert_eq!(
+            mixed_meta.blob_metadata[0].blob_type,
+            "apache-datasketches-theta-v1"
+        );
     }
 
     #[test]
@@ -367,7 +391,10 @@ mod tests {
         bad_footer.extend_from_slice(&(bad_json.len() as i32).to_le_bytes());
         bad_footer.extend_from_slice(&0u32.to_le_bytes());
         bad_footer.extend_from_slice(b"PFA1");
-        assert!(read(&bad_footer).unwrap_err().to_string().contains("corrupt Puffin blob range"));
+        assert!(read(&bad_footer)
+            .unwrap_err()
+            .to_string()
+            .contains("corrupt Puffin blob range"));
     }
 
     #[test]

@@ -62,6 +62,12 @@ pub enum IceAgeError {
     #[error("Plugin error: {0}")]
     Plugin(String),
 
+    #[error("Unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
     #[error("Not found: {0}")]
     NotFound(String),
 

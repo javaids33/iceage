@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies (protoc, pkg-config, libssl-dev)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            pkg-config \
+            libssl-dev
+          protoc --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+
+      # The server embeds web/dist (gitignored) at compile time. This job only lints and tests the
+      # Rust code, so a placeholder is enough; the web job and release workflow build the real UI.
+      - name: Create placeholder web/dist for rust-embed
+        run: mkdir -p web/dist && echo '<!doctype html><title>IceAge</title>' > web/dist/index.html
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  web:
+    name: Web UI (Node 20 build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies and build Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+  plugin:
+    name: Starter Plugin (dbt-iceage)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run dbt-iceage unit tests
+        run: python3 -m unittest discover -s plugins/dbt-iceage -p "test_*.py" -v
+
+      - name: Smoke test dbt-iceage JSON-RPC entrypoint
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+
+          req = json.dumps({
+              "jsonrpc": "2.0",
+              "id": "ci-smoke",
+              "method": "execute_action",
+              "params": {
+                  "action": "compile_and_test",
+                  "inputs": {"project_dir": "sample_project", "use_dbt_cli": False},
+                  "context": {},
+              },
+          }) + "\n"
+
+          proc = subprocess.run(
+              [sys.executable, "plugins/dbt-iceage/run.py", "--iceage-plugin"],
+              input=req,
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+          resp = json.loads(proc.stdout.strip())
+          assert "error" not in resp, f"plugin error: {resp}"
+          assert resp["result"]["status"] == "passed", f"unexpected status: {resp}"
+          print("dbt-iceage smoke test passed:", resp["result"]["logs"])
+          PY
+
+  docker:
+    name: Docker Compose & Image Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate standalone quickstart Compose config
+        run: docker compose -f docker-compose.quickstart.yml config --quiet
+
+      - name: Validate HA profile Compose config
+        run: docker compose -f docker-compose.quickstart.yml --profile ha config --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build IceAge Dockerfile
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

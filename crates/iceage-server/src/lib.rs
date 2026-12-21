@@ -1,5 +1,7 @@
 pub mod assets;
+pub mod auth;
 pub mod background;
+pub mod demo;
 pub mod error;
 pub mod routes;
 pub mod state;
@@ -280,7 +282,9 @@ mod tests {
 
         // Error redaction check: invalid catalog ID or error message containing secret
         let bad_resp = client
-            .post(format!("{base}/api/catalogs/site-a/tables/bad;password=secret123/hold"))
+            .post(format!(
+                "{base}/api/catalogs/site-a/tables/bad;password=secret123/hold"
+            ))
             .json(&serde_json::json!({ "hold": true }))
             .send()
             .await
@@ -419,15 +423,50 @@ mod tests {
         // Local Git repo connect -> commits -> diff -> delete
         let git_tmp = TempDir::new().unwrap();
         let repo_dir = git_tmp.path();
-        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["init", "-b", "main"]).output().unwrap();
-        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["config", "user.name", "Test"]).output().unwrap();
-        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["config", "user.email", "test@iceage.dev"]).output().unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["config", "user.email", "test@iceage.dev"])
+            .output()
+            .unwrap();
         std::fs::write(repo_dir.join("q.sql"), b"SELECT 1").unwrap();
-        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["add", "."]).output().unwrap();
-        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["commit", "-m", "c1"]).output().unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["commit", "-m", "c1"])
+            .output()
+            .unwrap();
         std::fs::write(repo_dir.join("q.sql"), b"SELECT 2").unwrap();
-        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["add", "."]).output().unwrap();
-        StdCommand::new("git").args(["-C"]).arg(repo_dir).args(["commit", "-m", "c2"]).output().unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["commit", "-m", "c2"])
+            .output()
+            .unwrap();
 
         let repo_resp: serde_json::Value = client
             .post(format!("{base}/api/git-repos"))
@@ -576,7 +615,9 @@ mod tests {
 
         // site-b has sail_remote == None -> SQL preview returns 422 SAIL_NOT_CONFIGURED
         let sql_resp = client
-            .post(format!("{base}/api/catalogs/site-b/tables/iot.anomalies/sql"))
+            .post(format!(
+                "{base}/api/catalogs/site-b/tables/iot.anomalies/sql"
+            ))
             .json(&serde_json::json!({ "sql": "SELECT 1" }))
             .send()
             .await
@@ -709,5 +750,269 @@ mod tests {
             .unwrap();
         assert_eq!(closed["status"], "REJECTED");
         assert_eq!(closed["description"], "Superseded by v2");
+    }
+
+    #[tokio::test]
+    async fn enterprise_auth_rbac_audit_scheduler_channels_and_gitops_routes() {
+        let (base, state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. RBAC: viewer header rejected (403) on admin endpoints (create token, pause scheduler)
+        let denied = client
+            .post(format!("{base}/api/scheduler/pause"))
+            .header("X-IceAge-Actor", "intern@corp")
+            .header("X-IceAge-Role", "viewer")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // 2. Create PAT token as admin -> authenticate via Bearer -> revoke -> 401
+        let tok_resp: serde_json::Value = client
+            .post(format!("{base}/api/auth/tokens"))
+            .json(&serde_json::json!({
+                "name": "ci-approver",
+                "subject": "ci-bot@corp",
+                "role": "approver",
+                "expires_in_days": 30
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let raw_pat = tok_resp["token"].as_str().unwrap().to_string();
+        let tok_id = tok_resp["id"].as_str().unwrap().to_string();
+        assert!(raw_pat.starts_with("iceage_pat_"));
+
+        let me: serde_json::Value = client
+            .get(format!("{base}/api/auth/me"))
+            .header("Authorization", format!("Bearer {raw_pat}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me["subject"], "ci-bot@corp");
+        assert_eq!(me["role"], "approver");
+        assert_eq!(me["auth_method"], "pat");
+
+        let rev = client
+            .delete(format!("{base}/api/auth/tokens/{tok_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), StatusCode::OK);
+
+        let after_rev = client
+            .get(format!("{base}/api/auth/me"))
+            .header("Authorization", format!("Bearer {raw_pat}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_rev.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Scheduler pause/resume + status + healthz fields
+        let paused: serde_json::Value = client
+            .post(format!("{base}/api/scheduler/pause"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paused["paused"], true);
+        let sched_st: serde_json::Value = client
+            .get(format!("{base}/api/scheduler/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sched_st["paused"], true);
+        assert_eq!(sched_st["db_backend"], "sqlite");
+        let resumed: serde_json::Value = client
+            .post(format!("{base}/api/scheduler/resume"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resumed["paused"], false);
+
+        // 4. Register external HashiCorp Vault KMS key
+        let mut kr = iceage_core::keyring::Keyring::default();
+        let (k_gen, _) = kr.generate_key("tmp", "ops").unwrap();
+        let ext_key: serde_json::Value = client
+            .post(format!("{base}/api/keys"))
+            .json(&serde_json::json!({
+                "action": "register_external",
+                "label": "vault-prod",
+                "owner": "secops",
+                "public_key_hex": k_gen.public_key_hex,
+                "provider": "hashicorp_vault",
+                "algorithm": "ed25519",
+                "external_key_ref": "iceage-prod-ed25519",
+                "provider_config": { "addr": "https://vault.internal:8200", "mount": "transit" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ext_key["provider"], "hashicorp_vault");
+        assert_eq!(ext_key["external_key_ref"], "iceage-prod-ed25519");
+
+        // 5. LTS Release Channel CRUD + Consumer Heartbeat + Progress
+        let ch: serde_json::Value = client
+            .post(format!("{base}/api/channels"))
+            .json(&serde_json::json!({
+                "catalog_id": "site-a",
+                "logical_asset": "mart.orders_revenue",
+                "channel_name": "v1-lts",
+                "channel_tier": "LTS",
+                "backing_mode": "compat_view",
+                "target_fqn": "mart.orders_revenue_v1_lts",
+                "schema_version": "1.0.0",
+                "sunset_at": "2027-06-01T00:00:00Z",
+                "sunset_policy": "WARN_ONLY",
+                "create_compat_view": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch_id = ch["id"].as_str().unwrap().to_string();
+
+        let hb: serde_json::Value = client
+            .post(format!("{base}/api/channels/{ch_id}/heartbeat"))
+            .json(&serde_json::json!({
+                "consumer_name": "looker:cfo_daily",
+                "query_engine": "sail",
+                "read_count": 42
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hb["read_count_total"], 42);
+
+        // 6. GitOps bundle + export to local repo branch + plan
+        let git_tmp = TempDir::new().unwrap();
+        let repo_dir = git_tmp.path();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["config", "user.email", "test@iceage.dev"])
+            .output()
+            .unwrap();
+        std::fs::write(repo_dir.join("README.md"), b"gitops").unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        StdCommand::new("git")
+            .args(["-C"])
+            .arg(repo_dir)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
+        let repo_rec: serde_json::Value = client
+            .post(format!("{base}/api/git-repos"))
+            .json(&serde_json::json!({
+                "name": "gitops-test",
+                "source_type": "local",
+                "location": repo_dir.to_string_lossy().to_string(),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let repo_id = repo_rec["id"].as_str().unwrap().to_string();
+
+        let exp: serde_json::Value = client
+            .post(format!("{base}/api/gitops/export"))
+            .json(&serde_json::json!({
+                "repo_id": repo_id,
+                "branch": "gitops-snap",
+                "push": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(exp["branch"], "gitops-snap");
+        assert!(exp["files_written"].as_u64().unwrap() >= 3);
+
+        let plan: serde_json::Value = client
+            .post(format!("{base}/api/gitops/plan"))
+            .json(&serde_json::json!({
+                "repo_id": repo_id,
+                "branch": "gitops-snap"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan["summary"]["create"], 0);
+
+        // 7. Tamper-evident Audit Chain has recorded mutations and verifies 100% valid!
+        let events: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/audit-events"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            events.len() >= 5,
+            "expected audit events, got {}",
+            events.len()
+        );
+
+        let verify: serde_json::Value = client
+            .get(format!("{base}/api/audit-events/verify"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(verify["valid"], true);
+        assert!(state.db.verify_audit_chain().unwrap().valid);
     }
 }

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::{
-    Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, UInt16Array,
+    UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
@@ -94,9 +94,11 @@ pub fn hook_scope_matches(scope: &str, catalog_id: &str, targets: &[String]) -> 
         return cid == catalog_id;
     }
     if let Some(ns) = trimmed.strip_prefix("ns:") {
-        return targets
-            .iter()
-            .any(|t| t.rsplit_once('.').map(|(tns, _)| tns == ns).unwrap_or(false));
+        return targets.iter().any(|t| {
+            t.rsplit_once('.')
+                .map(|(tns, _)| tns == ns)
+                .unwrap_or(false)
+        });
     }
     if let Some(fqn) = trimmed.strip_prefix("table:") {
         return targets.iter().any(|t| t == fqn);
@@ -138,7 +140,9 @@ impl HookEngine {
         validate_hook_point(&req.point)?;
         validate_hook_kind(&req.kind)?;
         if req.name.trim().is_empty() {
-            return Err(IceAgeError::InvalidInput("hook name cannot be empty".into()));
+            return Err(IceAgeError::InvalidInput(
+                "hook name cannot be empty".into(),
+            ));
         }
         if req.command_or_ref.trim().is_empty() {
             return Err(IceAgeError::InvalidInput(
@@ -304,16 +308,8 @@ impl HookEngine {
                     let base_snap = base_snapshots.get(target).copied();
                     if let (Some(h_id), Some(b_id)) = (head_snap, base_snap) {
                         for rule in after_rules {
-                            match check_after_rule(
-                                ctx.sail,
-                                rest,
-                                router,
-                                target,
-                                rule,
-                                b_id,
-                                h_id,
-                            )
-                            .await
+                            match check_after_rule(ctx.sail, rest, router, target, rule, b_id, h_id)
+                                .await
                             {
                                 Ok(Some(msg)) => rule_problems.push(msg),
                                 Ok(None) => {}
@@ -429,7 +425,9 @@ impl HookEngine {
             "exec" => self.exec_shell_hook(hook, ctx, timeout).await,
             "plugin" => self.exec_plugin_hook(hook, ctx).await,
             "http" => self.exec_http_hook(hook, ctx, timeout).await,
-            other => Err(IceAgeError::InvalidInput(format!("unknown hook kind {other:?}"))),
+            other => Err(IceAgeError::InvalidInput(format!(
+                "unknown hook kind {other:?}"
+            ))),
         };
 
         let elapsed = start.elapsed().as_millis() as i64;
@@ -561,9 +559,10 @@ impl HookEngine {
     }
 
     async fn exec_plugin_hook(&self, hook: &HookRecord, ctx: &HookContext<'_>) -> Result<String> {
-        let exec = ctx.plugins.as_deref().ok_or_else(|| {
-            IceAgeError::Plugin("plugin hook requires PluginExecutor".into())
-        })?;
+        let exec = ctx
+            .plugins
+            .as_deref()
+            .ok_or_else(|| IceAgeError::Plugin("plugin hook requires PluginExecutor".into()))?;
         let trimmed = hook
             .command_or_ref
             .trim()
@@ -660,15 +659,14 @@ async fn check_after_rule(
             rule.check
         )));
     }
-    let col = rule
-        .column
-        .as_deref()
-        .ok_or_else(|| IceAgeError::InvalidInput("max_change after rule missing 'column'".into()))?;
+    let col = rule.column.as_deref().ok_or_else(|| {
+        IceAgeError::InvalidInput("max_change after rule missing 'column'".into())
+    })?;
     validate_identifier(col, false)?;
     validate_identifier(target, true)?;
-    let max_pct = rule
-        .percent
-        .ok_or_else(|| IceAgeError::InvalidInput("max_change after rule missing 'percent'".into()))?;
+    let max_pct = rule.percent.ok_or_else(|| {
+        IceAgeError::InvalidInput("max_change after rule missing 'percent'".into())
+    })?;
 
     let (before, now) = if let Some(s) = sail {
         let loaded = rest.load_table_fqn(target).await?;
@@ -732,7 +730,9 @@ async fn sail_column_sum(
     col: &str,
     snapshot_id: i64,
 ) -> Result<Option<f64>> {
-    let sql = format!("SELECT CAST(SUM(`{col}`) AS DOUBLE) AS t FROM {target} VERSION AS OF {snapshot_id}");
+    let sql = format!(
+        "SELECT CAST(SUM(`{col}`) AS DOUBLE) AS t FROM {target} VERSION AS OF {snapshot_id}"
+    );
     let batches = sail.sql_query(&sql).await?;
     for b in &batches {
         if b.num_rows() > 0 && b.num_columns() > 0 {
@@ -762,16 +762,38 @@ fn arrow_column_sum(batches: &[RecordBatch], col: &str) -> Result<Option<f64>> {
             }
             any_non_null = true;
             sum += match arr.data_type() {
-                DataType::Float64 => arr.as_any().downcast_ref::<Float64Array>().unwrap().value(r),
-                DataType::Float32 => arr.as_any().downcast_ref::<Float32Array>().unwrap().value(r) as f64,
-                DataType::Int64 => arr.as_any().downcast_ref::<Int64Array>().unwrap().value(r) as f64,
-                DataType::Int32 => arr.as_any().downcast_ref::<Int32Array>().unwrap().value(r) as f64,
-                DataType::Int16 => arr.as_any().downcast_ref::<Int16Array>().unwrap().value(r) as f64,
+                DataType::Float64 => arr
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(r),
+                DataType::Float32 => arr
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap()
+                    .value(r) as f64,
+                DataType::Int64 => {
+                    arr.as_any().downcast_ref::<Int64Array>().unwrap().value(r) as f64
+                }
+                DataType::Int32 => {
+                    arr.as_any().downcast_ref::<Int32Array>().unwrap().value(r) as f64
+                }
+                DataType::Int16 => {
+                    arr.as_any().downcast_ref::<Int16Array>().unwrap().value(r) as f64
+                }
                 DataType::Int8 => arr.as_any().downcast_ref::<Int8Array>().unwrap().value(r) as f64,
-                DataType::UInt64 => arr.as_any().downcast_ref::<UInt64Array>().unwrap().value(r) as f64,
-                DataType::UInt32 => arr.as_any().downcast_ref::<UInt32Array>().unwrap().value(r) as f64,
-                DataType::UInt16 => arr.as_any().downcast_ref::<UInt16Array>().unwrap().value(r) as f64,
-                DataType::UInt8 => arr.as_any().downcast_ref::<UInt8Array>().unwrap().value(r) as f64,
+                DataType::UInt64 => {
+                    arr.as_any().downcast_ref::<UInt64Array>().unwrap().value(r) as f64
+                }
+                DataType::UInt32 => {
+                    arr.as_any().downcast_ref::<UInt32Array>().unwrap().value(r) as f64
+                }
+                DataType::UInt16 => {
+                    arr.as_any().downcast_ref::<UInt16Array>().unwrap().value(r) as f64
+                }
+                DataType::UInt8 => {
+                    arr.as_any().downcast_ref::<UInt8Array>().unwrap().value(r) as f64
+                }
                 other => {
                     return Err(IceAgeError::InvalidInput(format!(
                         "column {col:?} has non-numeric type {other:?} for max_change"
@@ -885,7 +907,10 @@ pub(crate) mod test_helpers {
             return ("200 OK", serde_json::json!({ "namespaces": list }));
         }
         if method == "POST" && segs == ["v1", "namespaces"] {
-            return ("200 OK", serde_json::json!({ "namespace": ["ns"], "properties": {} }));
+            return (
+                "200 OK",
+                serde_json::json!({ "namespace": ["ns"], "properties": {} }),
+            );
         }
         if method == "GET"
             && segs.len() == 4
@@ -950,7 +975,10 @@ pub(crate) mod test_helpers {
                     Some(meta) => (
                         "200 OK",
                         serde_json::to_value(LoadTableResponse {
-                            metadata_location: Some(format!("{}/metadata/cur.metadata.json", meta.location)),
+                            metadata_location: Some(format!(
+                                "{}/metadata/cur.metadata.json",
+                                meta.location
+                            )),
                             metadata: meta.clone(),
                             config: BTreeMap::new(),
                         })
@@ -965,7 +993,9 @@ pub(crate) mod test_helpers {
                 };
                 let req: CommitTableRequest = serde_json::from_slice(body).unwrap();
                 for requirement in req.requirements {
-                    if requirement.get("type").and_then(|v| v.as_str()) == Some("assert-ref-snapshot-id") {
+                    if requirement.get("type").and_then(|v| v.as_str())
+                        == Some("assert-ref-snapshot-id")
+                    {
                         let ref_name = requirement["ref"].as_str().unwrap();
                         let expected = requirement["snapshot-id"].as_i64().unwrap();
                         let actual = meta.refs.get(ref_name).map(|r| r.snapshot_id);
@@ -1008,6 +1038,7 @@ pub(crate) mod test_helpers {
                                 SnapshotRef {
                                     snapshot_id: sid,
                                     ref_type: rtype,
+                                    max_ref_age_ms: upd["max-ref-age-ms"].as_i64(),
                                 },
                             );
                             if rname == "main" {
@@ -1039,7 +1070,8 @@ pub(crate) mod test_helpers {
                         "set-statistics" => {
                             let stats: iceage_core::puffin::StatisticsFileMetadata =
                                 serde_json::from_value(upd["statistics"].clone()).unwrap();
-                            meta.statistics.retain(|s| s.snapshot_id != stats.snapshot_id);
+                            meta.statistics
+                                .retain(|s| s.snapshot_id != stats.snapshot_id);
                             meta.statistics.push(stats);
                         }
                         _ => {}
@@ -1053,11 +1085,24 @@ pub(crate) mod test_helpers {
             }
         }
         // Iceberg View REST API stubs
-        if segs.len() == 4 && segs[0] == "v1" && segs[1] == "namespaces" && segs[3] == "views" && method == "POST" {
+        if segs.len() == 4
+            && segs[0] == "v1"
+            && segs[1] == "namespaces"
+            && segs[3] == "views"
+            && method == "POST"
+        {
             let body_val: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-            return ("200 OK", serde_json::json!({"metadata-location": "s3://othersite/view.json", "metadata": body_val}));
+            return (
+                "200 OK",
+                serde_json::json!({"metadata-location": "s3://othersite/view.json", "metadata": body_val}),
+            );
         }
-        if segs.len() == 5 && segs[0] == "v1" && segs[1] == "namespaces" && segs[3] == "views" && method == "DELETE" {
+        if segs.len() == 5
+            && segs[0] == "v1"
+            && segs[1] == "namespaces"
+            && segs[3] == "views"
+            && method == "DELETE"
+        {
             return ("204 No Content", serde_json::json!({}));
         }
         ("404 Not Found", serde_json::json!({"error": "unhandled"}))
@@ -1067,11 +1112,11 @@ pub(crate) mod test_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Float64Array, Int64Array};
+    use arrow::datatypes::Field;
     use axum::http::StatusCode;
     use axum::routing::post;
     use axum::Router;
-    use arrow::array::{Float64Array, Int64Array};
-    use arrow::datatypes::Field;
     use iceage_storage::iceberg::write_arrow_snapshot;
     use object_store::memory::InMemory;
     use tokio::net::TcpListener;
@@ -1083,7 +1128,10 @@ mod tests {
         let hooks = HookEngine::new(db.clone());
 
         // Mock failing HTTP post-merge hook
-        let app = Router::new().route("/fail", post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }));
+        let app = Router::new().route(
+            "/fail",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1132,10 +1180,32 @@ mod tests {
 
         let t1 = "mart.clean_orders".to_string();
         let t2 = "mart.daily_revenue".to_string();
-        let base1 = write_arrow_snapshot(&rest, &router, &t1, Some("main"), &[b1.clone()], BTreeMap::new()).await.unwrap();
-        let base2 = write_arrow_snapshot(&rest, &router, &t2, Some("main"), &[b1], BTreeMap::new()).await.unwrap();
-        let head1 = write_arrow_snapshot(&rest, &router, &t1, Some("main"), &[b2.clone()], BTreeMap::new()).await.unwrap();
-        let head2 = write_arrow_snapshot(&rest, &router, &t2, Some("main"), &[b2], BTreeMap::new()).await.unwrap();
+        let base1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            &t1,
+            Some("main"),
+            &[b1.clone()],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let base2 = write_arrow_snapshot(&rest, &router, &t2, Some("main"), &[b1], BTreeMap::new())
+            .await
+            .unwrap();
+        let head1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            &t1,
+            Some("main"),
+            &[b2.clone()],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let head2 = write_arrow_snapshot(&rest, &router, &t2, Some("main"), &[b2], BTreeMap::new())
+            .await
+            .unwrap();
 
         let base_map = BTreeMap::from([(t1.clone(), base1), (t2.clone(), base2)]);
         let head_map = BTreeMap::from([(t1.clone(), head1), (t2.clone(), head2)]);
@@ -1226,8 +1296,26 @@ mod tests {
         .unwrap();
 
         let target = "mart.rev".to_string();
-        let base_snap = write_arrow_snapshot(&rest, &router, &target, Some("main"), &[base_batch], BTreeMap::new()).await.unwrap();
-        let head_snap = write_arrow_snapshot(&rest, &router, &target, Some("main"), &[bad_batch], BTreeMap::new()).await.unwrap();
+        let base_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            &target,
+            Some("main"),
+            &[base_batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let head_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            &target,
+            Some("main"),
+            &[bad_batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let err = hooks
             .run_post_merge_and_enforce(
@@ -1256,7 +1344,13 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, IceAgeError::HookFailed { auto_rolled_back: true, .. }));
+        assert!(matches!(
+            err,
+            IceAgeError::HookFailed {
+                auto_rolled_back: true,
+                ..
+            }
+        ));
         let meta = rest.load_table_fqn(&target).await.unwrap().metadata;
         assert_eq!(meta.current_snapshot().unwrap().snapshot_id, base_snap);
         assert!(meta.is_held());
@@ -1321,10 +1415,46 @@ mod tests {
 
         let t1 = "mart.t1".to_string();
         let t2 = "mart.t2".to_string();
-        let base1 = write_arrow_snapshot(&rest, &router, &t1, Some("main"), &[b1_base], BTreeMap::new()).await.unwrap();
-        let head1 = write_arrow_snapshot(&rest, &router, &t1, Some("main"), &[b1_head], BTreeMap::new()).await.unwrap();
-        let base2 = write_arrow_snapshot(&rest, &router, &t2, Some("main"), &[b2_base], BTreeMap::new()).await.unwrap();
-        let head2 = write_arrow_snapshot(&rest, &router, &t2, Some("main"), &[b2_head], BTreeMap::new()).await.unwrap();
+        let base1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            &t1,
+            Some("main"),
+            &[b1_base],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let head1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            &t1,
+            Some("main"),
+            &[b1_head],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let base2 = write_arrow_snapshot(
+            &rest,
+            &router,
+            &t2,
+            Some("main"),
+            &[b2_base],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let head2 = write_arrow_snapshot(
+            &rest,
+            &router,
+            &t2,
+            Some("main"),
+            &[b2_head],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let err = hooks
             .run_post_merge_and_enforce(
@@ -1353,7 +1483,13 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, IceAgeError::HookFailed { auto_rolled_back: true, .. }));
+        assert!(matches!(
+            err,
+            IceAgeError::HookFailed {
+                auto_rolled_back: true,
+                ..
+            }
+        ));
         let m1 = rest.load_table_fqn(&t1).await.unwrap().metadata;
         let m2 = rest.load_table_fqn(&t2).await.unwrap().metadata;
         assert_eq!(m1.current_snapshot().unwrap().snapshot_id, base1);

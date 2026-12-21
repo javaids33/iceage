@@ -94,7 +94,9 @@ impl MigrationEngine {
         }
         if let Some(ref sa) = req.sunset_at {
             DateTime::parse_from_rfc3339(sa).map_err(|e| {
-                IceAgeError::InvalidInput(format!("invalid sunset_at RFC3339 timestamp {sa:?}: {e}"))
+                IceAgeError::InvalidInput(format!(
+                    "invalid sunset_at RFC3339 timestamp {sa:?}: {e}"
+                ))
             })?;
         }
 
@@ -179,7 +181,11 @@ impl MigrationEngine {
         Ok(rec)
     }
 
-    pub fn update_v1_reads_estimate(&self, id_or_name: &str, reads: i64) -> Result<MigrationRecord> {
+    pub fn update_v1_reads_estimate(
+        &self,
+        id_or_name: &str,
+        reads: i64,
+    ) -> Result<MigrationRecord> {
         let mut mig = self
             .get_migration(id_or_name)?
             .ok_or_else(|| IceAgeError::NotFound(format!("migration {id_or_name:?} not found")))?;
@@ -340,7 +346,10 @@ impl MigrationEngine {
                         category: AlertCategory::Migration,
                         catalog_id: Some(mig.catalog_id.clone()),
                         asset_fqn: Some(mig.v1_table.clone()),
-                        title: format!("Migration '{}' approaching sunset ({days_remaining}d left)", mig.name),
+                        title: format!(
+                            "Migration '{}' approaching sunset ({days_remaining}d left)",
+                            mig.name
+                        ),
                         message: format!(
                             "v1 '{}' sunsets at {sunset_str} (v2='{}')",
                             mig.v1_table, mig.v2_table
@@ -468,9 +477,16 @@ mod tests {
             ],
         )
         .unwrap();
-        write_arrow_snapshot(&rest, &router, "mart.orders_v1", Some("main"), &[b1], BTreeMap::new())
-            .await
-            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.orders_v1",
+            Some("main"),
+            &[b1],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let s2 = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -486,9 +502,16 @@ mod tests {
             ],
         )
         .unwrap();
-        write_arrow_snapshot(&rest, &router, "mart.orders_v2", Some("main"), &[b2], BTreeMap::new())
-            .await
-            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.orders_v2",
+            Some("main"),
+            &[b2],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let past_sunset = (Utc::now() - Duration::days(2)).to_rfc3339();
         let mig = engine

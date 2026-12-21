@@ -25,6 +25,10 @@ pub struct Cli {
     #[arg(long, global = true, env = "ICEAGE_API_URL")]
     pub api_url: Option<String>,
 
+    /// Optional Personal Access Token for remote API authentication (iceage_pat_...)
+    #[arg(long, global = true, env = "ICEAGE_API_TOKEN")]
+    pub token: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -98,6 +102,30 @@ pub enum Commands {
     Plugins {
         #[command(subcommand)]
         action: PluginCommands,
+    },
+
+    /// Software-style LTS & release channels with consumer telemetry and backports
+    Channels {
+        #[command(subcommand)]
+        action: ChannelCommands,
+    },
+
+    /// Declarative secret-scrubbed GitOps export, diff/plan, and import
+    Gitops {
+        #[command(subcommand)]
+        action: GitopsCommands,
+    },
+
+    /// Inspect and verify the tamper-evident hash-chained audit log
+    Audit {
+        #[command(subcommand)]
+        action: AuditCommands,
+    },
+
+    /// Demo scenario helpers (e.g. multi-branch + LTS channels + GitOps seed)
+    Demo {
+        #[command(subcommand)]
+        action: DemoCommands,
     },
 
     /// Start the Axum REST API + embedded React Web UI + background scheduler daemon
@@ -374,6 +402,8 @@ pub enum GuardrailCommands {
         max_branch_age: Option<i64>,
         #[arg(long)]
         require_approvals: Option<i64>,
+        #[arg(long)]
+        require_independent_approver: Option<bool>,
     },
     /// Check guardrails against a PR ID or number
     Check { pr_id: String },
@@ -509,6 +539,169 @@ pub enum PluginCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ChannelCommands {
+    /// List release channels
+    List {
+        #[arg(long)]
+        asset: Option<String>,
+    },
+    /// Create or update a release channel
+    Create {
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "LTS")]
+        tier: String,
+        #[arg(long, default_value = "compat_view")]
+        backing_mode: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        source_table: Option<String>,
+        #[arg(long)]
+        iceberg_ref: Option<String>,
+        #[arg(long, default_value = "1.0.0")]
+        schema_version: String,
+        #[arg(long)]
+        sunset: Option<String>,
+        #[arg(long, default_value = "WARN_ONLY")]
+        sunset_policy: String,
+        #[arg(long)]
+        create_compat_view: bool,
+    },
+    /// Show detailed channel status, consumers, and backport history
+    Show { id: String },
+    /// Backport / refresh an LTS channel from CURRENT
+    Backport {
+        id: String,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Promote a channel tier (e.g. CANARY -> CURRENT -> LTS -> DEPRECATED)
+    Promote {
+        id: String,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        schema_version: Option<String>,
+    },
+    /// Retire a release channel
+    Retire {
+        id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// List consumers registered on a channel
+    Consumers { id: String },
+    /// Record a consumer read heartbeat on a channel
+    Heartbeat {
+        id: String,
+        #[arg(long)]
+        consumer: String,
+        #[arg(long, default_value = "bi_dashboard")]
+        kind: String,
+        #[arg(long, default_value = "analytics")]
+        owner: String,
+        #[arg(long, default_value = "sail")]
+        engine: String,
+        #[arg(long, default_value_t = 1)]
+        reads: i64,
+        #[arg(long, default_value_t = 0)]
+        rows_scanned: i64,
+    },
+    /// Update a consumer's migration status (defaults to MIGRATED)
+    MarkMigrated {
+        id: String,
+        #[arg(long)]
+        consumer: String,
+        #[arg(long, default_value = "MIGRATED")]
+        status: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GitopsCommands {
+    /// Export full secret-scrubbed deployment snapshot to a Git repo branch or local directory
+    Export {
+        /// Registered Git repo ID/name or local path (required unless --out is set)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Target Git branch
+        #[arg(long, default_value = "iceage-gitops")]
+        branch: String,
+        /// Optional subpath inside the Git repository
+        #[arg(long)]
+        subpath: Option<String>,
+        /// Push committed branch to origin
+        #[arg(long)]
+        push: bool,
+        /// Commit message
+        #[arg(long, default_value = "chore(iceage): export full deployment snapshot")]
+        message: String,
+        /// Write bundle files to a local directory instead of committing to Git
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Compute dry-run diff/plan comparing a GitOps bundle against current control-plane state
+    Diff {
+        /// Registered Git repo ID/name
+        #[arg(long)]
+        repo: Option<String>,
+        /// Git ref/branch to read from
+        #[arg(long, default_value = "iceage-gitops")]
+        git_ref: String,
+        /// Optional subpath inside repo
+        #[arg(long)]
+        subpath: Option<String>,
+        /// Local directory containing exported GitOps files
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Apply a GitOps bundle into the control plane (with optional --dry-run)
+    Import {
+        /// Registered Git repo ID/name
+        #[arg(long)]
+        repo: Option<String>,
+        /// Git ref/branch to read from
+        #[arg(long, default_value = "iceage-gitops")]
+        git_ref: String,
+        /// Optional subpath inside repo
+        #[arg(long)]
+        subpath: Option<String>,
+        /// Local directory containing exported GitOps files
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Preview plan without writing to StateDb
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCommands {
+    /// List recent audit events
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        resource_type: Option<String>,
+    },
+    /// Verify cryptographic hash-chain integrity of the entire audit log
+    Verify,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DemoCommands {
+    /// Idempotently seed the mart.orders_revenue multi-branch + LTS channels + GitOps demo
+    SeedMultibranch,
+}
+
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     /// Address and port to bind HTTP server
@@ -527,35 +720,128 @@ mod tests {
     fn parses_all_15_subcommands() {
         let cases: Vec<Vec<&str>> = vec![
             vec!["iceage", "status"],
-            vec!["iceage", "--json", "--catalog", "site-b", "log", "iot.anomalies", "--limit", "10", "--with-git"],
-            vec!["iceage", "diff", "story.anomalies", "--base", "main", "--head", "bad_18b1f6"],
+            vec![
+                "iceage",
+                "--json",
+                "--catalog",
+                "site-b",
+                "log",
+                "iot.anomalies",
+                "--limit",
+                "10",
+                "--with-git",
+            ],
+            vec![
+                "iceage",
+                "diff",
+                "story.anomalies",
+                "--base",
+                "main",
+                "--head",
+                "bad_18b1f6",
+            ],
             vec!["iceage", "pr", "list"],
-            vec!["iceage", "pr", "open", "--from-git", "repo1:main", "--subpath", "transforms/anom", "--target", "story.anomalies"],
+            vec![
+                "iceage",
+                "pr",
+                "open",
+                "--from-git",
+                "repo1:main",
+                "--subpath",
+                "transforms/anom",
+                "--target",
+                "story.anomalies",
+            ],
             vec!["iceage", "pr", "show", "1"],
             vec!["iceage", "pr", "approve", "1", "--approver", "alice"],
             vec!["iceage", "pr", "merge", "1"],
             vec!["iceage", "pr", "close", "1", "--reject"],
-            vec!["iceage", "pr", "ab", "--title", "ab", "--bundles", "./a,./b"],
-            vec!["iceage", "revert", "story.anomalies", "--snapshot", "12345", "--no-hold"],
+            vec![
+                "iceage",
+                "pr",
+                "ab",
+                "--title",
+                "ab",
+                "--bundles",
+                "./a,./b",
+            ],
+            vec![
+                "iceage",
+                "revert",
+                "story.anomalies",
+                "--snapshot",
+                "12345",
+                "--no-hold",
+            ],
             vec!["iceage", "revert", "--run", "run_abc", "--hold"],
             vec!["iceage", "migrate", "list"],
-            vec!["iceage", "migrate", "create", "--name", "m1", "--v1", "a.v1", "--v2", "a.v2", "--mode", "compat_view"],
+            vec![
+                "iceage",
+                "migrate",
+                "create",
+                "--name",
+                "m1",
+                "--v1",
+                "a.v1",
+                "--v2",
+                "a.v2",
+                "--mode",
+                "compat_view",
+            ],
             vec!["iceage", "migrate", "advance", "m1"],
             vec!["iceage", "migrate", "retire", "m1"],
-            vec!["iceage", "run", "./transforms/daily_revenue/v1.0.0", "--branch", "test_b"],
+            vec![
+                "iceage",
+                "run",
+                "./transforms/daily_revenue/v1.0.0",
+                "--branch",
+                "test_b",
+            ],
             vec!["iceage", "run", "--workflow", "iceage-data-ci"],
             vec!["iceage", "sync", "orders-s3"],
             vec!["iceage", "integrations", "list"],
-            vec!["iceage", "integrations", "add", "--name", "s3-in", "--connector", "object_store", "--target", "raw.orders"],
+            vec![
+                "iceage",
+                "integrations",
+                "add",
+                "--name",
+                "s3-in",
+                "--connector",
+                "object_store",
+                "--target",
+                "raw.orders",
+            ],
             vec!["iceage", "integrations", "run", "s3-in"],
             vec!["iceage", "integrations", "history", "s3-in"],
             vec!["iceage", "health", "--eval"],
             vec!["iceage", "health", "story.anomalies"],
             vec!["iceage", "guardrails", "list"],
-            vec!["iceage", "guardrails", "set", "--scope", "global", "--max-row-delta", "20.0", "--require-approvals", "1"],
+            vec![
+                "iceage",
+                "guardrails",
+                "set",
+                "--scope",
+                "global",
+                "--max-row-delta",
+                "20.0",
+                "--require-approvals",
+                "1",
+            ],
             vec!["iceage", "guardrails", "check", "1"],
             vec!["iceage", "hooks", "list", "--point", "post-merge"],
-            vec!["iceage", "hooks", "add", "--name", "h1", "--point", "pre-merge", "--kind", "exec", "--command", "echo ok"],
+            vec![
+                "iceage",
+                "hooks",
+                "add",
+                "--name",
+                "h1",
+                "--point",
+                "pre-merge",
+                "--kind",
+                "exec",
+                "--command",
+                "echo ok",
+            ],
             vec!["iceage", "hooks", "remove", "h1"],
             vec!["iceage", "hooks", "test", "h1"],
             vec!["iceage", "alerts", "list", "--status", "OPEN"],
@@ -565,7 +851,9 @@ mod tests {
             vec!["iceage", "alerts", "test-webhook", "wh1"],
             vec!["iceage", "keys", "list"],
             vec!["iceage", "keys", "generate", "--label", "ci"],
-            vec!["iceage", "keys", "import", "--pubkey", "abcd", "--label", "ext"],
+            vec![
+                "iceage", "keys", "import", "--pubkey", "abcd", "--label", "ext",
+            ],
             vec!["iceage", "keys", "trust", "abcd"],
             vec!["iceage", "keys", "rotate", "k1"],
             vec!["iceage", "keys", "revoke", "k1", "--reason", "compromised"],
@@ -574,13 +862,98 @@ mod tests {
             vec!["iceage", "plugins", "discover"],
             vec!["iceage", "plugins", "enable", "dbt-iceage"],
             vec!["iceage", "plugins", "disable", "dbt-iceage"],
-            vec!["iceage", "plugins", "run", "dbt-iceage", "--action", "health_check"],
+            vec![
+                "iceage",
+                "plugins",
+                "run",
+                "dbt-iceage",
+                "--action",
+                "health_check",
+            ],
+            vec!["iceage", "channels", "list"],
+            vec![
+                "iceage",
+                "channels",
+                "create",
+                "--asset",
+                "mart.orders_revenue",
+                "--name",
+                "v1-lts",
+                "--target",
+                "mart.orders_revenue_v1_lts",
+            ],
+            vec!["iceage", "channels", "show", "v1-lts"],
+            vec!["iceage", "channels", "backport", "v1-lts"],
+            vec![
+                "iceage",
+                "channels",
+                "promote",
+                "v1-lts",
+                "--tier",
+                "DEPRECATED",
+            ],
+            vec!["iceage", "channels", "retire", "v1-lts", "--force"],
+            vec!["iceage", "channels", "consumers", "v1-lts"],
+            vec![
+                "iceage",
+                "channels",
+                "heartbeat",
+                "v1-lts",
+                "--consumer",
+                "looker:cfo",
+                "--reads",
+                "5",
+            ],
+            vec![
+                "iceage",
+                "channels",
+                "mark-migrated",
+                "v1-lts",
+                "--consumer",
+                "looker:cfo",
+            ],
+            vec![
+                "iceage",
+                "gitops",
+                "export",
+                "--repo",
+                "gitops-demo-repo",
+                "--branch",
+                "gitops-prod",
+            ],
+            vec![
+                "iceage",
+                "gitops",
+                "diff",
+                "--repo",
+                "gitops-demo-repo",
+                "--git-ref",
+                "gitops-prod",
+            ],
+            vec![
+                "iceage",
+                "gitops",
+                "import",
+                "--repo",
+                "gitops-demo-repo",
+                "--git-ref",
+                "gitops-prod",
+                "--dry-run",
+            ],
+            vec!["iceage", "audit", "list", "--limit", "25"],
+            vec!["iceage", "audit", "verify"],
+            vec!["iceage", "demo", "seed-multibranch"],
             vec!["iceage", "serve", "--bind", "0.0.0.0:18095"],
         ];
 
         for args in cases {
             let parsed = Cli::try_parse_from(&args);
-            assert!(parsed.is_ok(), "failed to parse {:?}: {:?}", args, parsed.err());
+            assert!(
+                parsed.is_ok(),
+                "failed to parse {:?}: {:?}",
+                args,
+                parsed.err()
+            );
         }
     }
 }

@@ -1,0 +1,175 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{IceAgeError, Result};
+
+/// Hierarchical RBAC role: `Viewer < Engineer < Approver < Admin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer = 0,
+    Engineer = 1,
+    Approver = 2,
+    Admin = 3,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Engineer => "engineer",
+            Self::Approver => "approver",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viewer" | "read" | "readonly" => Ok(Self::Viewer),
+            "engineer" | "developer" | "dev" | "writer" => Ok(Self::Engineer),
+            "approver" | "reviewer" | "maintainer" => Ok(Self::Approver),
+            "admin" | "owner" | "platform_admin" => Ok(Self::Admin),
+            other => Err(IceAgeError::InvalidInput(format!(
+                "unknown RBAC role {other:?} (expected viewer|engineer|approver|admin)"
+            ))),
+        }
+    }
+
+    pub fn rank(&self) -> u8 {
+        *self as u8
+    }
+
+    /// Viewer+: read catalogs, DAGs, PRs, health, lineage, channels, audit logs.
+    pub fn can_read(&self) -> bool {
+        *self >= Self::Viewer
+    }
+
+    /// Engineer+: open PRs, check-in bundles, run workflows/integrations, record heartbeats, backport.
+    pub fn can_write_data(&self) -> bool {
+        *self >= Self::Engineer
+    }
+
+    /// Approver+: approve/merge/close PRs, revert, hold, promote/retire channels, branch fast-forward/drop.
+    pub fn can_approve_or_merge(&self) -> bool {
+        *self >= Self::Approver
+    }
+
+    /// Admin: manage signing keys, guardrails, hooks, tokens, role bindings, scheduler pause/resume, GitOps import.
+    pub fn can_admin(&self) -> bool {
+        *self >= Self::Admin
+    }
+
+    /// Enforce minimum required role for an action, returning `IceAgeError::Forbidden` (HTTP 403).
+    pub fn require_at_least(&self, min: Role, action: &str) -> Result<()> {
+        if *self >= min {
+            Ok(())
+        } else {
+            Err(IceAgeError::Forbidden(format!(
+                "role '{}' is not permitted to perform '{}' (requires at least '{}')",
+                self.as_str(),
+                action,
+                min.as_str()
+            )))
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Server authentication mode controlled by `ICEAGE_AUTH_MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    /// Default local-dev mode: accepts Bearer PATs, `X-IceAge-Actor`/`X-IceAge-Role` headers,
+    /// or falls back to local-dev admin when no auth headers are sent.
+    DevHeader,
+    /// Production enforced mode: requires valid `Authorization: Bearer iceage_pat_...` token.
+    Enforced,
+}
+
+impl AuthMode {
+    pub fn from_env() -> Self {
+        match std::env::var("ICEAGE_AUTH_MODE")
+            .unwrap_or_else(|_| "dev_header".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "enforced" | "strict" | "prod" | "production" => Self::Enforced,
+            _ => Self::DevHeader,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DevHeader => "dev_header",
+            Self::Enforced => "enforced",
+        }
+    }
+}
+
+/// Authenticated caller identity extracted by `iceage-server::auth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorContext {
+    pub subject: String,
+    pub role: Role,
+    pub auth_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+}
+
+impl ActorContext {
+    pub fn local_dev() -> Self {
+        Self {
+            subject: "local-dev".to_string(),
+            role: Role::Admin,
+            auth_method: "dev_default".to_string(),
+            token_id: None,
+        }
+    }
+
+    pub fn require(&self, min: Role, action: &str) -> Result<()> {
+        self.role.require_at_least(min, action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_hierarchy_and_permissions() {
+        assert!(Role::Viewer < Role::Engineer);
+        assert!(Role::Engineer < Role::Approver);
+        assert!(Role::Approver < Role::Admin);
+
+        assert!(Role::Viewer.can_read());
+        assert!(!Role::Viewer.can_write_data());
+        assert!(!Role::Viewer.can_approve_or_merge());
+        assert!(!Role::Viewer.can_admin());
+
+        assert!(Role::Engineer.can_write_data());
+        assert!(!Role::Engineer.can_approve_or_merge());
+
+        assert!(Role::Approver.can_approve_or_merge());
+        assert!(!Role::Approver.can_admin());
+
+        assert!(Role::Admin.can_admin());
+
+        assert!(Role::Engineer
+            .require_at_least(Role::Approver, "merge_pr")
+            .is_err());
+        assert!(Role::Approver
+            .require_at_least(Role::Approver, "merge_pr")
+            .is_ok());
+
+        assert_eq!(Role::parse("APPROVER").unwrap(), Role::Approver);
+        assert_eq!(Role::parse("viewer").unwrap(), Role::Viewer);
+        assert!(Role::parse("superuser").is_err());
+    }
+}

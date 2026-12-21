@@ -399,7 +399,9 @@ impl Bundle {
                 .by_ref()
                 .take(remaining)
                 .read_to_end(&mut buf)
-                .map_err(|e| IceAgeError::Bundle(format!("failed reading tar entry {norm}: {e}")))?;
+                .map_err(|e| {
+                    IceAgeError::Bundle(format!("failed reading tar entry {norm}: {e}"))
+                })?;
             total_bytes += buf.len();
             if total_bytes > MAX_UNPACKED_BYTES {
                 return Err(IceAgeError::Bundle(format!(
@@ -475,12 +477,9 @@ fn validate_tar_path(raw: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn collect_dir_files(
-    root: &Path,
-    dir: &Path,
-    files: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+fn collect_dir_files(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let mut entries: Vec<_> =
+        std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
@@ -586,7 +585,10 @@ mod tests {
             builder.finish().unwrap();
         }
         let err = Bundle::unpack(&raw).unwrap_err().to_string();
-        assert!(err.contains("traversal") || err.contains("Security"), "err={err}");
+        assert!(
+            err.contains("traversal") || err.contains("Security"),
+            "err={err}"
+        );
     }
 
     #[test]

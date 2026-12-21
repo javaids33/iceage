@@ -9,8 +9,7 @@ use iceage_core::keyring::verify_bundle;
 use iceage_core::IceAgeError;
 use iceage_core::Result;
 use iceage_exec::runner::{
-    execute_bundle_on_branch, pin_external_inputs, read_pins_prop, BuildBranchOptions,
-    ExecContext,
+    execute_bundle_on_branch, pin_external_inputs, read_pins_prop, BuildBranchOptions, ExecContext,
 };
 use iceage_exec::sail::CatalogBridge;
 use iceage_storage::iceberg::find_code;
@@ -155,7 +154,9 @@ pub async fn tick_schedules(
                             Ok(true) => why = Some(format!("schedule_due({sched_expr})")),
                             Ok(false) => {}
                             Err(e) => {
-                                report.errors.push(format!("{fqn}: invalid schedule {sched_expr:?}: {e}"));
+                                report
+                                    .errors
+                                    .push(format!("{fqn}: invalid schedule {sched_expr:?}: {e}"));
                             }
                         }
                     }
@@ -368,7 +369,9 @@ mod tests {
     use iceage_core::keyring::{sign_bundle, signing_key_from_hex, Keyring};
     use iceage_exec::polyglot::PolyglotConfig;
     use iceage_storage::db::StateDb;
-    use iceage_storage::iceberg::{attach_code, write_arrow_snapshot, IcebergRestClient, HOLD_PROPERTY};
+    use iceage_storage::iceberg::{
+        attach_code, write_arrow_snapshot, IcebergRestClient, HOLD_PROPERTY,
+    };
     use iceage_storage::routes::StorageRouter;
     use object_store::memory::InMemory;
     use std::sync::Arc;
@@ -395,13 +398,26 @@ mod tests {
         let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
         let sk = signing_key_from_hex(&priv_hex).unwrap();
 
-        let schema = Arc::new(ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let b1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
-        let b2 = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
-
-        let in_snap1 = write_arrow_snapshot(&rest, &router, "raw.src", Some("main"), &[b1.clone()], BTreeMap::new())
-            .await
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let b1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
             .unwrap();
+        let b2 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+
+        let in_snap1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.src",
+            Some("main"),
+            &[b1.clone()],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let mut files = BTreeMap::new();
         files.insert(
@@ -414,18 +430,36 @@ mod tests {
 with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
     for line in f:
         sys.stdout.write(line)
-"#.to_vec(),
+"#
+            .to_vec(),
         );
         let bundle = Bundle::new(files).unwrap();
         let signed = sign_bundle(&bundle, &sk).unwrap();
-        let dst_snap1 = write_arrow_snapshot(&rest, &router, "mart.dst", Some("main"), &[b1], signed.clone())
-            .await
-            .unwrap();
+        let dst_snap1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.dst",
+            Some("main"),
+            &[b1],
+            signed.clone(),
+        )
+        .await
+        .unwrap();
         let mut blob_props = signed.clone();
-        blob_props.insert("inputs".into(), serde_json::json!({"src": in_snap1}).to_string());
-        attach_code(&rest, &router, "mart.dst", dst_snap1, bundle.pack().unwrap(), blob_props)
-            .await
-            .unwrap();
+        blob_props.insert(
+            "inputs".into(),
+            serde_json::json!({"src": in_snap1}).to_string(),
+        );
+        attach_code(
+            &rest,
+            &router,
+            "mart.dst",
+            dst_snap1,
+            bundle.pack().unwrap(),
+            blob_props,
+        )
+        .await
+        .unwrap();
 
         let ctx = CicdContext {
             db: db.clone(),
@@ -442,21 +476,42 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         };
 
         // Advance input snapshot -> scheduler should refresh mart.dst
-        write_arrow_snapshot(&rest, &router, "raw.src", Some("main"), &[b2.clone()], BTreeMap::new())
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.src",
+            Some("main"),
+            &[b2.clone()],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let r1 = tick_schedules(&ctx, Some("mart"), false, None)
             .await
             .unwrap();
-        let r1 = tick_schedules(&ctx, Some("mart"), false, None).await.unwrap();
         assert_eq!(r1.triggered_bundles.len(), 1);
         assert_eq!(r1.triggered_bundles[0].reason, "inputs_changed");
 
         // Place mart.dst on hold and advance input again -> scheduler skips it
-        rest.set_properties("mart.dst", BTreeMap::from([(HOLD_PROPERTY.into(), "true".into())]))
+        rest.set_properties(
+            "mart.dst",
+            BTreeMap::from([(HOLD_PROPERTY.into(), "true".into())]),
+        )
+        .await
+        .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.src",
+            Some("main"),
+            &[b2],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let r2 = tick_schedules(&ctx, Some("mart"), false, None)
             .await
             .unwrap();
-        write_arrow_snapshot(&rest, &router, "raw.src", Some("main"), &[b2], BTreeMap::new())
-            .await
-            .unwrap();
-        let r2 = tick_schedules(&ctx, Some("mart"), false, None).await.unwrap();
         assert!(r2.triggered_bundles.is_empty());
         assert_eq!(r2.skipped_held, vec!["mart.dst"]);
     }

@@ -180,6 +180,8 @@ pub struct UpsertGuardrailRequest {
     pub max_branch_age_hours: i64,
     #[serde(default)]
     pub require_approvals: i64,
+    #[serde(default)]
+    pub require_independent_approver: bool,
 }
 
 fn default_true() -> bool {
@@ -253,6 +255,7 @@ pub fn upsert_guardrail(db: &StateDb, req: UpsertGuardrailRequest) -> Result<Gua
         require_git_clean: req.require_git_clean,
         max_branch_age_hours: req.max_branch_age_hours,
         require_approvals: req.require_approvals,
+        require_independent_approver: req.require_independent_approver,
         updated_at: Utc::now().to_rfc3339(),
     };
     db.upsert_guardrail(&rec)?;
@@ -302,6 +305,7 @@ pub fn resolve_guardrail_for_target(
         require_git_clean: false,
         max_branch_age_hours: 24,
         require_approvals: 0,
+        require_independent_approver: false,
         updated_at: Utc::now().to_rfc3339(),
     })
 }
@@ -335,17 +339,16 @@ pub fn resolve_guardrail(
         merged.require_git_clean |= g.require_git_clean;
         merged.max_branch_age_hours = merged.max_branch_age_hours.min(g.max_branch_age_hours);
         merged.require_approvals = merged.require_approvals.max(g.require_approvals);
+        merged.require_independent_approver |= g.require_independent_approver;
         merged.max_row_delta_percent = match (merged.max_row_delta_percent, g.max_row_delta_percent)
         {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
-        merged.schema_change_policy = stricter_schema_policy(
-            &merged.schema_change_policy,
-            &g.schema_change_policy,
-        )
-        .to_string();
+        merged.schema_change_policy =
+            stricter_schema_policy(&merged.schema_change_policy, &g.schema_change_policy)
+                .to_string();
     }
     Ok(merged)
 }
@@ -358,7 +361,11 @@ fn stricter_schema_policy<'a>(a: &'a str, b: &'a str) -> &'a str {
             _ => 1,
         }
     }
-    if rank(a) >= rank(b) { a } else { b }
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +390,7 @@ pub struct GuardrailEvalInput {
     pub now: DateTime<Utc>,
     pub approvals: Vec<String>,
     pub schema_change_approved: bool,
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +399,14 @@ pub struct GuardrailViolation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub message: String,
+}
+
+/// True for violations that an approval resolves (too few approvals, or a schema change under
+/// `require_approval` that has not been approved yet), as opposed to ones no review can fix
+/// (failed gates, bad signatures, breaking changes under `block_breaking`).
+pub fn is_review_pending(v: &GuardrailViolation) -> bool {
+    v.rule == "require_approvals"
+        || (v.rule == "schema_change_policy" && v.message.contains("requires explicit"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,20 +419,40 @@ pub struct GuardrailReport {
     pub max_observed_row_delta_percent: Option<f64>,
 }
 
-pub fn evaluate_guardrails(
-    db: &StateDb,
-    input: &GuardrailEvalInput,
-) -> Result<GuardrailReport> {
+pub fn evaluate_guardrails(db: &StateDb, input: &GuardrailEvalInput) -> Result<GuardrailReport> {
     let target_names: Vec<String> = input.targets.iter().map(|t| t.target.clone()).collect();
     let policy = resolve_guardrail(db, &input.catalog_id, &target_names)?;
 
     let mut violations = Vec::new();
+    let author_norm = input
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut self_approvals_filtered = 0usize;
     let distinct_approvers: BTreeSet<&str> = input
         .approvals
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
+        .filter(|approver| {
+            if policy.require_independent_approver {
+                if let Some(author) = author_norm {
+                    if approver.eq_ignore_ascii_case(author) {
+                        self_approvals_filtered += 1;
+                        return false;
+                    }
+                }
+            }
+            true
+        })
         .collect();
+    let effective_schema_approved = if policy.require_independent_approver && author_norm.is_some()
+    {
+        !distinct_approvers.is_empty()
+    } else {
+        input.schema_change_approved || !distinct_approvers.is_empty()
+    };
 
     // 1. require_signed_bundle (+ require_active_signer)
     if policy.require_signed_bundle {
@@ -440,7 +476,9 @@ pub fn evaluate_guardrails(
                         violations.push(GuardrailViolation {
                             rule: "require_active_signer".into(),
                             target: None,
-                            message: "signer key is HISTORICAL_VERIFY_ONLY; an ACTIVE signer is required".into(),
+                            message:
+                                "signer key is HISTORICAL_VERIFY_ONLY; an ACTIVE signer is required"
+                                    .into(),
                         });
                     }
                 }
@@ -500,13 +538,19 @@ pub fn evaluate_guardrails(
                     }
                 }
                 "require_approval" => {
-                    if !input.schema_change_approved && distinct_approvers.is_empty() {
+                    if !effective_schema_approved {
                         violations.push(GuardrailViolation {
                             rule: "schema_change_policy".into(),
                             target: Some(t.target.clone()),
                             message: format!(
-                                "schema change ({}) on {} requires explicit approval",
-                                t.schema_diff.classification, t.target
+                                "schema change ({}) on {} requires explicit{} approval",
+                                t.schema_diff.classification,
+                                t.target,
+                                if policy.require_independent_approver {
+                                    " independent"
+                                } else {
+                                    ""
+                                }
                             ),
                         });
                     }
@@ -518,9 +562,8 @@ pub fn evaluate_guardrails(
         if let (Some(base_r), Some(head_r)) = (t.base_rows, t.head_rows) {
             if base_r > 0 {
                 let delta_pct = ((head_r - base_r).abs() as f64 / base_r as f64) * 100.0;
-                max_observed_delta = Some(
-                    max_observed_delta.map_or(delta_pct, |cur| cur.max(delta_pct)),
-                );
+                max_observed_delta =
+                    Some(max_observed_delta.map_or(delta_pct, |cur| cur.max(delta_pct)));
                 if let Some(max_allowed) = t_policy.max_row_delta_percent {
                     if delta_pct > max_allowed {
                         violations.push(GuardrailViolation {
@@ -569,13 +612,21 @@ pub fn evaluate_guardrails(
 
     // 7. require_approvals
     if (distinct_approvers.len() as i64) < policy.require_approvals {
+        let suffix = if self_approvals_filtered > 0 {
+            format!(
+                " ({self_approvals_filtered} self-approval(s) excluded by require_independent_approver)"
+            )
+        } else {
+            String::new()
+        };
         violations.push(GuardrailViolation {
             rule: "require_approvals".into(),
             target: None,
             message: format!(
-                "PR has {} distinct approval(s), requires at least {}",
+                "PR has {} distinct approval(s), requires at least {}{}",
                 distinct_approvers.len(),
-                policy.require_approvals
+                policy.require_approvals,
+                suffix
             ),
         });
     }
@@ -629,6 +680,7 @@ mod tests {
                 require_git_clean: false,
                 max_branch_age_hours: 12,
                 require_approvals: 1,
+                require_independent_approver: false,
             },
         )
         .unwrap();
@@ -644,6 +696,7 @@ mod tests {
                 require_git_clean: false,
                 max_branch_age_hours: 24,
                 require_approvals: 2,
+                require_independent_approver: false,
             },
         )
         .unwrap();
@@ -659,11 +712,13 @@ mod tests {
                 require_git_clean: true,
                 max_branch_age_hours: 6,
                 require_approvals: 3,
+                require_independent_approver: true,
             },
         )
         .unwrap();
 
-        let g_tbl = resolve_guardrail_for_target(&db, "site-a", Some("mart.daily_revenue")).unwrap();
+        let g_tbl =
+            resolve_guardrail_for_target(&db, "site-a", Some("mart.daily_revenue")).unwrap();
         assert_eq!(g_tbl.scope, "table:mart.daily_revenue");
         assert_eq!(g_tbl.require_approvals, 3);
 
@@ -692,11 +747,16 @@ mod tests {
                 require_git_clean: true,
                 max_branch_age_hours: 24,
                 require_approvals: 2,
+                require_independent_approver: true,
             },
         )
         .unwrap();
 
-        let base = schema_with(&[("id", "long", true), ("amount", "double", false), ("legacy", "string", false)]);
+        let base = schema_with(&[
+            ("id", "long", true),
+            ("amount", "double", false),
+            ("legacy", "string", false),
+        ]);
         let additive_head = schema_with(&[
             ("id", "long", true),
             ("amount", "double", false),
@@ -708,9 +768,9 @@ mod tests {
         assert!(!additive_diff.has_breaking_changes);
 
         let breaking_head = schema_with(&[
-            ("id", "int", true),       // narrowing long -> int
+            ("id", "int", true), // narrowing long -> int
             ("amount", "double", true), // nullability tightened
-            // legacy removed
+                                 // legacy removed
         ]);
         let breaking_diff = compute_schema_diff(Some(&base), Some(&breaking_head));
         assert_eq!(breaking_diff.classification, "breaking");
@@ -750,12 +810,17 @@ mod tests {
                 now,
                 approvals: vec!["alice".into(), "alice".into()], // only 1 distinct < 2
                 schema_change_approved: false,
+                author: Some("alice".into()),
             },
         )
         .unwrap();
 
         assert!(!bad_report.passed);
-        let rules: BTreeSet<&str> = bad_report.violations.iter().map(|v| v.rule.as_str()).collect();
+        let rules: BTreeSet<&str> = bad_report
+            .violations
+            .iter()
+            .map(|v| v.rule.as_str())
+            .collect();
         assert!(rules.contains("require_active_signer"));
         assert!(rules.contains("require_gates_pass"));
         assert!(rules.contains("schema_change_policy"));
@@ -794,9 +859,78 @@ mod tests {
                 now,
                 approvals: vec!["alice".into(), "bob".into()],
                 schema_change_approved: false,
+                author: Some("charlie".into()),
             },
         )
         .unwrap();
-        assert!(good_report.passed, "violations={:?}", good_report.violations);
+        assert!(
+            good_report.passed,
+            "violations={:?}",
+            good_report.violations
+        );
+
+        // Self-approval excluded when require_independent_approver is enabled
+        let self_approved = evaluate_guardrails(
+            &db,
+            &GuardrailEvalInput {
+                catalog_id: "site-a".into(),
+                targets: vec![TargetGuardrailInput {
+                    target: "mart.orders".into(),
+                    schema_diff: SchemaDiff::none(),
+                    base_rows: Some(100),
+                    head_rows: Some(105),
+                }],
+                bundle_signed: true,
+                signer_status: Some(KeyStatus::Active),
+                signature_error: None,
+                gates_passed: true,
+                gate_failures: vec![],
+                git_provenance: None,
+                branch_created_at: now - Duration::hours(1),
+                now,
+                approvals: vec!["alice".into(), "bob".into()],
+                schema_change_approved: true,
+                author: Some("alice".into()),
+            },
+        )
+        .unwrap();
+        assert!(!self_approved.passed);
+        assert!(self_approved
+            .violations
+            .iter()
+            .any(|v| v.rule == "require_approvals" && v.message.contains("self-approval")));
+    }
+}
+
+#[cfg(test)]
+mod review_pending_tests {
+    use super::*;
+
+    fn v(rule: &str, msg: &str) -> GuardrailViolation {
+        GuardrailViolation {
+            rule: rule.into(),
+            target: None,
+            message: msg.into(),
+        }
+    }
+
+    #[test]
+    fn approvals_are_pending_review_but_gates_and_breaking_changes_are_not() {
+        assert!(is_review_pending(&v(
+            "require_approvals",
+            "PR has 0 distinct approval(s), requires at least 1"
+        )));
+        assert!(is_review_pending(&v(
+            "schema_change_policy",
+            "schema change (additive_nullable) on t requires explicit independent approval"
+        )));
+        assert!(!is_review_pending(&v(
+            "schema_change_policy",
+            "breaking schema change on t is blocked"
+        )));
+        assert!(!is_review_pending(&v(
+            "require_gates_pass",
+            "quality gates failed: not_null(revenue)"
+        )));
     }
 }

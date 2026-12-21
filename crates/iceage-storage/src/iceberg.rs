@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
-use apache_avro::{Codec as AvroCodec, Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter};
+use apache_avro::{
+    Codec as AvroCodec, Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter,
+};
 use arrow::array::{new_null_array, ArrayRef, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
@@ -96,7 +98,11 @@ pub struct SnapshotSummary {
 pub struct Snapshot {
     #[serde(rename = "snapshot-id")]
     pub snapshot_id: i64,
-    #[serde(rename = "parent-snapshot-id", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "parent-snapshot-id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parent_snapshot_id: Option<i64>,
     #[serde(rename = "sequence-number", default)]
     pub sequence_number: i64,
@@ -116,6 +122,12 @@ pub struct SnapshotRef {
     pub snapshot_id: i64,
     #[serde(rename = "type")]
     pub ref_type: String,
+    #[serde(
+        rename = "max-ref-age-ms",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_ref_age_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,7 +189,9 @@ impl TableMetadata {
     }
 
     pub fn statistics_for(&self, snapshot_id: i64) -> Option<&StatisticsFileMetadata> {
-        self.statistics.iter().find(|s| s.snapshot_id == snapshot_id)
+        self.statistics
+            .iter()
+            .find(|s| s.snapshot_id == snapshot_id)
     }
 
     pub fn is_held(&self) -> bool {
@@ -334,7 +348,9 @@ impl IcebergRestClient {
                 let access = body
                     .get("access_token")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| IceAgeError::Iceberg("OAuth2 response missing access_token".into()))?;
+                    .ok_or_else(|| {
+                        IceAgeError::Iceberg("OAuth2 response missing access_token".into())
+                    })?;
                 Ok(Some(format!("Bearer {access}")))
             }
             other => Err(IceAgeError::Iceberg(format!(
@@ -519,7 +535,11 @@ impl IcebergRestClient {
         self.send_json(self.http.get(url)).await
     }
 
-    pub async fn create_view(&self, ns: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    pub async fn create_view(
+        &self,
+        ns: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let url = format!("{}/v1/namespaces/{ns}/views", self.base_url);
         self.send_json(self.http.post(url).json(body)).await
     }
@@ -553,6 +573,34 @@ impl IcebergRestClient {
                 "type": "branch",
                 "snapshot-id": target_snap,
             })],
+        };
+        self.commit_table(&ns, &table, &req).await
+    }
+
+    pub async fn create_tag(
+        &self,
+        fqn: &str,
+        tag: &str,
+        snapshot_id: i64,
+        max_ref_age_ms: Option<i64>,
+    ) -> Result<CommitTableResponse> {
+        validate_identifier(tag, false)?;
+        let (ns, table) = TableIdent::parse(fqn)?;
+        let mut update = serde_json::json!({
+            "action": "set-snapshot-ref",
+            "ref-name": tag,
+            "type": "tag",
+            "snapshot-id": snapshot_id,
+        });
+        if let Some(age) = max_ref_age_ms {
+            update
+                .as_object_mut()
+                .unwrap()
+                .insert("max-ref-age-ms".to_string(), serde_json::json!(age));
+        }
+        let req = CommitTableRequest {
+            requirements: vec![],
+            updates: vec![update],
         };
         self.commit_table(&ns, &table, &req).await
     }
@@ -595,7 +643,9 @@ impl IcebergRestClient {
     pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<CommitTableResponse> {
         validate_identifier(branch, false)?;
         if branch == "main" {
-            return Err(IceAgeError::InvalidInput("cannot drop 'main' branch".into()));
+            return Err(IceAgeError::InvalidInput(
+                "cannot drop 'main' branch".into(),
+            ));
         }
         let (ns, table) = TableIdent::parse(fqn)?;
         let req = CommitTableRequest {
@@ -648,7 +698,11 @@ impl IcebergRestClient {
         self.commit_table(&ns, &table, &req).await
     }
 
-    pub async fn remove_properties(&self, fqn: &str, removals: Vec<String>) -> Result<CommitTableResponse> {
+    pub async fn remove_properties(
+        &self,
+        fqn: &str,
+        removals: Vec<String>,
+    ) -> Result<CommitTableResponse> {
         let (ns, table) = TableIdent::parse(fqn)?;
         let req = CommitTableRequest {
             requirements: vec![],
@@ -725,8 +779,11 @@ impl IcebergRestClient {
             .current_schema()
             .ok_or_else(|| IceAgeError::Iceberg(format!("table {fqn} has no schema")))?
             .clone();
-        let existing_names: HashSet<String> =
-            current_schema.fields.iter().map(|f| f.name.clone()).collect();
+        let existing_names: HashSet<String> = current_schema
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
         let missing_fields: Vec<&ArrowField> = input_schema
             .fields()
             .iter()
@@ -736,7 +793,12 @@ impl IcebergRestClient {
 
         if !missing_fields.is_empty() {
             let mut next_id = loaded.metadata.last_column_id.max(
-                current_schema.fields.iter().map(|f| f.id).max().unwrap_or(0),
+                current_schema
+                    .fields
+                    .iter()
+                    .map(|f| f.id)
+                    .max()
+                    .unwrap_or(0),
             ) + 1;
             let mut merged_fields = current_schema.fields.clone();
             for af in missing_fields {
@@ -825,7 +887,9 @@ pub async fn find_code(
 
     while let Some(sid) = cur_id {
         let blobs = read_blobs_for_snapshot(router, metadata, sid).await?;
-        if let Some(code_blob) = blobs.into_iter().find(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1)
+        if let Some(code_blob) = blobs
+            .into_iter()
+            .find(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1)
         {
             return Ok(Ok(AttachedCode {
                 payload: code_blob.payload,
@@ -935,15 +999,17 @@ pub fn iceberg_type_to_arrow(val: &serde_json::Value) -> Result<DataType> {
         "binary" => DataType::Binary,
         _ if lower.starts_with("decimal(") && lower.ends_with(')') => {
             let inner = &lower[8..lower.len() - 1];
-            let (p_s, sc_s) = inner.split_once(',').ok_or_else(|| {
-                IceAgeError::Iceberg(format!("invalid decimal type {s:?}"))
-            })?;
-            let p: u8 = p_s.trim().parse().map_err(|_| {
-                IceAgeError::Iceberg(format!("invalid decimal precision {s:?}"))
-            })?;
-            let sc: i8 = sc_s.trim().parse().map_err(|_| {
-                IceAgeError::Iceberg(format!("invalid decimal scale {s:?}"))
-            })?;
+            let (p_s, sc_s) = inner
+                .split_once(',')
+                .ok_or_else(|| IceAgeError::Iceberg(format!("invalid decimal type {s:?}")))?;
+            let p: u8 = p_s
+                .trim()
+                .parse()
+                .map_err(|_| IceAgeError::Iceberg(format!("invalid decimal precision {s:?}")))?;
+            let sc: i8 = sc_s
+                .trim()
+                .parse()
+                .map_err(|_| IceAgeError::Iceberg(format!("invalid decimal scale {s:?}")))?;
             DataType::Decimal128(p, sc)
         }
         other => {
@@ -1069,14 +1135,16 @@ pub async fn scan_table(
                 }
             }
             let pq_bytes = router.get_bytes(&df_path).await?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(pq_bytes)
-                .map_err(|e| IceAgeError::Iceberg(format!("Parquet read error for {df_path}: {e}")))?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(pq_bytes).map_err(|e| {
+                IceAgeError::Iceberg(format!("Parquet read error for {df_path}: {e}"))
+            })?;
             let reader = builder
                 .build()
                 .map_err(|e| IceAgeError::Iceberg(format!("Parquet reader build failed: {e}")))?;
             for batch_res in reader {
-                let batch = batch_res
-                    .map_err(|e| IceAgeError::Iceberg(format!("Parquet batch decode failed: {e}")))?;
+                let batch = batch_res.map_err(|e| {
+                    IceAgeError::Iceberg(format!("Parquet batch decode failed: {e}"))
+                })?;
                 if batch.num_rows() == 0 {
                     continue;
                 }
@@ -1128,7 +1196,12 @@ pub async fn write_arrow_snapshot(
     let snapshot_id = generate_snapshot_id();
     let timestamp_ms = Utc::now().timestamp_millis();
 
-    let total_rows: i64 = aligned.iter().map(|b| b.num_rows() as i64).collect::<Vec<_>>().into_iter().sum();
+    let total_rows: i64 = aligned
+        .iter()
+        .map(|b| b.num_rows() as i64)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .sum();
 
     let current_schema = meta
         .current_schema()
@@ -1186,9 +1259,13 @@ pub async fn write_arrow_snapshot(
         data_file_entries.push((pq_path, total_rows, pq_len));
     }
 
-    let manifest_bytes = encode_manifest_avro(snapshot_id, seq_num, &current_schema, &data_file_entries)?;
+    let manifest_bytes =
+        encode_manifest_avro(snapshot_id, seq_num, &current_schema, &data_file_entries)?;
     let manifest_len = manifest_bytes.len() as i64;
-    let manifest_path = format!("{location}/metadata/{snapshot_id}-{}-m0.avro", Uuid::new_v4());
+    let manifest_path = format!(
+        "{location}/metadata/{snapshot_id}-{}-m0.avro",
+        Uuid::new_v4()
+    );
     router.put_bytes(&manifest_path, manifest_bytes).await?;
 
     let added_files = data_file_entries.len() as i32;
@@ -1254,7 +1331,11 @@ pub async fn write_arrow_snapshot(
 
 fn generate_snapshot_id() -> i64 {
     let raw = (Uuid::new_v4().as_u128() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
-    if raw == 0 { 1 } else { raw }
+    if raw == 0 {
+        1
+    } else {
+        raw
+    }
 }
 
 fn avro_field<'a>(
@@ -1285,8 +1366,8 @@ pub fn parse_manifest_list_paths(bytes: &[u8]) -> Result<Vec<String>> {
         .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro open failed: {e}")))?;
     let mut paths = Vec::new();
     for item in reader {
-        let val = item
-            .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro entry error: {e}")))?;
+        let val =
+            item.map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro entry error: {e}")))?;
         if let apache_avro::types::Value::Record(fields) = val {
             // content: 0 = DATA, 1 = DELETES (skip delete manifests in data scan)
             let content = avro_field(&fields, "content")
@@ -1415,10 +1496,7 @@ fn encode_manifest_list_avro(
         .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro metadata error: {e}")))?;
     if let Some(pid) = parent_snapshot_id {
         writer
-            .add_user_metadata(
-                "parent-snapshot-id".to_string(),
-                pid.to_string().as_bytes(),
-            )
+            .add_user_metadata("parent-snapshot-id".to_string(), pid.to_string().as_bytes())
             .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro metadata error: {e}")))?;
     }
     let mut rec = apache_avro::types::Record::new(&schema).unwrap();
@@ -1590,7 +1668,14 @@ mod tests {
         router.put_bytes(ml_path, ml_bytes).await.unwrap();
 
         let mut refs = BTreeMap::new();
-        refs.insert("main".into(), SnapshotRef { snapshot_id: 100, ref_type: "branch".into() });
+        refs.insert(
+            "main".into(),
+            SnapshotRef {
+                snapshot_id: 100,
+                ref_type: "branch".into(),
+                max_ref_age_ms: None,
+            },
+        );
         let meta = TableMetadata {
             format_version: 2,
             table_uuid: "uuid-1".into(),
@@ -1619,7 +1704,9 @@ mod tests {
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].num_rows(), 3);
 
-        let limited = scan_table(&router, &meta, Some("main"), Some(2)).await.unwrap();
+        let limited = scan_table(&router, &meta, Some("main"), Some(2))
+            .await
+            .unwrap();
         assert_eq!(limited[0].num_rows(), 2);
     }
 
@@ -1682,7 +1769,10 @@ mod tests {
         let blob = Blob::new_table_code(1, 1, b"bundle-tar".to_vec(), props);
         let (puffin_bytes, footer_sz) = puffin::write(&[blob.clone()], "iceage 0.1").unwrap();
         let stats_path = "s3://warehouse/story/anomalies/metadata/1.stats";
-        router.put_bytes(stats_path, puffin_bytes.clone()).await.unwrap();
+        router
+            .put_bytes(stats_path, puffin_bytes.clone())
+            .await
+            .unwrap();
 
         let meta = TableMetadata {
             format_version: 2,
@@ -1701,7 +1791,10 @@ mod tests {
                     sequence_number: 1,
                     timestamp_ms: 100,
                     manifest_list: "".into(),
-                    summary: SnapshotSummary { operation: Some("overwrite".into()), additional_properties: BTreeMap::new() },
+                    summary: SnapshotSummary {
+                        operation: Some("overwrite".into()),
+                        additional_properties: BTreeMap::new(),
+                    },
                     schema_id: Some(0),
                 },
                 Snapshot {
@@ -1710,7 +1803,10 @@ mod tests {
                     sequence_number: 2,
                     timestamp_ms: 200,
                     manifest_list: "".into(),
-                    summary: SnapshotSummary { operation: Some("replace".into()), additional_properties: BTreeMap::new() },
+                    summary: SnapshotSummary {
+                        operation: Some("replace".into()),
+                        additional_properties: BTreeMap::new(),
+                    },
                     schema_id: Some(0),
                 },
                 Snapshot {
@@ -1719,7 +1815,10 @@ mod tests {
                     sequence_number: 3,
                     timestamp_ms: 300,
                     manifest_list: "".into(),
-                    summary: SnapshotSummary { operation: Some("append".into()), additional_properties: BTreeMap::new() },
+                    summary: SnapshotSummary {
+                        operation: Some("append".into()),
+                        additional_properties: BTreeMap::new(),
+                    },
                     schema_id: Some(0),
                 },
                 Snapshot {
@@ -1737,7 +1836,13 @@ mod tests {
             ],
             properties: BTreeMap::new(),
             refs: BTreeMap::new(),
-            statistics: vec![build_statistics_file_metadata(1, stats_path, puffin_bytes.len(), footer_sz, &[blob])],
+            statistics: vec![build_statistics_file_metadata(
+                1,
+                stats_path,
+                puffin_bytes.len(),
+                footer_sz,
+                &[blob],
+            )],
         };
 
         // Snapshot 2 (replace compaction) inherits snapshot 1's code
@@ -1746,13 +1851,19 @@ mod tests {
 
         // Snapshot 3 (append without code) -> UnmanagedWrite
         assert_eq!(
-            find_code(&router, &meta, Some(3)).await.unwrap().unwrap_err(),
+            find_code(&router, &meta, Some(3))
+                .await
+                .unwrap()
+                .unwrap_err(),
             NoCodeReason::UnmanagedWrite(3)
         );
 
         // Snapshot 4 (has table-code.sha256 in summary but no stats file) -> StrippedStats
         assert_eq!(
-            find_code(&router, &meta, Some(4)).await.unwrap().unwrap_err(),
+            find_code(&router, &meta, Some(4))
+                .await
+                .unwrap()
+                .unwrap_err(),
             NoCodeReason::StrippedStats(4)
         );
     }
@@ -1764,7 +1875,11 @@ mod tests {
             ArrowField::new("b", DataType::Utf8, true),
         ]));
         let input = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![ArrowField::new("a", DataType::Int32, false)])),
+            Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "a",
+                DataType::Int32,
+                false,
+            )])),
             vec![Arc::new(arrow::array::Int32Array::from(vec![10, 20]))],
         )
         .unwrap();

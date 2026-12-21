@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   Bell,
   Cloud,
+  FolderGit2,
+  UserCog,
   GitBranch,
   KeyRound,
   Plus,
@@ -30,15 +32,12 @@ import type {
   WebhookConfig,
 } from '../api/types';
 import { CodeDiffView } from '../components/CodeDiffView';
+import type { SettingsSubTabId } from '../components/Header';
+import { AccessAuditPanel } from './AccessAuditPanel';
+import { GitOpsPanel } from './GitOpsPanel';
 import { errorMessage, formatTimestamp, shortSha } from '../utils/format';
 
-export type SettingsSubTab =
-  | 'guardrails'
-  | 'hooks'
-  | 'keys'
-  | 'git'
-  | 'storage'
-  | 'alerts';
+export type SettingsSubTab = SettingsSubTabId;
 
 interface SettingsTabProps {
   initialSubTab?: SettingsSubTab;
@@ -302,6 +301,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     { id: 'git', label: 'Git Repos', icon: <GitBranch size={14} /> },
     { id: 'storage', label: 'Storage & Catalogs', icon: <Cloud size={14} /> },
     { id: 'alerts', label: 'Alerts & Webhooks', icon: <Bell size={14} /> },
+    { id: 'access', label: 'Access & Audit', icon: <UserCog size={14} /> },
+    { id: 'gitops', label: 'GitOps', icon: <FolderGit2 size={14} /> },
   ];
 
   return (
@@ -319,6 +320,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </button>
         ))}
       </div>
+
+      {subTab === 'access' && <AccessAuditPanel onIdentityChanged={onRefreshAll} notify={notify} />}
+
+      {subTab === 'gitops' && <GitOpsPanel gitRepos={gitRepos} onRefreshAll={onRefreshAll} notify={notify} />}
 
       {/* 1. GUARDRAILS */}
       {subTab === 'guardrails' && (

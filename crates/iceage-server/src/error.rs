@@ -36,6 +36,14 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", msg)
     }
 
+    pub fn unauthorized(msg: impl AsRef<str>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", msg)
+    }
+
+    pub fn forbidden(msg: impl AsRef<str>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "FORBIDDEN", msg)
+    }
+
     pub fn unprocessable(code: impl Into<String>, msg: impl AsRef<str>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, msg)
     }
@@ -45,6 +53,16 @@ impl From<IceAgeError> for ApiError {
     fn from(err: IceAgeError) -> Self {
         let msg = redact_secrets(&err.to_string());
         match err {
+            IceAgeError::Unauthorized(_) => Self {
+                status: StatusCode::UNAUTHORIZED,
+                code: "UNAUTHORIZED".to_string(),
+                message: msg,
+            },
+            IceAgeError::Forbidden(_) => Self {
+                status: StatusCode::FORBIDDEN,
+                code: "FORBIDDEN".to_string(),
+                message: msg,
+            },
             IceAgeError::NotFound(_) => Self {
                 status: StatusCode::NOT_FOUND,
                 code: "NOT_FOUND".to_string(),
@@ -55,9 +73,7 @@ impl From<IceAgeError> for ApiError {
                 code: "CONFLICT".to_string(),
                 message: msg,
             },
-            IceAgeError::InvalidInput(_)
-            | IceAgeError::Bundle(_)
-            | IceAgeError::Cron(_) => Self {
+            IceAgeError::InvalidInput(_) | IceAgeError::Bundle(_) | IceAgeError::Cron(_) => Self {
                 status: StatusCode::BAD_REQUEST,
                 code: "INVALID_INPUT".to_string(),
                 message: msg,

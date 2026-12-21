@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
@@ -31,9 +32,27 @@ impl KeyStatus {
             "ACTIVE" => Ok(Self::Active),
             "HISTORICAL_VERIFY_ONLY" => Ok(Self::HistoricalVerifyOnly),
             "REVOKED" => Ok(Self::Revoked),
-            other => Err(IceAgeError::Keyring(format!("unknown key status {other:?}"))),
+            other => Err(IceAgeError::Keyring(format!(
+                "unknown key status {other:?}"
+            ))),
         }
     }
+}
+
+pub const KEY_PROVIDERS: &[&str] = &["local_ed25519", "aws_kms", "gcp_kms", "hashicorp_vault"];
+
+pub const KEY_ALGORITHMS: &[&str] = &["ed25519", "ecdsa_p256_sha256"];
+
+fn default_key_provider() -> String {
+    "local_ed25519".to_string()
+}
+
+fn default_key_algorithm() -> String {
+    "ed25519".to_string()
+}
+
+fn default_provider_config() -> serde_json::Value {
+    serde_json::json!({})
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +69,14 @@ pub struct TrustedKey {
     pub revoked_at: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default = "default_key_provider")]
+    pub provider: String,
+    #[serde(default = "default_key_algorithm")]
+    pub algorithm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key_ref: Option<String>,
+    #[serde(default = "default_provider_config")]
+    pub provider_config: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +99,11 @@ impl Keyring {
     pub fn new(keys: Vec<TrustedKey>) -> Result<Self> {
         let mut keys_by_pubkey = BTreeMap::new();
         for k in keys {
-            validate_pubkey_hex(&k.public_key_hex)?;
+            if k.algorithm == "ed25519" || k.algorithm.is_empty() {
+                validate_pubkey_hex(&k.public_key_hex)?;
+            } else if k.public_key_hex.trim().is_empty() {
+                return Err(IceAgeError::Keyring("public key cannot be empty".into()));
+            }
             keys_by_pubkey.insert(k.public_key_hex.to_lowercase(), k);
         }
         Ok(Self { keys_by_pubkey })
@@ -92,7 +123,9 @@ impl Keyring {
 
     pub fn upsert(&mut self, mut key: TrustedKey) -> Result<()> {
         key.public_key_hex = key.public_key_hex.to_lowercase();
-        validate_pubkey_hex(&key.public_key_hex)?;
+        if key.algorithm == "ed25519" || key.algorithm.is_empty() {
+            validate_pubkey_hex(&key.public_key_hex)?;
+        }
         self.keys_by_pubkey.insert(key.public_key_hex.clone(), key);
         Ok(())
     }
@@ -104,10 +137,51 @@ impl Keyring {
         owner: impl Into<String>,
         status: KeyStatus,
     ) -> Result<TrustedKey> {
+        self.register_key_with_provider(
+            public_key_hex,
+            label,
+            owner,
+            status,
+            "local_ed25519",
+            "ed25519",
+            None,
+            serde_json::json!({}),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_key_with_provider(
+        &mut self,
+        public_key_hex: &str,
+        label: impl Into<String>,
+        owner: impl Into<String>,
+        status: KeyStatus,
+        provider: &str,
+        algorithm: &str,
+        external_key_ref: Option<String>,
+        provider_config: serde_json::Value,
+    ) -> Result<TrustedKey> {
+        if !KEY_PROVIDERS.contains(&provider) {
+            return Err(IceAgeError::Keyring(format!(
+                "unsupported key provider {provider:?} (expected one of {KEY_PROVIDERS:?})"
+            )));
+        }
+        if !KEY_ALGORITHMS.contains(&algorithm) {
+            return Err(IceAgeError::Keyring(format!(
+                "unsupported key algorithm {algorithm:?} (expected one of {KEY_ALGORITHMS:?})"
+            )));
+        }
         let pk_norm = public_key_hex.trim().to_lowercase();
-        validate_pubkey_hex(&pk_norm)?;
+        if algorithm == "ed25519" {
+            validate_pubkey_hex(&pk_norm)?;
+        } else if pk_norm.len() < 16 {
+            return Err(IceAgeError::Keyring(
+                "external public key hex/material must be at least 16 chars".into(),
+            ));
+        }
+        let key_id: String = pk_norm.chars().take(16).collect();
         let key = TrustedKey {
-            key_id: pk_norm[..16].to_string(),
+            key_id,
             public_key_hex: pk_norm.clone(),
             label: label.into(),
             owner: owner.into(),
@@ -120,6 +194,10 @@ impl Keyring {
                 None
             },
             reason: None,
+            provider: provider.to_string(),
+            algorithm: algorithm.to_string(),
+            external_key_ref,
+            provider_config,
         };
         self.keys_by_pubkey.insert(pk_norm, key.clone());
         Ok(key)
@@ -277,9 +355,19 @@ pub fn verify_bundle(
         ));
     }
 
-    let signer = properties.get("signer").map(String::as_str).unwrap_or("").to_lowercase();
+    let signer = properties
+        .get("signer")
+        .map(String::as_str)
+        .unwrap_or("")
+        .to_lowercase();
     let key_entry = keyring.get_by_pubkey(&signer).ok_or_else(|| {
-        let short = if signer.len() >= 12 { &signer[..12] } else if signer.is_empty() { "none" } else { &signer };
+        let short = if signer.len() >= 12 {
+            &signer[..12]
+        } else if signer.is_empty() {
+            "none"
+        } else {
+            &signer
+        };
         IceAgeError::untrusted(
             "UNREGISTERED_SIGNER",
             format!("signer {short} is not registered in keyring"),
@@ -307,7 +395,10 @@ pub fn verify_bundle(
 
     let vk = validate_pubkey_hex(&signer)
         .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "invalid signer public key"))?;
-    let sig_hex = properties.get("signature").map(String::as_str).unwrap_or("");
+    let sig_hex = properties
+        .get("signature")
+        .map(String::as_str)
+        .unwrap_or("");
     let sig_raw = hex::decode(sig_hex)
         .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "bad signature hex"))?;
     let sig_bytes: [u8; 64] = sig_raw
@@ -315,8 +406,9 @@ pub fn verify_bundle(
         .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "bad signature length"))?;
     let sig = Signature::from_bytes(&sig_bytes);
 
-    vk.verify(&actual_digest, &sig)
-        .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "Ed25519 signature verification failed"))?;
+    vk.verify(&actual_digest, &sig).map_err(|_| {
+        IceAgeError::untrusted("BAD_SIGNATURE", "Ed25519 signature verification failed")
+    })?;
 
     let bundle = Bundle::unpack(payload)?;
     let manifest = bundle.manifest()?;
@@ -361,7 +453,10 @@ pub fn verify_bundle(
 
 /// Cryptographic signature check without keyring lookup (used by DAG inspector to distinguish
 /// valid cryptographic signatures from unregistered vs tampered bundles).
-pub fn verify_signature_raw(payload: &[u8], properties: &BTreeMap<String, String>) -> Result<String> {
+pub fn verify_signature_raw(
+    payload: &[u8],
+    properties: &BTreeMap<String, String>,
+) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(payload);
     let actual_digest = hasher.finalize();
@@ -369,11 +464,20 @@ pub fn verify_signature_raw(payload: &[u8], properties: &BTreeMap<String, String
     if actual_hex != properties.get("sha256").map(String::as_str).unwrap_or("") {
         return Err(IceAgeError::untrusted("SHA_MISMATCH", "SHA-256 mismatch"));
     }
-    let signer = properties.get("signer").map(String::as_str).unwrap_or("").to_lowercase();
+    let signer = properties
+        .get("signer")
+        .map(String::as_str)
+        .unwrap_or("")
+        .to_lowercase();
     let vk = validate_pubkey_hex(&signer)
         .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "invalid signer public key"))?;
-    let sig_raw = hex::decode(properties.get("signature").map(String::as_str).unwrap_or(""))
-        .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "bad signature hex"))?;
+    let sig_raw = hex::decode(
+        properties
+            .get("signature")
+            .map(String::as_str)
+            .unwrap_or(""),
+    )
+    .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "bad signature hex"))?;
     let sig_bytes: [u8; 64] = sig_raw
         .try_into()
         .map_err(|_| IceAgeError::untrusted("BAD_SIGNATURE", "bad signature length"))?;
@@ -401,6 +505,10 @@ pub fn verify_with_trusted_set(
             rotated_at: None,
             revoked_at: None,
             reason: None,
+            provider: default_key_provider(),
+            algorithm: default_key_algorithm(),
+            external_key_ref: None,
+            provider_config: default_provider_config(),
         })
         .collect();
     let kr = Keyring::new(keys)?;
@@ -473,6 +581,158 @@ pub fn verify_keyring_doc(doc: &KeyringDoc) -> Result<bool> {
     Ok(vk.verify(&bytes, &sig).is_ok())
 }
 
+/// Real HTTP HashiCorp Vault Transit signing helper using `VAULT_TOKEN` (never persisted to DB).
+#[derive(Debug, Clone)]
+pub struct VaultTransitSigner {
+    pub addr: String,
+    pub mount: String,
+    pub key_name: String,
+    pub namespace: Option<String>,
+    token: Option<String>,
+    http: reqwest::Client,
+}
+
+impl VaultTransitSigner {
+    pub fn new(
+        addr: impl Into<String>,
+        mount: impl Into<String>,
+        key_name: impl Into<String>,
+        namespace: Option<String>,
+        token: Option<String>,
+    ) -> Self {
+        Self {
+            addr: addr.into().trim_end_matches('/').to_string(),
+            mount: mount.into().trim_matches('/').to_string(),
+            key_name: key_name.into(),
+            namespace,
+            token,
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .expect("reqwest client"),
+        }
+    }
+
+    pub fn from_trusted_key(key: &TrustedKey) -> Result<Self> {
+        if key.provider != "hashicorp_vault" {
+            return Err(IceAgeError::Keyring(format!(
+                "key '{}' uses provider '{}', expected 'hashicorp_vault'",
+                key.key_id, key.provider
+            )));
+        }
+        let addr = key
+            .provider_config
+            .get("addr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| std::env::var("VAULT_ADDR").ok())
+            .ok_or_else(|| {
+                IceAgeError::Keyring(
+                    "HashiCorp Vault addr missing (set provider_config.addr or VAULT_ADDR)".into(),
+                )
+            })?;
+        let mount = key
+            .provider_config
+            .get("mount")
+            .and_then(|v| v.as_str())
+            .unwrap_or("transit")
+            .to_string();
+        let key_name = key
+            .external_key_ref
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                IceAgeError::Keyring("Vault Transit key missing external_key_ref".into())
+            })?
+            .to_string();
+        let namespace = key
+            .provider_config
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| std::env::var("VAULT_NAMESPACE").ok());
+        let token = std::env::var("VAULT_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Ok(Self::new(addr, mount, key_name, namespace, token))
+    }
+
+    /// Sign a 32-byte SHA-256 digest via HashiCorp Vault Transit `/v1/{mount}/sign/{key_name}`
+    /// and return lowercase hex signature bytes.
+    pub async fn sign_digest(&self, digest_bytes: &[u8]) -> Result<String> {
+        let token = self.token.as_deref().ok_or_else(|| {
+            IceAgeError::Keyring(
+                "VAULT_TOKEN environment variable is required for Vault Transit signing".into(),
+            )
+        })?;
+        let url = format!("{}/v1/{}/sign/{}", self.addr, self.mount, self.key_name);
+        let mut req =
+            self.http
+                .post(&url)
+                .header("X-Vault-Token", token)
+                .json(&serde_json::json!({
+                    "input": B64.encode(digest_bytes),
+                    "prehashed": true,
+                }));
+        if let Some(ref ns) = self.namespace {
+            req = req.header("X-Vault-Namespace", ns);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| IceAgeError::Keyring(format!("Vault Transit request failed: {e}")))?;
+        let status = resp.status();
+        let body_text = resp
+            .text()
+            .await
+            .map_err(|e| IceAgeError::Keyring(format!("Vault Transit read failed: {e}")))?;
+        if !status.is_success() {
+            return Err(IceAgeError::Keyring(format!(
+                "Vault Transit HTTP {}: {}",
+                status.as_u16(),
+                crate::security::redact_secrets(&body_text)
+            )));
+        }
+        let val: serde_json::Value = serde_json::from_str(&body_text)?;
+        let raw_sig = val
+            .pointer("/data/signature")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                IceAgeError::Keyring("Vault Transit response missing data.signature".into())
+            })?;
+        let b64_part = raw_sig.rsplit(':').next().unwrap_or(raw_sig);
+        let sig_bytes = B64.decode(b64_part.trim().as_bytes()).map_err(|e| {
+            IceAgeError::Keyring(format!("invalid base64 signature from Vault: {e}"))
+        })?;
+        Ok(hex::encode(sig_bytes))
+    }
+
+    /// Sign an IceAge bundle via Vault Transit and produce Puffin blob properties.
+    pub async fn sign_bundle(
+        &self,
+        bundle: &Bundle,
+        key: &TrustedKey,
+    ) -> Result<BTreeMap<String, String>> {
+        let sha_hex = bundle.sha256()?;
+        let digest = hex::decode(&sha_hex)
+            .map_err(|e| IceAgeError::Keyring(format!("hex decode sha256 failed: {e}")))?;
+        let sig_hex = self.sign_digest(&digest).await?;
+        let manifest = bundle.manifest()?;
+
+        let mut props = BTreeMap::new();
+        props.insert("sha256".to_string(), sha_hex);
+        props.insert("version".to_string(), manifest.version);
+        props.insert("kind".to_string(), manifest.kind);
+        props.insert("signer".to_string(), key.public_key_hex.to_lowercase());
+        props.insert("signature".to_string(), sig_hex);
+        props.insert("signer_provider".to_string(), key.provider.clone());
+        if let Some(ref ext) = key.external_key_ref {
+            props.insert("external_key_ref".to_string(), ext.clone());
+        }
+        Ok(props)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +797,48 @@ mod tests {
         let job = to_job(&bundle, &signed).unwrap();
         let (vb, _) = verify_job(&job, &kr, Some("iot.out"), true).unwrap();
         assert_eq!(vb.bundle.manifest().unwrap().name, "demo");
+    }
+
+    #[test]
+    fn registers_kms_and_vault_provider_metadata() {
+        let mut kr = Keyring::default();
+        let signing = SigningKey::generate(&mut OsRng);
+        let pub_hex = hex::encode(signing.verifying_key().to_bytes());
+
+        let vault_key = kr
+            .register_key_with_provider(
+                &pub_hex,
+                "vault-transit-prod",
+                "secops",
+                KeyStatus::Active,
+                "hashicorp_vault",
+                "ed25519",
+                Some("iceage-prod-ed25519".into()),
+                serde_json::json!({ "addr": "https://vault.internal:8200", "mount": "transit" }),
+            )
+            .unwrap();
+        assert_eq!(vault_key.provider, "hashicorp_vault");
+        assert_eq!(vault_key.algorithm, "ed25519");
+        assert_eq!(
+            vault_key.external_key_ref.as_deref(),
+            Some("iceage-prod-ed25519")
+        );
+
+        let signer = VaultTransitSigner::from_trusted_key(&vault_key).unwrap();
+        assert_eq!(signer.addr, "https://vault.internal:8200");
+        assert_eq!(signer.key_name, "iceage-prod-ed25519");
+
+        // Backward-compatible deserialization when provider fields omitted
+        let legacy_json = serde_json::json!({
+            "key_id": vault_key.key_id,
+            "public_key_hex": vault_key.public_key_hex,
+            "label": "legacy",
+            "owner": "ops",
+            "status": "ACTIVE",
+            "created_at": "2026-01-01T00:00:00Z"
+        });
+        let parsed: TrustedKey = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.provider, "local_ed25519");
+        assert_eq!(parsed.algorithm, "ed25519");
     }
 }

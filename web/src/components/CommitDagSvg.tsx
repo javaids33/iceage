@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import type { CommitNode } from '../api/types';
 import { shortSha } from '../utils/format';
+import { classifyRole } from './branchModel';
 
 interface CommitDagSvgProps {
   snapshots: CommitNode[];
@@ -64,7 +65,7 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
 
     const positioned: PositionedNode[] = sorted.map((node, row) => {
       const lane = getLane(node);
-      const hasBadRef = node.refs.some((r) => r.startsWith('bad_'));
+      const hasBadRef = node.refs.some((r) => classifyRole(r, 'branch') === 'quarantined');
       const color =
         lane === 0
           ? '#38bdf8'
@@ -104,7 +105,16 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
       <svg
         width="100%"
         viewBox={`0 0 ${layout.svgWidth} ${layout.svgHeight}`}
-        style={{ minWidth: 560, display: 'block' }}
+        preserveAspectRatio="xMinYMin meet"
+        // Never upscale past natural size (keeps 12px text at 12px on wide screens);
+        // shrink proportionally on narrow ones, scrolling below minWidth.
+        style={{
+          minWidth: Math.min(560, layout.svgWidth),
+          maxWidth: layout.svgWidth,
+          height: 'auto',
+          display: 'block',
+          color: 'var(--text-primary)',
+        }}
       >
         {/* Parent -> Child edges */}
         {layout.positioned.map((p) => {
@@ -148,7 +158,7 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
                 width={layout.svgWidth - textX}
                 height={38}
                 rx={6}
-                fill={isSelected ? 'rgba(88, 166, 255, 0.14)' : 'transparent'}
+                fill={isSelected ? 'var(--accent-blue-bg)' : 'transparent'}
                 stroke={isSelected ? '#58a6ff' : 'transparent'}
                 strokeWidth={1}
               />
@@ -157,7 +167,7 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
                 cy={p.y}
                 r={isSelected ? 7.5 : 6}
                 fill={p.color}
-                stroke="#0d1117"
+                stroke="var(--bg-canvas)"
                 strokeWidth={2}
               />
               {p.node.has_puffin_stats && (
@@ -187,7 +197,7 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
                 x={textX}
                 y={p.y + 13}
                 fontSize={11}
-                fill="#8b949e"
+                fill="var(--text-secondary)"
                 fontFamily="ui-monospace, Menlo, Consolas, monospace"
               >
                 {refsText ? `[${refsText}] ` : ''}

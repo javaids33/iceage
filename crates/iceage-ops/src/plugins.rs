@@ -238,9 +238,7 @@ impl PluginRegistry {
                 }
 
                 let prev = existing.get(&manifest.id);
-                let abs_manifest = manifest_path
-                    .canonicalize()
-                    .unwrap_or(manifest_path);
+                let abs_manifest = manifest_path.canonicalize().unwrap_or(manifest_path);
                 let rec = PluginRecord {
                     id: manifest.id.clone(),
                     name: manifest.name.clone(),
@@ -248,15 +246,13 @@ impl PluginRegistry {
                     kind: kind_to_db_str(&kind).to_string(),
                     manifest_path: abs_manifest.to_string_lossy().to_string(),
                     capabilities_json: serde_json::to_value(&manifest.capabilities)?,
-                    config_json: prev
-                        .map(|p| p.config_json.clone())
-                        .unwrap_or_else(|| {
-                            serde_json::json!({
-                                "entrypoint": manifest.entrypoint,
-                                "description": manifest.description,
-                                "actions": manifest.actions,
-                            })
-                        }),
+                    config_json: prev.map(|p| p.config_json.clone()).unwrap_or_else(|| {
+                        serde_json::json!({
+                            "entrypoint": manifest.entrypoint,
+                            "description": manifest.description,
+                            "actions": manifest.actions,
+                        })
+                    }),
                     enabled: prev.map(|p| p.enabled).unwrap_or(true),
                     installed_at: prev
                         .map(|p| p.installed_at.clone())
@@ -469,10 +465,7 @@ impl PluginRegistry {
         let stdout_str = String::from_utf8_lossy(&output.stdout);
         let stderr_tail = tail_redacted(&String::from_utf8_lossy(&output.stderr), 800);
 
-        let first_json_line = stdout_str
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty());
+        let first_json_line = stdout_str.lines().map(str::trim).find(|l| !l.is_empty());
 
         if let Some(line) = first_json_line {
             return Ok(line.to_string());
@@ -563,7 +556,8 @@ impl PluginRegistry {
         let input_line = format!("{rpc_line}\n");
         let plugin_id = info.id.clone();
 
-        let handle = std::thread::spawn(move || run_wasi_plugin(&plugin_id, &wasm_bytes, &input_line));
+        let handle =
+            std::thread::spawn(move || run_wasi_plugin(&plugin_id, &wasm_bytes, &input_line));
         let res = tokio::time::timeout(
             Duration::from_secs(self.timeout_secs),
             tokio::task::spawn_blocking(move || {
@@ -773,7 +767,9 @@ fn resolve_cli_invocation(entry_path: &Path) -> Result<(String, Vec<String>)> {
             .unwrap_or_default();
         if line.starts_with("#!") && line.contains("python") {
             let py = find_host_python().ok_or_else(|| {
-                IceAgeError::Plugin("python/python3 not found in PATH for python shebang plugin".into())
+                IceAgeError::Plugin(
+                    "python/python3 not found in PATH for python shebang plugin".into(),
+                )
             })?;
             return Ok((py, vec![entry_str]));
         }
@@ -1205,13 +1201,19 @@ print(json.dumps(resp))
             let gates = out["gates"].as_array().unwrap();
             assert!(!gates.is_empty());
             for gate in gates {
-                assert!(gate.get("type").is_none(), "gate must not use 'type': {gate}");
+                assert!(
+                    gate.get("type").is_none(),
+                    "gate must not use 'type': {gate}"
+                );
                 let spec: iceage_core::bundle::GateSpec =
                     serde_json::from_value(gate.clone()).expect("gate must match GateSpec");
                 if spec.check == "sql_assert" {
                     saw_sql_assert = true;
                     let sql = spec.sql.unwrap();
-                    assert!(sql.contains("SELECT COUNT(*) = 0 AS ok FROM {{table}}"), "sql={sql}");
+                    assert!(
+                        sql.contains("SELECT COUNT(*) = 0 AS ok FROM {{table}}"),
+                        "sql={sql}"
+                    );
                     assert!(sql.contains("NOT IN"), "sql={sql}");
                 }
             }

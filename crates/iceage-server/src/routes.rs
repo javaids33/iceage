@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -10,12 +11,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tower_http::cors::CorsLayer;
 
 use iceage_cicd::alerts::UpsertWebhookRequest;
+use iceage_cicd::channels::{
+    AddConsumerRequest, ChannelDetailView, ChannelView, CreateChannelRequest, HeartbeatRequest,
+};
 use iceage_cicd::guardrails::{upsert_guardrail, UpsertGuardrailRequest};
 use iceage_cicd::hooks::UpsertHookRequest;
 use iceage_cicd::migrations::CreateMigrationRequest;
 use iceage_cicd::pr::{
-    approve_pr, close_pr, merge_pr, open_ab_trial, open_pr, recheck_pr, revert_table,
-    CicdContext, OpenPrRequest, PrDiffSummary as CicdPrDiffSummary,
+    approve_pr, close_pr, merge_pr, open_ab_trial, open_pr, recheck_pr, revert_table, CicdContext,
+    OpenPrRequest, PrDiffSummary as CicdPrDiffSummary,
 };
 use iceage_cicd::workflows::{WorkflowBundleContext, WorkflowRunWithSteps};
 use iceage_core::bundle::{Bundle, GitProvenance, Manifest};
@@ -23,24 +27,34 @@ use iceage_core::cron;
 use iceage_core::keyring::{sign_bundle, KeyStatus, TrustedKey};
 use iceage_core::plugin::{PluginActionRequest, PluginExecutor, PluginInfo};
 use iceage_core::puffin::RUSTLAKE_TABLE_CODE_V1;
+use iceage_core::rbac::Role;
 use iceage_core::security::{redact_secrets, validate_identifier};
 use iceage_core::IceAgeError;
 use iceage_exec::git_repo::{
     diff_commits, list_commits, package_from_git, sync_repo, validate_git_location, GitCommitInfo,
 };
 use iceage_exec::polyglot::available_runtimes;
-use iceage_exec::runner::{execute_bundle_on_branch, reproduce_snapshot, BuildBranchOptions, ExecContext};
-use iceage_exec::sail::{batches_to_json_rows, SailClient};
-use iceage_ops::health::{evaluate_catalog_health, list_latest_health, summarize_health, HealthEvalContext};
+use iceage_exec::runner::{
+    execute_bundle_on_branch, reproduce_snapshot, BuildBranchOptions, ExecContext,
+};
+use iceage_exec::sail::{batches_to_json_rows, CatalogBridge, SailClient};
+use iceage_ops::gitops::{
+    apply_gitops_import, export_deployment_snapshot, export_to_git_branch_at,
+    load_bundle_from_git_branch, plan_gitops_import,
+};
+use iceage_ops::health::{
+    evaluate_catalog_health, list_latest_health, summarize_health, HealthEvalContext,
+};
 use iceage_ops::integrations::{
     delete_integration, list_integration_runs, list_integrations, run_integration,
     upsert_integration, IntegrationExecContext, IntegrationView, UpsertIntegrationRequest,
 };
-use iceage_storage::dag::{reconstruct_table_dag, CodeStatus as DagCodeStatus};
+use iceage_storage::dag::{reconstruct_table_dag, BranchSummary, CodeStatus as DagCodeStatus};
 use iceage_storage::db::{
-    AlertRecord, CatalogRecord, GitRepoRecord, GuardrailRecord, HookExecutionRecord, HookRecord,
-    IntegrationRunRecord, MigrationRecord, PullRequestRecord, WorkflowRecord, WorkflowRunRecord,
-    WorkflowStepRecord,
+    AlertRecord, ApiTokenRecord, AuditChainVerification, AuditEventRecord, CatalogRecord,
+    ChannelBackportRecord, GitRepoRecord, GuardrailRecord, HookExecutionRecord, HookRecord,
+    IntegrationRunRecord, MigrationRecord, PullRequestRecord, ReleaseChannelConsumerRecord,
+    RoleBindingRecord, WorkflowRecord, WorkflowRunRecord, WorkflowStepRecord,
 };
 use iceage_storage::iceberg::{
     find_code, read_blobs_for_snapshot, scan_table, HOLD_PROPERTY, SUMMARY_SHA, SUMMARY_VERSION,
@@ -52,14 +66,72 @@ use iceage_storage::lineage::{
 use iceage_storage::routes::{mask_json_secrets, StorageProvider, StorageRouteConfig};
 
 use crate::assets::{serve_index, static_or_spa_fallback};
+use crate::auth::{generate_pat, record_audit, AuthenticatedUser};
+use crate::demo::{seed_multibranch_demo, SeedMultibranchResponse};
 use crate::error::{ApiError, ApiResult};
-use crate::state::AppState;
+use crate::state::{AppState, SCHEDULER_LEASE_NAME};
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_index))
-        // System
+        // System & Scheduler
         .route("/api/healthz", get(healthz))
+        .route("/api/scheduler/status", get(scheduler_status_handler))
+        .route("/api/scheduler/pause", post(scheduler_pause_handler))
+        .route("/api/scheduler/resume", post(scheduler_resume_handler))
+        // Enterprise Auth, RBAC & Tamper-Evident Audit Log
+        .route("/api/auth/me", get(auth_me_handler))
+        .route("/api/auth/config", get(auth_config_handler))
+        .route(
+            "/api/auth/tokens",
+            get(list_tokens_handler).post(create_token_handler),
+        )
+        .route("/api/auth/tokens/{id}", delete(revoke_token_handler))
+        .route(
+            "/api/auth/role-bindings",
+            get(list_role_bindings_handler).post(upsert_role_binding_handler),
+        )
+        .route(
+            "/api/auth/role-bindings/{id}",
+            delete(delete_role_binding_handler),
+        )
+        .route("/api/audit-events", get(list_audit_events_handler))
+        .route("/api/audit-events/verify", get(verify_audit_chain_handler))
+        // Demo Seeder
+        .route("/api/demo/seed-multibranch", post(seed_multibranch_handler))
+        // LTS Release Channels & Consumer Telemetry
+        .route(
+            "/api/channels",
+            get(list_channels_handler).post(create_channel_handler),
+        )
+        .route("/api/channels/{id}", get(get_channel_handler))
+        .route(
+            "/api/channels/{id}/consumers",
+            get(list_channel_consumers_handler).post(add_channel_consumer_handler),
+        )
+        .route(
+            "/api/channels/{id}/consumers/{cid}/status",
+            post(update_channel_consumer_status_handler),
+        )
+        .route(
+            "/api/channels/{id}/heartbeat",
+            post(channel_heartbeat_handler),
+        )
+        .route(
+            "/api/channels/{id}/consumers/heartbeat",
+            post(channel_heartbeat_handler),
+        )
+        .route(
+            "/api/channels/{id}/backport",
+            post(channel_backport_handler),
+        )
+        .route("/api/channels/{id}/promote", post(channel_promote_handler))
+        .route("/api/channels/{id}/retire", post(channel_retire_handler))
+        // GitOps Export / Plan / Import
+        .route("/api/gitops/bundle", get(gitops_bundle_handler))
+        .route("/api/gitops/export", post(gitops_export_handler))
+        .route("/api/gitops/plan", post(gitops_plan_handler))
+        .route("/api/gitops/import", post(gitops_import_handler))
         // Catalogs & Storage Routes
         .route("/api/catalogs", get(list_catalogs).post(create_catalog))
         .route("/api/catalogs/{id}", delete(delete_catalog_handler))
@@ -67,17 +139,37 @@ pub fn build_router(state: AppState) -> Router {
             "/api/storage-routes",
             get(list_storage_routes).post(create_storage_route),
         )
-        .route("/api/storage-routes/{id}", delete(delete_storage_route_handler))
-        // Explorer, DAG, Check-In & Revert
+        .route(
+            "/api/storage-routes/{id}",
+            delete(delete_storage_route_handler),
+        )
+        // Explorer, DAG, Check-In, Branch Ops & Revert
         .route("/api/catalogs/{id}/tree", get(get_catalog_tree))
         .route("/api/catalogs/{id}/tables/{fqn}", get(get_table_detail))
-        .route("/api/catalogs/{id}/tables/{fqn}/checkin", post(checkin_table))
+        .route(
+            "/api/catalogs/{id}/tables/{fqn}/branches/{branch}/drop",
+            post(drop_branch_handler),
+        )
+        .route(
+            "/api/catalogs/{id}/tables/{fqn}/branches/{branch}/fast-forward",
+            post(fast_forward_branch_handler),
+        )
+        .route(
+            "/api/catalogs/{id}/tables/{fqn}/checkin",
+            post(checkin_table),
+        )
         .route(
             "/api/catalogs/{id}/tables/{fqn}/reproduce",
             post(reproduce_table_handler),
         )
-        .route("/api/catalogs/{id}/tables/{fqn}/revert", post(revert_table_handler))
-        .route("/api/catalogs/{id}/tables/{fqn}/hold", post(set_hold_handler))
+        .route(
+            "/api/catalogs/{id}/tables/{fqn}/revert",
+            post(revert_table_handler),
+        )
+        .route(
+            "/api/catalogs/{id}/tables/{fqn}/hold",
+            post(set_hold_handler),
+        )
         .route("/api/catalogs/{id}/tables/{fqn}/sql", post(run_sql_handler))
         // Lineage & Migrations
         .route("/api/catalogs/{id}/lineage", get(get_lineage))
@@ -85,7 +177,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/catalogs/{id}/lineage/blast-radius/{fqn}",
             get(get_blast_radius),
         )
-        .route("/api/migrations", get(list_migrations).post(create_migration))
+        .route(
+            "/api/migrations",
+            get(list_migrations).post(create_migration),
+        )
         .route("/api/migrations/{id}/advance", post(advance_migration))
         .route("/api/migrations/{id}/retire", post(retire_migration))
         // Pull Requests & A/B
@@ -97,7 +192,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/prs/{id}/recheck", post(recheck_pr_handler))
         // Workflows / Actions
         .route("/api/workflows", get(list_workflows).post(create_workflow))
-        .route("/api/workflows/{id}/trigger", post(trigger_workflow_handler))
+        .route(
+            "/api/workflows/{id}/trigger",
+            post(trigger_workflow_handler),
+        )
         .route("/api/workflow-runs", get(list_workflow_runs))
         .route("/api/workflow-runs/{id}", get(get_workflow_run))
         // Git Repos
@@ -113,13 +211,19 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/integrations/{id}", delete(delete_integration_handler))
         .route("/api/integrations/{id}/run", post(run_integration_handler))
-        .route("/api/integrations/{id}/runs", get(list_integration_runs_handler))
+        .route(
+            "/api/integrations/{id}/runs",
+            get(list_integration_runs_handler),
+        )
         // Asset Health
         .route("/api/asset-health", get(get_asset_health))
         .route("/api/asset-health/evaluate", post(evaluate_asset_health))
         .route("/api/asset-health/{fqn}", get(get_asset_health_detail))
         // Guardrails, Hooks, Keys, Alerts, Webhooks, Plugins
-        .route("/api/guardrails", get(list_guardrails).put(update_guardrail))
+        .route(
+            "/api/guardrails",
+            get(list_guardrails).put(update_guardrail),
+        )
         .route("/api/hooks", get(list_hooks).post(create_hook))
         .route("/api/hooks/{id}", delete(delete_hook_handler))
         .route("/api/hook-executions", get(list_hook_executions))
@@ -138,6 +242,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/plugins/{id}/toggle", post(toggle_plugin_handler))
         .route("/api/plugins/{id}/execute", post(execute_plugin_handler))
         .fallback(static_or_spa_fallback)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::require_auth_when_enforced,
+        ))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -146,7 +254,9 @@ pub fn build_router(state: AppState) -> Router {
 // Flexible JSON helpers (prevent 64-bit Iceberg snapshot ID precision loss in JS)
 // ---------------------------------------------------------------------------
 
-fn deserialize_opt_i64_flexible<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+fn deserialize_opt_i64_flexible<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -191,7 +301,13 @@ fn slugify_id(name: &str) -> String {
         .trim()
         .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let trimmed = s.trim_matches('-').to_string();
     if trimmed.is_empty() {
@@ -211,7 +327,9 @@ async fn healthz(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
         .iter()
         .find(|c| c.is_default)
         .or_else(|| catalogs.first());
-    let active_catalog = active.map(|c| c.id.clone()).unwrap_or_else(|| "site-a".into());
+    let active_catalog = active
+        .map(|c| c.id.clone())
+        .unwrap_or_else(|| "site-a".into());
 
     let sail_uri = active
         .and_then(|c| c.sail_remote.clone())
@@ -239,6 +357,19 @@ async fn healthz(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
         Some((sum as f64 / health_records.len() as f64).round() as i64)
     };
 
+    let lease = state.db.get_lease(SCHEDULER_LEASE_NAME).ok().flatten();
+    let now_utc = Utc::now();
+    let lease_active = lease
+        .as_ref()
+        .and_then(|l| chrono::DateTime::parse_from_rfc3339(&l.expires_at).ok())
+        .map(|exp| exp.with_timezone(&Utc) > now_utc)
+        .unwrap_or(false);
+    let scheduler_leader = lease
+        .as_ref()
+        .map(|l| lease_active && l.holder_id == state.scheduler.holder_id)
+        .unwrap_or(false);
+    let scheduler_fencing_token = lease.as_ref().map(|l| l.fencing_token).unwrap_or(0);
+
     Ok(Json(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -248,6 +379,14 @@ async fn healthz(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
         "active_catalog": active_catalog,
         "unread_alerts": unread_alerts,
         "overall_health_score": overall_health_score,
+        "scheduler_leader": scheduler_leader,
+        "scheduler_holder_id": lease.as_ref().map(|l| l.holder_id.clone()).unwrap_or_else(|| state.scheduler.holder_id.clone()),
+        "scheduler_fencing_token": scheduler_fencing_token,
+        "scheduler_paused": state.scheduler.is_paused(),
+        "last_tick_at": state.scheduler.last_tick_at(),
+        "db_backend": state.scheduler.db_backend.backend,
+        "db_ha_ready": state.scheduler.db_backend.ha_ready,
+        "auth_mode": state.auth_config.mode.as_str(),
     })))
 }
 
@@ -317,7 +456,10 @@ async fn create_catalog(
     State(state): State<AppState>,
     Json(input): Json<CreateCatalogInput>,
 ) -> ApiResult<Json<CatalogDto>> {
-    if input.name.trim().is_empty() || input.uri.trim().is_empty() || input.warehouse.trim().is_empty() {
+    if input.name.trim().is_empty()
+        || input.uri.trim().is_empty()
+        || input.warehouse.trim().is_empty()
+    {
         return Err(ApiError::bad_request(
             "Catalog name, uri, and warehouse are required",
         ));
@@ -441,7 +583,9 @@ async fn delete_storage_route_handler(
 ) -> ApiResult<Json<serde_json::Value>> {
     let deleted = state.db.delete_storage_route(&id)?;
     if !deleted {
-        return Err(ApiError::not_found(format!("Storage route {id:?} not found")));
+        return Err(ApiError::not_found(format!(
+            "Storage route {id:?} not found"
+        )));
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -528,7 +672,9 @@ async fn get_catalog_tree(
                 let blobs = read_blobs_for_snapshot(&router, &meta, snap.snapshot_id)
                     .await
                     .unwrap_or_default();
-                if let Some(blob) = blobs.into_iter().find(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1)
+                if let Some(blob) = blobs
+                    .into_iter()
+                    .find(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1)
                 {
                     has_code = true;
                     code_kind = blob.properties.get("kind").cloned();
@@ -648,6 +794,22 @@ struct SnapshotRefDto {
     #[serde(rename = "type")]
     ref_type: String,
     snapshot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_ref_age_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct BranchSummaryDto {
+    name: String,
+    ref_type: String,
+    snapshot_id: String,
+    schema_id: Option<i32>,
+    max_ref_age_ms: Option<i64>,
+    code_version: Option<String>,
+    code_status: &'static str,
+    row_count: Option<i64>,
+    channel_tier: Option<String>,
+    role: String,
 }
 
 #[derive(Serialize)]
@@ -659,6 +821,8 @@ struct CommitNodeDto {
     operation: String,
     summary: BTreeMap<String, String>,
     refs: Vec<String>,
+    ref_types: BTreeMap<String, String>,
+    schema_id: Option<i32>,
     has_puffin_stats: bool,
     code_status: &'static str,
     signer: Option<String>,
@@ -701,6 +865,8 @@ struct TableDetailDto {
     hold: bool,
     schema: Vec<SchemaFieldDto>,
     refs: Vec<SnapshotRefDto>,
+    branch_summaries: Vec<BranchSummaryDto>,
+    raw_refs: serde_json::Value,
     snapshots: Vec<CommitNodeDto>,
     active_manifest: Option<Manifest>,
     active_source: Option<String>,
@@ -766,6 +932,39 @@ async fn get_table_detail(
             name: name.clone(),
             ref_type: r.ref_type.clone(),
             snapshot_id: r.snapshot_id.to_string(),
+            max_ref_age_ms: r.max_ref_age_ms,
+        })
+        .collect();
+
+    // Enrich branch_summaries with release channel tiers (if any channel tracks this ref/table)
+    let linked_channels = state
+        .db
+        .list_release_channels(Some(&cat.id), Some(&fqn))
+        .unwrap_or_default();
+    let branch_summaries: Vec<BranchSummaryDto> = dag
+        .branch_summaries
+        .iter()
+        .map(|b: &BranchSummary| {
+            let tier = linked_channels
+                .iter()
+                .find(|c| {
+                    c.iceberg_ref.as_deref() == Some(b.name.as_str())
+                        || (b.name == "main" && c.channel_tier == "CURRENT")
+                })
+                .map(|c| c.channel_tier.clone())
+                .or_else(|| b.channel_tier.clone());
+            BranchSummaryDto {
+                name: b.name.clone(),
+                ref_type: b.ref_type.clone(),
+                snapshot_id: b.snapshot_id.to_string(),
+                schema_id: b.schema_id,
+                max_ref_age_ms: b.max_ref_age_ms,
+                code_version: b.code_version.clone(),
+                code_status: map_code_status(&b.code_status),
+                row_count: b.row_count,
+                channel_tier: tier,
+                role: b.role.clone(),
+            }
         })
         .collect();
 
@@ -777,12 +976,11 @@ async fn get_table_detail(
             parent_snapshot_id: n.parent_snapshot_id.map(|p| p.to_string()),
             sequence_number: n.sequence_number,
             timestamp_ms: n.timestamp_ms,
-            operation: n
-                .operation
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
+            operation: n.operation.clone().unwrap_or_else(|| "unknown".to_string()),
             summary: n.summary.clone(),
             refs: n.refs.clone(),
+            ref_types: n.ref_types.clone(),
+            schema_id: n.schema_id,
             has_puffin_stats: n.has_puffin_stats,
             code_status: map_code_status(&n.code_status),
             signer: n.signer.clone(),
@@ -814,7 +1012,11 @@ async fn get_table_detail(
             if let Ok(m) = bundle.manifest() {
                 git_provenance = m.git.clone().or(git_provenance);
                 if let Ok(outs) = m.resolved_outputs() {
-                    if let Some(out_spec) = outs.iter().find(|o| o.target == fqn).or_else(|| outs.first()) {
+                    if let Some(out_spec) = outs
+                        .iter()
+                        .find(|o| o.target == fqn)
+                        .or_else(|| outs.first())
+                    {
                         if let Some(bytes) = bundle.files.get(&out_spec.entrypoint) {
                             if m.kind != "wasm" {
                                 active_source = Some(String::from_utf8_lossy(bytes).into_owned());
@@ -853,13 +1055,15 @@ async fn get_table_detail(
     let cron_status = active_manifest.as_ref().and_then(|m| {
         m.schedule.as_deref().and_then(|sched| {
             let last_ms = meta.current_snapshot().map(|s| s.timestamp_ms);
-            cron::status(Some(sched), last_ms, None).ok().map(|st| CronStatusDto {
-                schedule: st.expr,
-                next_fire: st.next_fire,
-                last_run: st.last_run,
-                is_due: st.due,
-                held: meta.is_held(),
-            })
+            cron::status(Some(sched), last_ms, None)
+                .ok()
+                .map(|st| CronStatusDto {
+                    schedule: st.expr,
+                    next_fire: st.next_fire,
+                    last_run: st.last_run,
+                    is_due: st.due,
+                    held: meta.is_held(),
+                })
         })
     });
 
@@ -870,7 +1074,13 @@ async fn get_table_detail(
             Ok(batches) => {
                 let columns: Vec<String> = batches
                     .first()
-                    .map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect())
+                    .map(|b| {
+                        b.schema()
+                            .fields()
+                            .iter()
+                            .map(|f| f.name().clone())
+                            .collect()
+                    })
                     .unwrap_or_else(|| schema.iter().map(|s| s.name.clone()).collect());
                 let rows = batches_to_json_rows(&batches, 50);
                 let row_count = rows.len();
@@ -919,6 +1129,8 @@ async fn get_table_detail(
         hold: meta.is_held(),
         schema,
         refs,
+        branch_summaries,
+        raw_refs: dag.raw_refs,
         snapshots,
         active_manifest,
         active_source,
@@ -947,7 +1159,10 @@ fn view_detail_dto(catalog_id: &str, fqn: &str, view_val: &serde_json::Value) ->
             arr.iter()
                 .enumerate()
                 .map(|(i, f)| SchemaFieldDto {
-                    id: f.get("id").and_then(|x| x.as_i64()).unwrap_or((i + 1) as i64) as i32,
+                    id: f
+                        .get("id")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or((i + 1) as i64) as i32,
                     name: f
                         .get("name")
                         .and_then(|x| x.as_str())
@@ -979,6 +1194,8 @@ fn view_detail_dto(catalog_id: &str, fqn: &str, view_val: &serde_json::Value) ->
         hold: false,
         schema,
         refs: vec![],
+        branch_summaries: vec![],
+        raw_refs: serde_json::json!({}),
         snapshots: vec![],
         active_manifest: None,
         active_source: sql_src,
@@ -1070,7 +1287,9 @@ async fn checkin_table(
                 .list_git_repos()?
                 .into_iter()
                 .find(|r| r.id == fg.repo_id || r.name == fg.repo_id)
-                .ok_or_else(|| ApiError::not_found(format!("Git repo {:?} not found", fg.repo_id)))?;
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("Git repo {:?} not found", fg.repo_id))
+                })?;
             let repo_path = sync_repo(&repo, &state.repos_dir()).await?;
             let remote_url = (repo.source_type == "remote").then_some(repo.location.as_str());
             let packaged = package_from_git(
@@ -1167,7 +1386,10 @@ async fn checkin_table(
             pr_id: Some(details.pr.id),
             pr_number: Some(details.pr.number),
             sandbox_mode: None,
-            message: format!("Opened PR #{} on branch {}", details.pr.number, details.pr.branch_name),
+            message: format!(
+                "Opened PR #{} on branch {}",
+                details.pr.number, details.pr.branch_name
+            ),
         }))
     } else {
         let branch = req
@@ -1237,7 +1459,9 @@ fn build_inline_bundle(
     output_schema: &BTreeMap<String, String>,
 ) -> ApiResult<Bundle> {
     if targets.is_empty() {
-        return Err(ApiError::bad_request("At least one target table is required"));
+        return Err(ApiError::bad_request(
+            "At least one target table is required",
+        ));
     }
     for t in targets {
         validate_identifier(t, true)?;
@@ -1304,13 +1528,22 @@ fn build_inline_bundle(
         obj.insert("runtime".into(), serde_json::Value::String(rt.to_string()));
     }
     if let Some(proto) = protocol.filter(|s| !s.trim().is_empty()) {
-        obj.insert("protocol".into(), serde_json::Value::String(proto.to_string()));
+        obj.insert(
+            "protocol".into(),
+            serde_json::Value::String(proto.to_string()),
+        );
     }
     if let Some(sched) = schedule.filter(|s| !s.trim().is_empty()) {
-        obj.insert("schedule".into(), serde_json::Value::String(sched.to_string()));
+        obj.insert(
+            "schedule".into(),
+            serde_json::Value::String(sched.to_string()),
+        );
     }
     if !output_schema.is_empty() {
-        obj.insert("output_schema".into(), serde_json::to_value(output_schema).unwrap());
+        obj.insert(
+            "output_schema".into(),
+            serde_json::to_value(output_schema).unwrap(),
+        );
     }
 
     files.insert(
@@ -1404,9 +1637,11 @@ struct RevertResponseDto {
 
 async fn revert_table_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path((catalog_id, fqn)): Path<(String, String)>,
     Json(req): Json<RevertInput>,
 ) -> ApiResult<Json<RevertResponseDto>> {
+    user.require(Role::Approver, "table.revert")?;
     validate_identifier(&fqn, true)?;
     let cat = state.catalog_record(&catalog_id)?;
     let rest = state.rest_client(&cat);
@@ -1432,7 +1667,11 @@ async fn revert_table_handler(
 
     let outcome = revert_table(
         &cicd_ctx,
-        if req.run_id.is_some() { None } else { Some(&fqn) },
+        if req.run_id.is_some() {
+            None
+        } else {
+            Some(&fqn)
+        },
         req.snapshot_id,
         req.run_id.as_deref(),
         hold,
@@ -1445,6 +1684,22 @@ async fn revert_table_handler(
         .or_else(|| outcome.reverted_targets.values().next())
         .copied()
         .unwrap_or(0);
+
+    record_audit(
+        &state,
+        &user,
+        "table.revert",
+        "table",
+        Some(fqn.clone()),
+        Some(cat.id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "reverted_to_snapshot_id": reverted_snap.to_string(),
+            "hold": outcome.hold_applied,
+            "run_id": req.run_id,
+        }),
+    );
 
     Ok(Json(RevertResponseDto {
         ok: true,
@@ -1462,9 +1717,11 @@ struct HoldInput {
 
 async fn set_hold_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path((catalog_id, fqn)): Path<(String, String)>,
     Json(req): Json<HoldInput>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Approver, "table.hold")?;
     validate_identifier(&fqn, true)?;
     let cat = state.catalog_record(&catalog_id)?;
     let rest = state.rest_client(&cat);
@@ -1476,6 +1733,21 @@ async fn set_hold_handler(
         rest.remove_properties(&fqn, vec![HOLD_PROPERTY.to_string()])
             .await?;
     }
+    record_audit(
+        &state,
+        &user,
+        if req.hold {
+            "table.hold_enable"
+        } else {
+            "table.hold_release"
+        },
+        "table",
+        Some(fqn),
+        Some(cat.id),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "hold": req.hold }),
+    );
     Ok(Json(serde_json::json!({ "ok": true, "hold": req.hold })))
 }
 
@@ -1486,6 +1758,7 @@ struct SqlInput {
 
 async fn run_sql_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((catalog_id, _fqn)): Path<(String, String)>,
     Json(req): Json<SqlInput>,
 ) -> ApiResult<Json<QueryResultDto>> {
@@ -1514,10 +1787,30 @@ async fn run_sql_handler(
     let batches = sail.sql_query(trimmed).await?;
     let columns: Vec<String> = batches
         .first()
-        .map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect())
+        .map(|b| {
+            b.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        })
         .unwrap_or_default();
     let rows = batches_to_json_rows(&batches, 500);
     let row_count = rows.len();
+
+    // Passively record LTS/channel consumer heartbeat when querying a tracked channel target_fqn
+    let consumer_hdr = headers
+        .get("x-iceage-consumer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let _ = state.channels.record_passive_sql_read(
+        &cat.id,
+        trimmed,
+        consumer_hdr,
+        "sail",
+        row_count as i64,
+    );
 
     Ok(Json(QueryResultDto {
         columns,
@@ -1784,7 +2077,9 @@ async fn advance_migration(
     body: Option<Json<AdvanceMigrationInput>>,
 ) -> ApiResult<Json<MigrationRecord>> {
     let status = body.and_then(|b| b.0.status);
-    Ok(Json(state.migrations.advance_migration(&id, status.as_deref())?))
+    Ok(Json(
+        state.migrations.advance_migration(&id, status.as_deref())?,
+    ))
 }
 
 async fn retire_migration(
@@ -1889,10 +2184,7 @@ struct PullRequestDto {
     merged_at: Option<String>,
 }
 
-fn map_pr_to_dto(
-    pr: PullRequestRecord,
-    wf_runs: Option<Vec<WorkflowRunDto>>,
-) -> PullRequestDto {
+fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) -> PullRequestDto {
     let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone()).unwrap_or_default();
     let raw_base: BTreeMap<String, Option<i64>> =
         serde_json::from_value(pr.base_snapshots_json.clone()).unwrap_or_default();
@@ -1917,101 +2209,99 @@ fn map_pr_to_dto(
     let approvals: Vec<String> =
         serde_json::from_value(pr.approvals_json.clone()).unwrap_or_default();
 
-    let diff_summary =
-        serde_json::from_value::<CicdPrDiffSummary>(pr.diff_summary_json.clone())
-            .ok()
-            .map(|ds| {
-                let code_diff = if ds.code_diffs.is_empty() {
-                    None
-                } else {
-                    Some(
-                        ds.code_diffs
-                            .iter()
-                            .map(|c| c.unified_diff.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    )
-                };
-                let mut schema_diff = Vec::new();
-                for (_t, sd) in &ds.schema_diffs {
-                    for col in &sd.added_columns {
-                        schema_diff.push(SchemaDiffItemDto {
-                            column: col.name.clone(),
-                            change: "added",
-                            before_type: None,
-                            after_type: Some(col.data_type.clone()),
-                            breaking: col.required,
-                        });
-                    }
-                    for col in &sd.removed_columns {
-                        schema_diff.push(SchemaDiffItemDto {
-                            column: col.name.clone(),
-                            change: "removed",
-                            before_type: Some(col.data_type.clone()),
-                            after_type: None,
-                            breaking: true,
-                        });
-                    }
-                    for tc in &sd.type_changes {
-                        schema_diff.push(SchemaDiffItemDto {
-                            column: tc.column.clone(),
-                            change: "type_changed",
-                            before_type: Some(tc.from_type.clone()),
-                            after_type: Some(tc.to_type.clone()),
-                            breaking: tc.breaking,
-                        });
-                    }
-                    for nc in &sd.nullability_tightened {
-                        schema_diff.push(SchemaDiffItemDto {
-                            column: nc.clone(),
-                            change: "nullability_changed",
-                            before_type: Some("nullable".into()),
-                            after_type: Some("required".into()),
-                            breaking: true,
-                        });
-                    }
+    let diff_summary = serde_json::from_value::<CicdPrDiffSummary>(pr.diff_summary_json.clone())
+        .ok()
+        .map(|ds| {
+            let code_diff = if ds.code_diffs.is_empty() {
+                None
+            } else {
+                Some(
+                    ds.code_diffs
+                        .iter()
+                        .map(|c| c.unified_diff.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            };
+            let mut schema_diff = Vec::new();
+            for (_t, sd) in &ds.schema_diffs {
+                for col in &sd.added_columns {
+                    schema_diff.push(SchemaDiffItemDto {
+                        column: col.name.clone(),
+                        change: "added",
+                        before_type: None,
+                        after_type: Some(col.data_type.clone()),
+                        breaking: col.required,
+                    });
                 }
-                let base_rows_total: i64 = ds.base_rows.values().sum();
-                let head_rows_total: i64 = ds.head_rows.values().sum();
-                let except_all_count: i64 = ds
-                    .row_diffs
-                    .values()
-                    .map(|r| r.symmetric_diff_count)
-                    .sum();
-                let mut sample_added = Vec::new();
-                let mut sample_removed = Vec::new();
-                for r in ds.row_diffs.values() {
-                    sample_added.extend(r.added_sample.iter().cloned());
-                    sample_removed.extend(r.removed_sample.iter().cloned());
+                for col in &sd.removed_columns {
+                    schema_diff.push(SchemaDiffItemDto {
+                        column: col.name.clone(),
+                        change: "removed",
+                        before_type: Some(col.data_type.clone()),
+                        after_type: None,
+                        breaking: true,
+                    });
                 }
-                sample_added.truncate(20);
-                sample_removed.truncate(20);
-                let delta_percent = if base_rows_total > 0 {
-                    Some(((head_rows_total - base_rows_total).abs() as f64 / base_rows_total as f64) * 100.0)
-                } else {
-                    None
-                };
-                let row_diff = Some(RowDiffDto {
-                    base_rows: base_rows_total,
-                    head_rows: head_rows_total,
-                    except_all_count,
-                    delta_percent,
-                    sample_added,
-                    sample_removed,
-                });
-                let guardrail_verdict = ds.guardrails.map(|g| GuardrailVerdictDto {
-                    passed: g.passed,
-                    violations: g.violations.into_iter().map(|v| v.message).collect(),
-                    warnings: ds.gate_failures.clone(),
-                });
-
-                PrDiffSummaryDto {
-                    code_diff,
-                    schema_diff,
-                    row_diff,
-                    guardrail_verdict,
+                for tc in &sd.type_changes {
+                    schema_diff.push(SchemaDiffItemDto {
+                        column: tc.column.clone(),
+                        change: "type_changed",
+                        before_type: Some(tc.from_type.clone()),
+                        after_type: Some(tc.to_type.clone()),
+                        breaking: tc.breaking,
+                    });
                 }
+                for nc in &sd.nullability_tightened {
+                    schema_diff.push(SchemaDiffItemDto {
+                        column: nc.clone(),
+                        change: "nullability_changed",
+                        before_type: Some("nullable".into()),
+                        after_type: Some("required".into()),
+                        breaking: true,
+                    });
+                }
+            }
+            let base_rows_total: i64 = ds.base_rows.values().sum();
+            let head_rows_total: i64 = ds.head_rows.values().sum();
+            let except_all_count: i64 = ds.row_diffs.values().map(|r| r.symmetric_diff_count).sum();
+            let mut sample_added = Vec::new();
+            let mut sample_removed = Vec::new();
+            for r in ds.row_diffs.values() {
+                sample_added.extend(r.added_sample.iter().cloned());
+                sample_removed.extend(r.removed_sample.iter().cloned());
+            }
+            sample_added.truncate(20);
+            sample_removed.truncate(20);
+            let delta_percent = if base_rows_total > 0 {
+                Some(
+                    ((head_rows_total - base_rows_total).abs() as f64 / base_rows_total as f64)
+                        * 100.0,
+                )
+            } else {
+                None
+            };
+            let row_diff = Some(RowDiffDto {
+                base_rows: base_rows_total,
+                head_rows: head_rows_total,
+                except_all_count,
+                delta_percent,
+                sample_added,
+                sample_removed,
             });
+            let guardrail_verdict = ds.guardrails.map(|g| GuardrailVerdictDto {
+                passed: g.passed,
+                violations: g.violations.into_iter().map(|v| v.message).collect(),
+                warnings: ds.gate_failures.clone(),
+            });
+
+            PrDiffSummaryDto {
+                code_diff,
+                schema_diff,
+                row_diff,
+                guardrail_verdict,
+            }
+        });
 
     let blast_map: BTreeMap<String, BlastRadiusReport> =
         serde_json::from_value(pr.blast_radius_json.clone()).unwrap_or_default();
@@ -2031,11 +2321,13 @@ fn map_pr_to_dto(
         for br in blast_map.values() {
             direct.extend(br.direct_dependents.iter().cloned());
             for d in &br.transitive_dependents {
-                trans_map.entry(d.id.clone()).or_insert_with(|| TransitiveDependentDto {
-                    fqn: d.id.clone(),
-                    depth: d.depth,
-                    catalog_id: d.catalog_id.clone(),
-                });
+                trans_map
+                    .entry(d.id.clone())
+                    .or_insert_with(|| TransitiveDependentDto {
+                        fqn: d.id.clone(),
+                        depth: d.depth,
+                        catalog_id: d.catalog_id.clone(),
+                    });
             }
             schemas.extend(br.affected_schemas.iter().cloned());
             catalogs.extend(br.affected_catalogs.iter().cloned());
@@ -2349,21 +2641,57 @@ struct ApproveInput {
 
 async fn approve_pr_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
     body: Option<Json<ApproveInput>>,
 ) -> ApiResult<Json<PullRequestDto>> {
-    let approver = body
-        .and_then(|b| b.0.approver)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "data-eng".to_string());
-    let pr = approve_pr(&state.db, &id, &approver)?;
+    let attempt = user
+        .require(Role::Approver, "pr.approve")
+        .and_then(|_| crate::auth::resolve_approver(&user, body.and_then(|b| b.0.approver)))
+        .and_then(|approver| {
+            approve_pr(&state.db, &id, &approver)
+                .map(|pr| (pr, approver))
+                .map_err(ApiError::from)
+        });
+    let (pr, approver) = attempt.inspect_err(|e| {
+        crate::auth::audit_refusal(
+            &state,
+            &user,
+            "pr.approve",
+            "pull_request",
+            Some(id.clone()),
+            e,
+        )
+    })?;
+    record_audit(
+        &state,
+        &user,
+        "pr.approve",
+        "pull_request",
+        Some(pr.id.clone()),
+        Some(pr.catalog_id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "pr_number": pr.number, "approver": approver, "status": pr.status }),
+    );
     Ok(Json(map_pr_to_dto(pr, None)))
 }
 
 async fn merge_pr_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<PullRequestDto>> {
+    user.require(Role::Approver, "pr.merge").inspect_err(|e| {
+        crate::auth::audit_refusal(
+            &state,
+            &user,
+            "pr.merge",
+            "pull_request",
+            Some(id.clone()),
+            e,
+        )
+    })?;
     let pr_rec = state
         .db
         .get_pull_request(&id)?
@@ -2387,7 +2715,30 @@ async fn merge_pr_handler(
         workflows: &state.workflows,
         polyglot: state.polyglot.clone(),
     };
-    let merged = merge_pr(&cicd_ctx, &id).await?;
+    let merged = merge_pr(&cicd_ctx, &id)
+        .await
+        .map_err(ApiError::from)
+        .inspect_err(|e| {
+            crate::auth::audit_refusal(
+                &state,
+                &user,
+                "pr.merge",
+                "pull_request",
+                Some(id.clone()),
+                e,
+            )
+        })?;
+    record_audit(
+        &state,
+        &user,
+        "pr.merge",
+        "pull_request",
+        Some(merged.id.clone()),
+        Some(merged.catalog_id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "pr_number": merged.number, "branch": merged.branch_name }),
+    );
     Ok(Json(map_pr_to_dto(merged, None)))
 }
 
@@ -2401,9 +2752,11 @@ struct ClosePrInput {
 
 async fn close_pr_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
     body: Option<Json<ClosePrInput>>,
 ) -> ApiResult<Json<PullRequestDto>> {
+    user.require(Role::Engineer, "pr.close")?;
     let pr_rec = state
         .db
         .get_pull_request(&id)?
@@ -2441,6 +2794,17 @@ async fn close_pr_handler(
         }
         state.db.upsert_pull_request(&closed)?;
     }
+    record_audit(
+        &state,
+        &user,
+        if reject { "pr.reject" } else { "pr.close" },
+        "pull_request",
+        Some(closed.id.clone()),
+        Some(closed.catalog_id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "pr_number": closed.number, "status": closed.status }),
+    );
     Ok(Json(map_pr_to_dto(closed, None)))
 }
 
@@ -2655,71 +3019,72 @@ async fn trigger_workflow_handler(
                 .clone()
                 .unwrap_or_else(|| format!("{job_id}: {}", step_def.uses));
 
-            let (status, exit_code, log_text, output_json) =
-                if let Some(rest_path) = step_def.uses.trim().strip_prefix("plugin/") {
-                    match rest_path.split_once('/') {
-                        Some((plugin_id, action)) => {
-                            let mut context = BTreeMap::new();
-                            context.insert("catalog_id".into(), cat_id.clone());
-                            match state
-                                .plugins
-                                .execute_action(PluginActionRequest {
-                                    plugin_id: plugin_id.to_string(),
-                                    action: action.to_string(),
-                                    inputs: step_def.with_params.clone(),
-                                    context,
-                                })
-                                .await
-                            {
-                                Ok(resp) => {
-                                    let ok = resp.status == "passed";
-                                    if !ok && !step_def.continue_on_error {
-                                        any_failed = true;
-                                    }
-                                    (
-                                        if ok { "PASSED" } else { "FAILED" }.to_string(),
-                                        if ok { 0 } else { 1 },
-                                        redact_secrets(&resp.logs.join("\n")),
-                                        serde_json::to_value(&resp).unwrap_or_default(),
-                                    )
+            let (status, exit_code, log_text, output_json) = if let Some(rest_path) =
+                step_def.uses.trim().strip_prefix("plugin/")
+            {
+                match rest_path.split_once('/') {
+                    Some((plugin_id, action)) => {
+                        let mut context = BTreeMap::new();
+                        context.insert("catalog_id".into(), cat_id.clone());
+                        match state
+                            .plugins
+                            .execute_action(PluginActionRequest {
+                                plugin_id: plugin_id.to_string(),
+                                action: action.to_string(),
+                                inputs: step_def.with_params.clone(),
+                                context,
+                            })
+                            .await
+                        {
+                            Ok(resp) => {
+                                let ok = resp.status == "passed";
+                                if !ok && !step_def.continue_on_error {
+                                    any_failed = true;
                                 }
-                                Err(e) => {
-                                    if !step_def.continue_on_error {
-                                        any_failed = true;
-                                    }
-                                    (
-                                        "FAILED".to_string(),
-                                        1,
-                                        redact_secrets(&e.to_string()),
-                                        serde_json::json!({ "error": redact_secrets(&e.to_string()) }),
-                                    )
+                                (
+                                    if ok { "PASSED" } else { "FAILED" }.to_string(),
+                                    if ok { 0 } else { 1 },
+                                    redact_secrets(&resp.logs.join("\n")),
+                                    serde_json::to_value(&resp).unwrap_or_default(),
+                                )
+                            }
+                            Err(e) => {
+                                if !step_def.continue_on_error {
+                                    any_failed = true;
                                 }
+                                (
+                                    "FAILED".to_string(),
+                                    1,
+                                    redact_secrets(&e.to_string()),
+                                    serde_json::json!({ "error": redact_secrets(&e.to_string()) }),
+                                )
                             }
-                        }
-                        None => {
-                            if !step_def.continue_on_error {
-                                any_failed = true;
-                            }
-                            (
-                                "FAILED".to_string(),
-                                1,
-                                format!("Invalid plugin step {:?}", step_def.uses),
-                                serde_json::json!({}),
-                            )
                         }
                     }
-                } else {
-                    let msg = format!(
-                        "Manual run step '{}' ({}) evaluated against catalog '{}'",
-                        step_name, step_def.uses, cat_id
-                    );
-                    (
-                        "PASSED".to_string(),
-                        0,
-                        msg,
-                        serde_json::json!({ "catalog_id": cat_id, "mode": "manual" }),
-                    )
-                };
+                    None => {
+                        if !step_def.continue_on_error {
+                            any_failed = true;
+                        }
+                        (
+                            "FAILED".to_string(),
+                            1,
+                            format!("Invalid plugin step {:?}", step_def.uses),
+                            serde_json::json!({}),
+                        )
+                    }
+                }
+            } else {
+                let msg = format!(
+                    "Manual run step '{}' ({}) evaluated against catalog '{}'",
+                    step_name, step_def.uses, cat_id
+                );
+                (
+                    "PASSED".to_string(),
+                    0,
+                    msg,
+                    serde_json::json!({ "catalog_id": cat_id, "mode": "manual" }),
+                )
+            };
 
             let step_rec = WorkflowStepRecord {
                 id: step_id,
@@ -2755,9 +3120,7 @@ async fn trigger_workflow_handler(
     Ok(Json(map_workflow_run(run, &wf_names, Some(steps_out))))
 }
 
-async fn list_workflow_runs(
-    State(state): State<AppState>,
-) -> ApiResult<Json<Vec<WorkflowRunDto>>> {
+async fn list_workflow_runs(State(state): State<AppState>) -> ApiResult<Json<Vec<WorkflowRunDto>>> {
     let wf_names = workflow_name_map(&state);
     let runs = state
         .workflows
@@ -2953,14 +3316,22 @@ async fn open_pr_from_git(
         workflows: &state.workflows,
         polyglot: state.polyglot.clone(),
     };
-    let targets_label = req
-        .target
-        .clone()
-        .unwrap_or_else(|| packaged.bundle.manifest().map(|m| m.targets().join(", ")).unwrap_or_default());
+    let targets_label = req.target.clone().unwrap_or_else(|| {
+        packaged
+            .bundle
+            .manifest()
+            .map(|m| m.targets().join(", "))
+            .unwrap_or_default()
+    });
     let title = req
         .title
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("Deploy {} from {}@{}", targets_label, repo.name, req.git_ref));
+        .unwrap_or_else(|| {
+            format!(
+                "Deploy {} from {}@{}",
+                targets_label, repo.name, req.git_ref
+            )
+        });
     let details = open_pr(
         &cicd_ctx,
         OpenPrRequest {
@@ -3107,7 +3478,11 @@ async fn create_integration_handler(
     if input.connector_type == "object_store" {
         if let Some(obj) = cfg.as_object_mut() {
             if !obj.contains_key("uri_prefix") && !obj.contains_key("uri") {
-                if let Some(src) = obj.get("source_uri").and_then(|v| v.as_str()).map(str::to_string) {
+                if let Some(src) = obj
+                    .get("source_uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
                     if let Some((dir_part, file_part)) = src.rsplit_once('/') {
                         if file_part.contains('*') || file_part.contains('?') {
                             obj.insert(
@@ -3345,17 +3720,33 @@ async fn get_asset_health_detail(
 // 10. Guardrails, Hooks, Keys, Alerts, Webhooks, Plugins
 // ---------------------------------------------------------------------------
 
-async fn list_guardrails(
-    State(state): State<AppState>,
-) -> ApiResult<Json<Vec<GuardrailRecord>>> {
+async fn list_guardrails(State(state): State<AppState>) -> ApiResult<Json<Vec<GuardrailRecord>>> {
     Ok(Json(state.db.list_guardrails()?))
 }
 
 async fn update_guardrail(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Json(req): Json<UpsertGuardrailRequest>,
 ) -> ApiResult<Json<GuardrailRecord>> {
-    Ok(Json(upsert_guardrail(&state.db, req)?))
+    user.require(Role::Admin, "guardrail.update")?;
+    let updated = upsert_guardrail(&state.db, req)?;
+    record_audit(
+        &state,
+        &user,
+        "guardrail.update",
+        "guardrail",
+        Some(updated.scope.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "require_approvals": updated.require_approvals,
+            "require_independent_approver": updated.require_independent_approver,
+            "schema_change_policy": updated.schema_change_policy
+        }),
+    );
+    Ok(Json(updated))
 }
 
 #[derive(Deserialize)]
@@ -3374,18 +3765,45 @@ async fn list_hooks(
 
 async fn create_hook(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Json(req): Json<UpsertHookRequest>,
 ) -> ApiResult<Json<HookRecord>> {
-    Ok(Json(state.hooks.upsert_hook(req)?))
+    user.require(Role::Admin, "hook.upsert")?;
+    let hook = state.hooks.upsert_hook(req)?;
+    record_audit(
+        &state,
+        &user,
+        "hook.upsert",
+        "hook",
+        Some(hook.id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "name": hook.name, "point": hook.point }),
+    );
+    Ok(Json(hook))
 }
 
 async fn delete_hook_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Admin, "hook.delete")?;
     if !state.hooks.delete_hook(&id)? {
         return Err(ApiError::not_found(format!("Hook {id:?} not found")));
     }
+    record_audit(
+        &state,
+        &user,
+        "hook.delete",
+        "hook",
+        Some(id),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({}),
+    );
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -3447,12 +3865,22 @@ struct KeyCreateInput {
     public_key_hex: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    algorithm: Option<String>,
+    #[serde(default)]
+    external_key_ref: Option<String>,
+    #[serde(default)]
+    provider_config: Option<serde_json::Value>,
 }
 
 async fn create_or_generate_key(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Json(input): Json<KeyCreateInput>,
 ) -> ApiResult<Json<TrustedKey>> {
+    user.require(Role::Admin, "key.create")?;
     if input.label.trim().is_empty() {
         return Err(ApiError::bad_request("Key label cannot be empty"));
     }
@@ -3467,31 +3895,77 @@ async fn create_or_generate_key(
             let (key, priv_hex) = keyring.generate_key(input.label.trim(), owner)?;
             state.save_private_key(&key.key_id, &priv_hex)?;
             state.db.upsert_trusted_key(&key)?;
+            record_audit(
+                &state,
+                &user,
+                "key.generate",
+                "key",
+                Some(key.key_id.clone()),
+                None,
+                "SUCCESS",
+                200,
+                serde_json::json!({ "label": key.label, "provider": key.provider }),
+            );
             Ok(Json(key))
         }
-        "import" => {
-            let pk_hex = input
-                .public_key_hex
-                .as_deref()
-                .ok_or_else(|| ApiError::bad_request("public_key_hex is required for import"))?;
+        "import" | "register_external" => {
+            let pk_hex = input.public_key_hex.as_deref().ok_or_else(|| {
+                ApiError::bad_request("public_key_hex is required for import/external registration")
+            })?;
             let status = match input.status.as_deref() {
                 Some(s) => KeyStatus::parse(s)?,
                 None => KeyStatus::Active,
             };
-            let key = keyring.import_public_key(pk_hex, input.label.trim(), owner, status)?;
+            let provider = input
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local_ed25519");
+            let algorithm = input
+                .algorithm
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ed25519");
+            let key = keyring.register_key_with_provider(
+                pk_hex,
+                input.label.trim(),
+                owner,
+                status,
+                provider,
+                algorithm,
+                input.external_key_ref.filter(|s| !s.trim().is_empty()),
+                input
+                    .provider_config
+                    .unwrap_or_else(|| serde_json::json!({})),
+            )?;
             state.db.upsert_trusted_key(&key)?;
+            record_audit(
+                &state,
+                &user,
+                "key.import",
+                "key",
+                Some(key.key_id.clone()),
+                None,
+                "SUCCESS",
+                200,
+                serde_json::json!({ "label": key.label, "provider": key.provider, "algorithm": key.algorithm }),
+            );
             Ok(Json(key))
         }
         other => Err(ApiError::bad_request(format!(
-            "Unknown key action {other:?} (expected 'generate' or 'import')"
+            "Unknown key action {other:?} (expected 'generate', 'import', or 'register_external')"
         ))),
     }
 }
 
 async fn rotate_key_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<TrustedKey>> {
+    user.require(Role::Admin, "key.rotate")?;
     let mut keyring = state.keyring()?;
     let existing = keyring
         .get_by_id(&id)
@@ -3503,6 +3977,17 @@ async fn rotate_key_handler(
     state.save_private_key(&new_key.key_id, &priv_hex)?;
     state.db.upsert_trusted_key(&old_key)?;
     state.db.upsert_trusted_key(&new_key)?;
+    record_audit(
+        &state,
+        &user,
+        "key.rotate",
+        "key",
+        Some(new_key.key_id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "old_key_id": old_key.key_id, "new_key_id": new_key.key_id }),
+    );
     Ok(Json(new_key))
 }
 
@@ -3514,16 +3999,29 @@ struct RevokeKeyInput {
 
 async fn revoke_key_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
     body: Option<Json<RevokeKeyInput>>,
 ) -> ApiResult<Json<TrustedKey>> {
+    user.require(Role::Admin, "key.revoke")?;
     let mut keyring = state.keyring()?;
     let reason = body
         .and_then(|b| b.0.reason)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Revoked via API".to_string());
-    let revoked = keyring.revoke_key(&id, reason)?;
+    let revoked = keyring.revoke_key(&id, reason.clone())?;
     state.db.upsert_trusted_key(&revoked)?;
+    record_audit(
+        &state,
+        &user,
+        "key.revoke",
+        "key",
+        Some(revoked.key_id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "reason": reason }),
+    );
     Ok(Json(revoked))
 }
 
@@ -3541,9 +4039,11 @@ struct TrustKeyInput {
 
 async fn trust_key_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
     body: Option<Json<TrustKeyInput>>,
 ) -> ApiResult<Json<TrustedKey>> {
+    user.require(Role::Admin, "key.trust")?;
     let input = body.map(|b| b.0).unwrap_or(TrustKeyInput {
         public_key_hex: None,
         label: None,
@@ -3573,6 +4073,17 @@ async fn trust_key_handler(
 
     let key = keyring.import_public_key(&existing_pk, label, owner, status)?;
     state.db.upsert_trusted_key(&key)?;
+    record_audit(
+        &state,
+        &user,
+        "key.trust",
+        "key",
+        Some(key.key_id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "status": key.status.as_str() }),
+    );
     Ok(Json(key))
 }
 
@@ -3682,7 +4193,10 @@ impl From<iceage_storage::db::WebhookRecord> for WebhookDto {
             id: w.id,
             name: w.name,
             url: w.url,
-            secret: w.secret.filter(|s| !s.is_empty()).map(|_| "***".to_string()),
+            secret: w
+                .secret
+                .filter(|s| !s.is_empty())
+                .map(|_| "***".to_string()),
             events,
             enabled: w.enabled,
             last_status: w.last_status,
@@ -3785,4 +4299,931 @@ async fn execute_plugin_handler(
         })
         .await?;
     Ok(Json(resp))
+}
+
+// ---------------------------------------------------------------------------
+// 11. HA Scheduler Status, Pause & Resume
+// ---------------------------------------------------------------------------
+
+async fn scheduler_status_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let lease = state.db.get_lease(SCHEDULER_LEASE_NAME)?;
+    let now_utc = Utc::now();
+    let lease_active = lease
+        .as_ref()
+        .and_then(|l| chrono::DateTime::parse_from_rfc3339(&l.expires_at).ok())
+        .map(|exp| exp.with_timezone(&Utc) > now_utc)
+        .unwrap_or(false);
+    let scheduler_leader = lease
+        .as_ref()
+        .map(|l| lease_active && l.holder_id == state.scheduler.holder_id)
+        .unwrap_or(false);
+
+    Ok(Json(serde_json::json!({
+        "scheduler_leader": scheduler_leader,
+        "scheduler_holder_id": lease.as_ref().map(|l| l.holder_id.clone()).unwrap_or_else(|| state.scheduler.holder_id.clone()),
+        "local_node_id": state.scheduler.holder_id,
+        "scheduler_fencing_token": lease.as_ref().map(|l| l.fencing_token).unwrap_or(0),
+        "lease_acquired_at": lease.as_ref().map(|l| l.acquired_at.clone()),
+        "lease_expires_at": lease.as_ref().map(|l| l.expires_at.clone()),
+        "paused": state.scheduler.is_paused(),
+        "last_tick_at": state.scheduler.last_tick_at(),
+        "db_backend": state.scheduler.db_backend.backend,
+        "db_ha_ready": state.scheduler.db_backend.ha_ready,
+        "db_notes": state.scheduler.db_backend.notes,
+        "auth_mode": state.auth_config.mode.as_str(),
+    })))
+}
+
+async fn scheduler_pause_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Admin, "scheduler.pause")?;
+    state.scheduler.set_paused(true);
+    record_audit(
+        &state,
+        &user,
+        "scheduler.pause",
+        "scheduler",
+        Some(SCHEDULER_LEASE_NAME.to_string()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "paused": true }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "paused": true })))
+}
+
+async fn scheduler_resume_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Admin, "scheduler.resume")?;
+    state.scheduler.set_paused(false);
+    record_audit(
+        &state,
+        &user,
+        "scheduler.resume",
+        "scheduler",
+        Some(SCHEDULER_LEASE_NAME.to_string()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "paused": false }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "paused": false })))
+}
+
+// ---------------------------------------------------------------------------
+// 12. Enterprise Auth, RBAC Tokens, Role Bindings & Tamper-Evident Audit Log
+// ---------------------------------------------------------------------------
+
+async fn auth_me_handler(user: AuthenticatedUser) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "subject": user.0.subject,
+        "role": user.0.role.as_str(),
+        "auth_method": user.0.auth_method,
+        "token_id": user.0.token_id,
+        "permissions": {
+            "read": user.0.role.can_read(),
+            "write_data": user.0.role.can_write_data(),
+            "approve_or_merge": user.0.role.can_approve_or_merge(),
+            "admin": user.0.role.can_admin(),
+        }
+    })))
+}
+
+async fn auth_config_handler(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "auth_mode": state.auth_config.mode.as_str(),
+        "oidc_configured": state.auth_config.oidc_configured,
+        "oidc_issuer": state.auth_config.oidc_issuer,
+        "oidc_client_id": state.auth_config.oidc_client_id,
+        "github_sso_configured": state.auth_config.github_sso_configured,
+        "bootstrap_admin_token_configured": state.auth_config.bootstrap_admin_token_configured,
+        "db_backend": state.scheduler.db_backend,
+    })))
+}
+
+async fn list_tokens_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<Vec<ApiTokenRecord>>> {
+    user.require(Role::Admin, "token.list")?;
+    Ok(Json(state.db.list_api_tokens()?))
+}
+
+#[derive(Deserialize)]
+struct CreateTokenInput {
+    name: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+async fn create_token_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(input): Json<CreateTokenInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Admin, "token.create")?;
+    if input.name.trim().is_empty() {
+        return Err(ApiError::bad_request("token name cannot be empty"));
+    }
+    let role_str = input.role.as_deref().unwrap_or("engineer");
+    let role = Role::parse(role_str)?;
+    let subject = input
+        .subject
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| input.name.trim().to_string());
+    let (raw_token, token_hash) = generate_pat();
+    let now = Utc::now();
+    let expires_at = input
+        .expires_in_days
+        .filter(|d| *d > 0)
+        .map(|d| (now + chrono::Duration::days(d)).to_rfc3339());
+    let rec = ApiTokenRecord {
+        id: iceage_storage::db::StateDb::new_id(),
+        name: input.name.trim().to_string(),
+        token_hash,
+        subject: subject.clone(),
+        role: role.as_str().to_string(),
+        created_by: user.subject().to_string(),
+        created_at: now.to_rfc3339(),
+        expires_at: expires_at.clone(),
+        revoked_at: None,
+    };
+    state.db.insert_api_token(&rec)?;
+    record_audit(
+        &state,
+        &user,
+        "token.create",
+        "api_token",
+        Some(rec.id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "name": rec.name, "subject": subject, "role": rec.role }),
+    );
+    Ok(Json(serde_json::json!({
+        "id": rec.id,
+        "name": rec.name,
+        "subject": rec.subject,
+        "role": rec.role,
+        "created_by": rec.created_by,
+        "created_at": rec.created_at,
+        "expires_at": rec.expires_at,
+        "token": raw_token,
+    })))
+}
+
+async fn revoke_token_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Admin, "token.revoke")?;
+    if !state.db.revoke_api_token(&id)? {
+        return Err(ApiError::not_found(format!(
+            "API token {id:?} not found or already revoked"
+        )));
+    }
+    record_audit(
+        &state,
+        &user,
+        "token.revoke",
+        "api_token",
+        Some(id),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_role_bindings_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<Vec<RoleBindingRecord>>> {
+    user.require(Role::Viewer, "role_binding.list")?;
+    Ok(Json(state.db.list_role_bindings()?))
+}
+
+#[derive(Deserialize)]
+struct UpsertRoleBindingInput {
+    subject: String,
+    role: String,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+async fn upsert_role_binding_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(input): Json<UpsertRoleBindingInput>,
+) -> ApiResult<Json<RoleBindingRecord>> {
+    user.require(Role::Admin, "role_binding.upsert")?;
+    if input.subject.trim().is_empty() {
+        return Err(ApiError::bad_request("subject cannot be empty"));
+    }
+    let role = Role::parse(&input.role)?;
+    let rec = RoleBindingRecord {
+        id: iceage_storage::db::StateDb::new_id(),
+        subject: input.subject.trim().to_string(),
+        role: role.as_str().to_string(),
+        provider: input
+            .provider
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local".to_string()),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    state.db.upsert_role_binding(&rec)?;
+    record_audit(
+        &state,
+        &user,
+        "role_binding.upsert",
+        "role_binding",
+        Some(rec.id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "subject": rec.subject, "role": rec.role, "provider": rec.provider }),
+    );
+    Ok(Json(rec))
+}
+
+async fn delete_role_binding_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Admin, "role_binding.delete")?;
+    if !state.db.delete_role_binding(&id)? {
+        return Err(ApiError::not_found(format!(
+            "Role binding {id:?} not found"
+        )));
+    }
+    record_audit(
+        &state,
+        &user,
+        "role_binding.delete",
+        "role_binding",
+        Some(id),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({}),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    resource_type: Option<String>,
+}
+
+async fn list_audit_events_handler(
+    State(state): State<AppState>,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Json<Vec<AuditEventRecord>>> {
+    let events = state.db.list_audit_events(
+        q.limit.unwrap_or(100),
+        q.actor.as_deref().filter(|s| !s.trim().is_empty()),
+        q.action.as_deref().filter(|s| !s.trim().is_empty()),
+        q.resource_type.as_deref().filter(|s| !s.trim().is_empty()),
+    )?;
+    Ok(Json(events))
+}
+
+async fn verify_audit_chain_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<AuditChainVerification>> {
+    Ok(Json(state.db.verify_audit_chain()?))
+}
+
+// ---------------------------------------------------------------------------
+// 13. Multi-Branch Drop & Fast-Forward Operations
+// ---------------------------------------------------------------------------
+
+async fn drop_branch_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path((catalog_id, fqn, branch)): Path<(String, String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Approver, "branch.drop")?;
+    validate_identifier(&fqn, true)?;
+    validate_identifier(&branch, false)?;
+    let cat = state.catalog_record(&catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let router = state.router()?;
+    let sail = state.sail_client(&cat)?;
+    let bridge = CatalogBridge {
+        catalog_id: &cat.id,
+        rest: &rest,
+        router: &router,
+        sail: sail.as_ref(),
+    };
+    bridge.drop_branch(&fqn, &branch).await?;
+    record_audit(
+        &state,
+        &user,
+        "branch.drop",
+        "branch",
+        Some(format!("{fqn}@{branch}")),
+        Some(cat.id),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "fqn": fqn, "branch": branch }),
+    );
+    Ok(Json(
+        serde_json::json!({ "ok": true, "fqn": fqn, "dropped_branch": branch }),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct FastForwardInput {
+    /// The `main` snapshot the caller looked at; the move is refused if `main` has changed since.
+    #[serde(default)]
+    expected_main_snapshot: Option<String>,
+}
+
+/// Break-glass move of `main` to a branch head, outside the PR flow. Admin only, and refused
+/// while the branch has an open PR: those must go through the gated, approved merge instead.
+async fn fast_forward_branch_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path((catalog_id, fqn, branch)): Path<(String, String, String)>,
+    body: Option<Json<FastForwardInput>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let refuse = |e: ApiError| {
+        crate::auth::audit_refusal(
+            &state,
+            &user,
+            "branch.fast_forward",
+            "branch",
+            Some(format!("{fqn}@{branch}")),
+            &e,
+        );
+        e
+    };
+    user.require(Role::Admin, "branch.fast_forward")
+        .map_err(refuse)?;
+    validate_identifier(&fqn, true)?;
+    validate_identifier(&branch, false)?;
+    if let Some(pr) = state.db.list_pull_requests()?.into_iter().find(|p| {
+        p.catalog_id == catalog_id
+            && p.branch_name == branch
+            && !matches!(p.status.as_str(), "MERGED" | "CLOSED" | "REJECTED")
+    }) {
+        return Err(refuse(ApiError::from(IceAgeError::Conflict(format!(
+            "branch {branch} belongs to open PR #{} ({}); merge it through the PR so gates and approvals apply",
+            pr.number, pr.status
+        )))));
+    }
+    let expected_main = match body.and_then(|b| b.0.expected_main_snapshot) {
+        Some(s) if !s.trim().is_empty() => Some(s.trim().parse::<i64>().map_err(|_| {
+            ApiError::bad_request(format!("expected_main_snapshot {s:?} is not a snapshot id"))
+        })?),
+        _ => None,
+    };
+    let cat = state.catalog_record(&catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let router = state.router()?;
+    let sail = state.sail_client(&cat)?;
+    let bridge = CatalogBridge {
+        catalog_id: &cat.id,
+        rest: &rest,
+        router: &router,
+        sail: sail.as_ref(),
+    };
+    bridge
+        .fast_forward_branch(&fqn, &branch, expected_main)
+        .await
+        .map_err(|e| refuse(ApiError::from(e)))?;
+    record_audit(
+        &state,
+        &user,
+        "branch.fast_forward",
+        "branch",
+        Some(format!("{fqn}@{branch}")),
+        Some(cat.id),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "fqn": fqn, "branch": branch }),
+    );
+    Ok(Json(
+        serde_json::json!({ "ok": true, "fqn": fqn, "fast_forwarded_branch": branch }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 14. Software-Style LTS & Release Channels
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ChannelsQuery {
+    #[serde(default)]
+    catalog_id: Option<String>,
+    #[serde(default)]
+    logical_asset: Option<String>,
+}
+
+async fn list_channels_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ChannelsQuery>,
+) -> ApiResult<Json<Vec<ChannelView>>> {
+    Ok(Json(state.channels.list_channels(
+        q.catalog_id.as_deref().filter(|s| !s.trim().is_empty()),
+        q.logical_asset.as_deref().filter(|s| !s.trim().is_empty()),
+    )?))
+}
+
+async fn get_channel_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ChannelDetailView>> {
+    Ok(Json(state.channels.get_channel_detail(&id)?))
+}
+
+async fn create_channel_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(req): Json<CreateChannelRequest>,
+) -> ApiResult<Json<ChannelView>> {
+    user.require(Role::Engineer, "channel.create")?;
+    let cat = state.catalog_record(&req.catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let sail = state.sail_client(&cat)?;
+    let created = state
+        .channels
+        .create_channel(&rest, sail.as_ref(), req)
+        .await?;
+    record_audit(
+        &state,
+        &user,
+        "channel.create",
+        "release_channel",
+        Some(created.channel.id.clone()),
+        Some(created.channel.catalog_id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "logical_asset": created.channel.logical_asset,
+            "channel_name": created.channel.channel_name,
+            "tier": created.channel.channel_tier
+        }),
+    );
+    Ok(Json(created))
+}
+
+async fn list_channel_consumers_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<ReleaseChannelConsumerRecord>>> {
+    let detail = state.channels.get_channel_detail(&id)?;
+    Ok(Json(detail.consumers))
+}
+
+async fn add_channel_consumer_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    Json(req): Json<AddConsumerRequest>,
+) -> ApiResult<Json<ReleaseChannelConsumerRecord>> {
+    user.require(Role::Engineer, "channel.consumer.add")?;
+    let c = state.channels.add_consumer(&id, req)?;
+    record_audit(
+        &state,
+        &user,
+        "channel.consumer.add",
+        "channel_consumer",
+        Some(c.id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "channel_id": id, "consumer_name": c.consumer_name, "status": c.migration_status }),
+    );
+    Ok(Json(c))
+}
+
+#[derive(Deserialize)]
+struct UpdateConsumerStatusInput {
+    #[serde(alias = "migration_status")]
+    status: String,
+}
+
+async fn update_channel_consumer_status_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path((id, cid)): Path<(String, String)>,
+    Json(req): Json<UpdateConsumerStatusInput>,
+) -> ApiResult<Json<ReleaseChannelConsumerRecord>> {
+    user.require(Role::Engineer, "channel.consumer.status")?;
+    let updated = state
+        .channels
+        .update_consumer_status(&id, &cid, &req.status)?;
+    record_audit(
+        &state,
+        &user,
+        "channel.consumer.status",
+        "channel_consumer",
+        Some(updated.id.clone()),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({ "channel_id": id, "consumer": updated.consumer_name, "status": updated.migration_status }),
+    );
+    Ok(Json(updated))
+}
+
+async fn channel_heartbeat_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<HeartbeatRequest>,
+) -> ApiResult<Json<ReleaseChannelConsumerRecord>> {
+    Ok(Json(state.channels.record_heartbeat(&id, req)?))
+}
+
+#[derive(Deserialize)]
+struct BackportChannelInput {
+    #[serde(default)]
+    source_channel_id: Option<String>,
+    #[serde(default)]
+    trigger_kind: Option<String>,
+}
+
+async fn channel_backport_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    body: Option<Json<BackportChannelInput>>,
+) -> ApiResult<Json<ChannelBackportRecord>> {
+    user.require(Role::Engineer, "channel.backport")?;
+    let detail = state.channels.get_channel_detail(&id)?;
+    let cat = state.catalog_record(&detail.channel.channel.catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let router = state.router()?;
+    let sail = state.sail_client(&cat)?;
+    let inp = body.map(|b| b.0).unwrap_or(BackportChannelInput {
+        source_channel_id: None,
+        trigger_kind: None,
+    });
+    let bp = state
+        .channels
+        .backport_to_lts(
+            &rest,
+            &router,
+            sail.as_ref(),
+            &detail.channel.channel.id,
+            inp.source_channel_id.as_deref(),
+            inp.trigger_kind.as_deref().unwrap_or("manual"),
+        )
+        .await?;
+    record_audit(
+        &state,
+        &user,
+        "channel.backport",
+        "release_channel",
+        Some(detail.channel.channel.id),
+        Some(cat.id),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "backport_id": bp.id, "status": bp.status }),
+    );
+    Ok(Json(bp))
+}
+
+#[derive(Deserialize)]
+struct PromoteChannelInput {
+    #[serde(default, alias = "channel_tier")]
+    tier: Option<String>,
+    #[serde(default)]
+    schema_version: Option<String>,
+}
+
+async fn channel_promote_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    body: Option<Json<PromoteChannelInput>>,
+) -> ApiResult<Json<ChannelView>> {
+    user.require(Role::Approver, "channel.promote")?;
+    let inp = body.map(|b| b.0).unwrap_or(PromoteChannelInput {
+        tier: None,
+        schema_version: None,
+    });
+    let promoted =
+        state
+            .channels
+            .promote_channel(&id, inp.tier.as_deref(), inp.schema_version.as_deref())?;
+    record_audit(
+        &state,
+        &user,
+        "channel.promote",
+        "release_channel",
+        Some(promoted.channel.id.clone()),
+        Some(promoted.channel.catalog_id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "channel_name": promoted.channel.channel_name, "tier": promoted.channel.channel_tier }),
+    );
+    Ok(Json(promoted))
+}
+
+#[derive(Deserialize)]
+struct RetireChannelInput {
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+async fn channel_retire_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    body: Option<Json<RetireChannelInput>>,
+) -> ApiResult<Json<ChannelView>> {
+    let force = body.and_then(|b| b.0.force).unwrap_or(false);
+    if force {
+        user.require(Role::Admin, "channel.retire.force")?;
+    } else {
+        user.require(Role::Approver, "channel.retire")?;
+    }
+    let detail = state.channels.get_channel_detail(&id)?;
+    let cat = state.catalog_record(&detail.channel.channel.catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let sail = state.sail_client(&cat)?;
+    let retired = state
+        .channels
+        .retire_channel(&rest, sail.as_ref(), &state.alerts, &id, force)
+        .await?;
+    record_audit(
+        &state,
+        &user,
+        "channel.retire",
+        "release_channel",
+        Some(retired.channel.id.clone()),
+        Some(retired.channel.catalog_id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({ "channel_name": retired.channel.channel_name, "force": force }),
+    );
+    Ok(Json(retired))
+}
+
+// ---------------------------------------------------------------------------
+// 15. GitOps Full Deployment Export / Plan / Import
+// ---------------------------------------------------------------------------
+
+async fn collect_catalog_manifests_and_refs(
+    state: &AppState,
+) -> (
+    BTreeMap<String, serde_json::Value>,
+    BTreeMap<String, serde_json::Value>,
+) {
+    let mut manifests = BTreeMap::new();
+    let mut refs = BTreeMap::new();
+    let Ok(router) = state.router() else {
+        return (manifests, refs);
+    };
+    let Ok(cats) = state.db.list_catalogs() else {
+        return (manifests, refs);
+    };
+    for cat in cats {
+        let rest = state.rest_client(&cat);
+        let Ok(nss) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), rest.list_namespaces())
+                .await
+                .unwrap_or_else(|_| Err(IceAgeError::Http("timeout".into())))
+        else {
+            continue;
+        };
+        for ns_parts in nss {
+            let ns = ns_parts.join(".");
+            for ident in rest.list_tables(&ns).await.unwrap_or_default() {
+                let fqn = ident.fqn();
+                if let Ok(loaded) = rest.load_table_fqn(&fqn).await {
+                    let key = format!("{}/{}", cat.id, fqn);
+                    refs.insert(
+                        key.clone(),
+                        serde_json::to_value(&loaded.metadata.refs).unwrap_or_default(),
+                    );
+                    if let Ok(Ok(code)) = find_code(&router, &loaded.metadata, None).await {
+                        if let Ok(bundle) = Bundle::unpack(&code.payload) {
+                            if let Ok(mv) = bundle.manifest_value() {
+                                manifests.insert(key, mv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (manifests, refs)
+}
+
+async fn gitops_bundle_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<iceage_ops::gitops::GitOpsBundle>> {
+    user.require(Role::Viewer, "gitops.bundle")?;
+    let (manifests, refs) = collect_catalog_manifests_and_refs(&state).await;
+    let bundle = export_deployment_snapshot(&state.db, &manifests, &refs)?;
+    Ok(Json(bundle))
+}
+
+#[derive(Deserialize)]
+struct GitOpsExportInput {
+    repo_id: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    subpath: Option<String>,
+    #[serde(default)]
+    commit_message: Option<String>,
+    #[serde(default)]
+    push: Option<bool>,
+}
+
+async fn gitops_export_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(req): Json<GitOpsExportInput>,
+) -> ApiResult<Json<iceage_ops::gitops::GitOpsExportResult>> {
+    user.require(Role::Engineer, "gitops.export")?;
+    let repo = state
+        .db
+        .list_git_repos()?
+        .into_iter()
+        .find(|r| r.id == req.repo_id || r.name == req.repo_id)
+        .ok_or_else(|| ApiError::not_found(format!("Git repo {:?} not found", req.repo_id)))?;
+    let repo_path = sync_repo(&repo, &state.repos_dir()).await?;
+    let branch = req
+        .branch
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("iceage-gitops-{}", Utc::now().format("%Y%m%d")));
+    let msg = req
+        .commit_message
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "chore(iceage): export full deployment snapshot".to_string());
+    let (manifests, refs) = collect_catalog_manifests_and_refs(&state).await;
+    let result = export_to_git_branch_at(
+        &state.db,
+        &repo_path,
+        &branch,
+        req.subpath.as_deref(),
+        &msg,
+        req.push.unwrap_or(false),
+        &manifests,
+        &refs,
+    )
+    .await?;
+    record_audit(
+        &state,
+        &user,
+        "gitops.export",
+        "git_repo",
+        Some(repo.id),
+        None,
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "branch": result.branch,
+            "commit_sha": result.commit_sha,
+            "files_written": result.files_written
+        }),
+    );
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+struct GitOpsImportInput {
+    #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(default, alias = "branch")]
+    git_ref: Option<String>,
+    #[serde(default)]
+    subpath: Option<String>,
+    #[serde(default)]
+    files: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    env_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+async fn resolve_gitops_input_files(
+    state: &AppState,
+    req: &GitOpsImportInput,
+) -> ApiResult<BTreeMap<String, String>> {
+    if let Some(ref f) = req.files {
+        if !f.is_empty() {
+            return Ok(f.clone());
+        }
+    }
+    let repo_id = req.repo_id.as_deref().ok_or_else(|| {
+        ApiError::bad_request("provide either 'files' map or 'repo_id' + 'git_ref'")
+    })?;
+    let git_ref = req.git_ref.as_deref().unwrap_or("main");
+    let repo = state
+        .db
+        .list_git_repos()?
+        .into_iter()
+        .find(|r| r.id == repo_id || r.name == repo_id)
+        .ok_or_else(|| ApiError::not_found(format!("Git repo {repo_id:?} not found")))?;
+    let repo_path = sync_repo(&repo, &state.repos_dir()).await?;
+    let files = load_bundle_from_git_branch(&repo_path, git_ref, req.subpath.as_deref()).await?;
+    Ok(files)
+}
+
+async fn gitops_plan_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(req): Json<GitOpsImportInput>,
+) -> ApiResult<Json<iceage_ops::gitops::GitOpsPlan>> {
+    user.require(Role::Viewer, "gitops.plan")?;
+    let files = resolve_gitops_input_files(&state, &req).await?;
+    let plan = plan_gitops_import(&state.db, &files, &req.env_overrides)?;
+    Ok(Json(plan))
+}
+
+async fn gitops_import_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(req): Json<GitOpsImportInput>,
+) -> ApiResult<Json<iceage_ops::gitops::GitOpsImportResult>> {
+    user.require(Role::Admin, "gitops.import")?;
+    let files = resolve_gitops_input_files(&state, &req).await?;
+    let dry_run = req.dry_run.unwrap_or(false);
+    let result = apply_gitops_import(&state.db, &files, &req.env_overrides, dry_run)?;
+    if !dry_run {
+        record_audit(
+            &state,
+            &user,
+            "gitops.import",
+            "gitops",
+            req.repo_id.clone().or(req.git_ref.clone()),
+            None,
+            "SUCCESS",
+            200,
+            serde_json::json!({
+                "created": result.plan.summary.create,
+                "updated": result.plan.summary.update,
+                "unchanged": result.plan.summary.unchanged,
+            }),
+        );
+    }
+    Ok(Json(result))
+}
+
+// ---------------------------------------------------------------------------
+// 16. 1-Command Multi-Branch Enterprise Demo Seeder
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SeedDemoInput {
+    #[serde(default)]
+    catalog_id: Option<String>,
+}
+
+async fn seed_multibranch_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    body: Option<Json<SeedDemoInput>>,
+) -> ApiResult<Json<SeedMultibranchResponse>> {
+    user.require(Role::Engineer, "demo.seed_multibranch")?;
+    let cat_id = body
+        .and_then(|b| b.0.catalog_id)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "site-a".to_string());
+    let res = seed_multibranch_demo(&state, &cat_id).await?;
+    record_audit(
+        &state,
+        &user,
+        "demo.seed_multibranch",
+        "catalog",
+        Some(cat_id.clone()),
+        Some(cat_id),
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "target_table": res.target_table,
+            "branches": res.branches,
+            "channels": res.channels,
+            "prs_count": res.prs.len(),
+        }),
+    );
+    Ok(Json(res))
 }

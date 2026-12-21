@@ -61,19 +61,19 @@ export const AssetHealthTab: React.FC<AssetHealthTabProps> = ({
           </div>
         </div>
         <div className="stat-card">
-          <div className="stat-label">Healthy Assets (80+)</div>
+          <div className="stat-label">Healthy (score ≥ 70)</div>
           <div className="stat-value" style={{ color: 'var(--accent-green)' }}>
             {healthSummary?.healthy_count ?? 0}
           </div>
         </div>
         <div className="stat-card">
-          <div className="stat-label">Warnings (55–79)</div>
+          <div className="stat-label">Warning (40–69)</div>
           <div className="stat-value" style={{ color: 'var(--accent-yellow)' }}>
             {healthSummary?.warning_count ?? 0}
           </div>
         </div>
         <div className="stat-card">
-          <div className="stat-label">Critical (&lt;55)</div>
+          <div className="stat-label">Critical (&lt; 40)</div>
           <div className="stat-value" style={{ color: 'var(--accent-red)' }}>
             {healthSummary?.critical_count ?? 0}
           </div>
@@ -85,7 +85,13 @@ export const AssetHealthTab: React.FC<AssetHealthTabProps> = ({
         <div className="panel-header">
           <div className="flex-row">
             <HeartPulse size={16} />
-            <span>Asset Health Scorecard ({assets.length})</span>
+            <span>
+              Asset Health Scorecard (
+              {filterKind === 'ALL'
+                ? (healthSummary?.total_assets ?? assets.length)
+                : `${assets.length} of ${healthSummary?.total_assets ?? 0}`}
+              )
+            </span>
           </div>
           <div className="flex-row">
             <select

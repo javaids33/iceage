@@ -224,9 +224,9 @@ impl WorkflowEngine {
                 .map(|w| w.id.clone())
                 .unwrap_or_else(StateDb::new_id),
             name: def.name,
-            source_path: source_path.map(str::to_string).or_else(|| {
-                existing.and_then(|w| w.source_path)
-            }),
+            source_path: source_path
+                .map(str::to_string)
+                .or_else(|| existing.and_then(|w| w.source_path)),
             definition_yaml: yaml_str.to_string(),
             triggers_json,
             enabled,
@@ -290,9 +290,9 @@ impl WorkflowEngine {
         trigger_ref: Option<&str>,
         ctx: &mut WorkflowBundleContext<'_>,
     ) -> Result<(WorkflowRunWithSteps, WorkflowEvalArtifacts)> {
-        let wf = self
-            .get_workflow(workflow_id_or_name)?
-            .ok_or_else(|| IceAgeError::NotFound(format!("workflow {workflow_id_or_name} not found")))?;
+        let wf = self.get_workflow(workflow_id_or_name)?.ok_or_else(|| {
+            IceAgeError::NotFound(format!("workflow {workflow_id_or_name} not found"))
+        })?;
         let def = WorkflowDefinition::parse_yaml(&wf.definition_yaml)?;
         self.execute_workflow(&wf, &def, trigger_type, trigger_ref, ctx)
             .await
@@ -340,20 +340,15 @@ impl WorkflowEngine {
                 let step_start = Instant::now();
                 let step_started_at = Utc::now().to_rfc3339();
 
-                let outcome = self
-                    .execute_step(step_def, ctx, &mut artifacts)
-                    .await;
+                let outcome = self.execute_step(step_def, ctx, &mut artifacts).await;
 
                 let duration_ms = step_start.elapsed().as_millis() as i64;
                 let step_finished_at = Utc::now().to_rfc3339();
 
                 let (status, exit_code, log_text, output_json) = match outcome {
-                    Ok((logs, out_val)) => (
-                        "PASSED".to_string(),
-                        0i64,
-                        redact_secrets(&logs),
-                        out_val,
-                    ),
+                    Ok((logs, out_val)) => {
+                        ("PASSED".to_string(), 0i64, redact_secrets(&logs), out_val)
+                    }
                     Err(e) => {
                         if !step_def.continue_on_error {
                             any_failed = true;
@@ -398,7 +393,13 @@ impl WorkflowEngine {
         });
         self.db.upsert_workflow_run(&run)?;
 
-        Ok((WorkflowRunWithSteps { run, steps: steps_out }, artifacts))
+        Ok((
+            WorkflowRunWithSteps {
+                run,
+                steps: steps_out,
+            },
+            artifacts,
+        ))
     }
 
     async fn execute_step(
@@ -476,14 +477,9 @@ impl WorkflowEngine {
                     fuel: None,
                     fail_on_gate: false,
                 };
-                let res = execute_bundle_on_branch(
-                    &exec_ctx,
-                    ctx.payload,
-                    ctx.signed_props,
-                    None,
-                    &opts,
-                )
-                .await?;
+                let res =
+                    execute_bundle_on_branch(&exec_ctx, ctx.payload, ctx.signed_props, None, &opts)
+                        .await?;
                 let log = format!(
                     "Built {} output(s) on branch '{}' (run_id={})",
                     res.outputs.len(),
@@ -603,7 +599,9 @@ impl WorkflowEngine {
                         head_rows: head_r,
                     });
                     if let Some(lin) = ctx.lineage {
-                        artifacts.blast_radius.insert(t.clone(), lin.blast_radius(t));
+                        artifacts
+                            .blast_radius
+                            .insert(t.clone(), lin.blast_radius(t));
                     }
                 }
 
@@ -633,30 +631,46 @@ impl WorkflowEngine {
                         signature_error: artifacts.signature_error.clone(),
                         gates_passed,
                         gate_failures,
-                        git_provenance: artifacts
-                            .git_provenance
-                            .clone()
-                            .or(manifest.git.clone()),
+                        git_provenance: artifacts.git_provenance.clone().or(manifest.git.clone()),
                         branch_created_at: ctx.branch_created_at,
                         now: Utc::now(),
                         approvals: ctx.approvals.clone(),
                         schema_change_approved: !ctx.approvals.is_empty(),
+                        author: None,
                     },
                 )?;
 
-                let passed = report.passed;
-                let violations = report.violations.clone();
+                // CI runs when the PR opens, before anyone can have reviewed it. Missing approvals
+                // are a pending review, not a failed check: report them, but only fail the step on
+                // violations a review cannot fix. Merge re-evaluates every rule, approvals included.
+                let (awaiting_review, blocking): (Vec<_>, Vec<_>) = report
+                    .violations
+                    .iter()
+                    .cloned()
+                    .partition(crate::guardrails::is_review_pending);
                 let out = serde_json::json!({
                     "guardrails": report,
+                    "awaiting_review": awaiting_review.iter().map(|v| v.message.clone()).collect::<Vec<_>>(),
                     "blast_radius": artifacts.blast_radius,
                 });
                 artifacts.guardrail_report = Some(report);
 
-                if passed {
+                if blocking.is_empty() && awaiting_review.is_empty() {
                     Ok(("All guardrails passed".into(), out))
+                } else if blocking.is_empty() {
+                    Ok((
+                        format!(
+                            "Guardrails passed; awaiting review: {}",
+                            awaiting_review
+                                .iter()
+                                .map(|v| v.message.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ),
+                        out,
+                    ))
                 } else {
-                    let msgs: Vec<String> =
-                        violations.into_iter().map(|v| v.message).collect();
+                    let msgs: Vec<String> = blocking.into_iter().map(|v| v.message).collect();
                     Err(IceAgeError::GuardrailBlocked(msgs))
                 }
             }
@@ -709,10 +723,10 @@ impl WorkflowEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
+    use async_trait::async_trait;
     use iceage_core::keyring::{sign_bundle, signing_key_from_hex};
     use iceage_core::plugin::{PluginActionResponse, PluginCheckResult, PluginInfo};
     use iceage_storage::iceberg::write_arrow_snapshot;
@@ -784,18 +798,34 @@ jobs:
         let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
 
         // Seed base input & target tables
-        let in_schema = Arc::new(ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let in_batch = RecordBatch::try_new(
-            in_schema,
-            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        let in_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let in_batch =
+            RecordBatch::try_new(in_schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))])
+                .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.events",
+            Some("main"),
+            &[in_batch.clone()],
+            BTreeMap::new(),
         )
+        .await
         .unwrap();
-        write_arrow_snapshot(&rest, &router, "raw.events", Some("main"), &[in_batch.clone()], BTreeMap::new())
-            .await
-            .unwrap();
-        let base_snap = write_arrow_snapshot(&rest, &router, "mart.out", Some("main"), &[in_batch], BTreeMap::new())
-            .await
-            .unwrap();
+        let base_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.out",
+            Some("main"),
+            &[in_batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let mut files = BTreeMap::new();
         files.insert(
@@ -809,7 +839,8 @@ with open(os.path.join(os.environ["IN_DIR"], "e.jsonl")) as f:
     for line in f:
         row = json.loads(line)
         sys.stdout.write(json.dumps({"id": row["id"] * 10}) + "\n")
-"#.to_vec(),
+"#
+            .to_vec(),
         );
         let bundle = Bundle::new(files).unwrap();
         let mut kr = Keyring::default();
@@ -881,18 +912,33 @@ jobs:
         let mem = Arc::new(InMemory::new());
         let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
 
-        let in_schema = Arc::new(ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let in_batch = RecordBatch::try_new(
-            in_schema,
-            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        let in_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let in_batch =
+            RecordBatch::try_new(in_schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.events",
+            Some("main"),
+            &[in_batch.clone()],
+            BTreeMap::new(),
         )
+        .await
         .unwrap();
-        write_arrow_snapshot(&rest, &router, "raw.events", Some("main"), &[in_batch.clone()], BTreeMap::new())
-            .await
-            .unwrap();
-        let base_snap = write_arrow_snapshot(&rest, &router, "mart.out", Some("main"), &[in_batch], BTreeMap::new())
-            .await
-            .unwrap();
+        let base_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.out",
+            Some("main"),
+            &[in_batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let mut files = BTreeMap::new();
         files.insert(
@@ -906,7 +952,8 @@ with open(os.path.join(os.environ["IN_DIR"], "e.jsonl")) as f:
     for line in f:
         row = json.loads(line)
         sys.stdout.write(json.dumps({"id": row["id"] * 10}) + "\n")
-"#.to_vec(),
+"#
+            .to_vec(),
         );
         let bundle = Bundle::new(files).unwrap();
         let mut kr = Keyring::default();

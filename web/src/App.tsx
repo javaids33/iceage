@@ -1,7 +1,33 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { api } from './api/client';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Bell,
+  Code2,
+  FolderGit2,
+  Gauge,
+  GitBranch,
+  GitCommitHorizontal,
+  GitFork,
+  GitPullRequest,
+  HeartPulse,
+  Moon,
+  PlayCircle,
+  Puzzle,
+  Radio,
+  RefreshCw,
+  Settings,
+  Sparkles,
+  Table2,
+  UserCog,
+  Webhook,
+} from 'lucide-react';
+import { api, describeApiError } from './api/client';
 import type {
   AlertItem,
+  AuditChainVerification,
+  AuthMe,
+  ReleaseChannel,
+  SchedulerStatus,
+  SeedMultibranchResponse,
   AssetHealthSummary,
   CatalogConfig,
   DataIntegration,
@@ -22,10 +48,14 @@ import type {
   WorkflowDef,
   WorkflowRun,
 } from './api/types';
-import { Header, type NavTabId } from './components/Header';
+import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import { Header, type NavTabId, type NavTarget } from './components/Header';
 import { ToastContainer, type ToastMessage } from './components/ToastContainer';
 import { ActionsTab } from './pages/ActionsTab';
 import { AssetHealthTab } from './pages/AssetHealthTab';
+import { BranchTopologyTab } from './pages/BranchTopologyTab';
+import { MissionControlTab } from './pages/MissionControlTab';
+import { ReleaseChannelsTab } from './pages/ReleaseChannelsTab';
 import { CodeTablesTab } from './pages/CodeTablesTab';
 import { CommitsTab } from './pages/CommitsTab';
 import { IntegrationsTab } from './pages/IntegrationsTab';
@@ -34,15 +64,42 @@ import { PluginsTab } from './pages/PluginsTab';
 import { PullRequestsTab } from './pages/PullRequestsTab';
 import { SettingsTab, type SettingsSubTab } from './pages/SettingsTab';
 import { errorMessage } from './utils/format';
+import { buildHumanQueue } from './utils/humanQueue';
+
+const TAB_IDS: NavTabId[] = [
+  'mission',
+  'code',
+  'commits',
+  'branches',
+  'prs',
+  'actions',
+  'channels',
+  'integrations',
+  'health',
+  'lineage',
+  'plugins',
+  'settings',
+];
+
+function initialTab(): NavTabId {
+  const h = window.location.hash.replace(/^#\/?/, '') as NavTabId;
+  return TAB_IDS.includes(h) ? h : 'mission';
+}
 
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [activeTab, setActiveTab] = useState<NavTabId>('code');
+  const [activeTab, setActiveTabState] = useState<NavTabId>(initialTab);
+  const setActiveTab = useCallback((tab: NavTabId) => {
+    setActiveTabState(tab);
+    if (window.location.hash !== `#/${tab}`) window.history.replaceState(null, '', `#/${tab}`);
+  }, []);
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('guardrails');
 
   const [healthz, setHealthz] = useState<HealthzResponse | null>(null);
   const [catalogs, setCatalogs] = useState<CatalogConfig[]>([]);
   const [activeCatalogId, setActiveCatalogId] = useState<string>('site-a');
+  const activeCatalogIdRef = React.useRef(activeCatalogId);
+  activeCatalogIdRef.current = activeCatalogId;
   const [storageRoutes, setStorageRoutes] = useState<StorageRoute[]>([]);
 
   const [namespaces, setNamespaces] = useState<TreeNamespace[]>([]);
@@ -67,6 +124,19 @@ export const App: React.FC = () => {
   const [webhooks, setWebhooks] = useState<WebhookConfig[]>([]);
   const [plugins, setPlugins] = useState<PluginItem[]>([]);
 
+  const [channels, setChannels] = useState<ReleaseChannel[]>([]);
+  const [channelsError, setChannelsError] = useState<unknown>(null);
+  const [channelsLoading, setChannelsLoading] = useState(false);
+  const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
+  const [schedulerError, setSchedulerError] = useState<unknown>(null);
+  const [auditVerify, setAuditVerify] = useState<AuditChainVerification | null>(null);
+  const [me, setMe] = useState<AuthMe | null>(null);
+  const [seeding, setSeeding] = useState(false);
+  const [seedResult, setSeedResult] = useState<SeedMultibranchResponse | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [focusPrId, setFocusPrId] = useState<string | null>(null);
+  const [focusChannelId, setFocusChannelId] = useState<string | null>(null);
+
   const [backendBanner, setBackendBanner] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -85,7 +155,34 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  const loadEnterpriseData = useCallback(async () => {
+    setChannelsLoading(true);
+    const [ch, sch, av, who] = await Promise.allSettled([
+      api.listChannels(),
+      api.schedulerStatus(),
+      api.verifyAuditChain(),
+      api.authMe(),
+    ]);
+    if (ch.status === 'fulfilled') {
+      setChannels(ch.value);
+      setChannelsError(null);
+    } else {
+      setChannelsError(ch.reason);
+    }
+    setChannelsLoading(false);
+    if (sch.status === 'fulfilled') {
+      setScheduler(sch.value);
+      setSchedulerError(null);
+    } else {
+      setSchedulerError(sch.reason);
+    }
+    if (av.status === 'fulfilled') setAuditVerify(av.value);
+    if (who.status === 'fulfilled') setMe(who.value);
+    else setMe(null);
+  }, []);
+
   const loadGlobalData = useCallback(async () => {
+    void loadEnterpriseData();
     const results = await Promise.allSettled([
       api.healthz(),
       api.listCatalogs(),
@@ -95,7 +192,7 @@ export const App: React.FC = () => {
       api.listWorkflowRuns(),
       api.listGitRepos(),
       api.listIntegrations(),
-      api.getAssetHealth(),
+      api.getAssetHealth(activeCatalogIdRef.current || undefined),
       api.listMigrations(),
       api.listGuardrails(),
       api.listHooks(),
@@ -161,7 +258,7 @@ export const App: React.FC = () => {
     if (wh) setWebhooks(wh);
     const pl = val<PluginItem[]>(16);
     if (pl) setPlugins(pl);
-  }, []);
+  }, [loadEnterpriseData]);
 
   const loadCatalogTree = useCallback(async (catId: string) => {
     if (!catId) return;
@@ -212,7 +309,220 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void loadCatalogTree(activeCatalogId);
+    // Keep asset-health scoped to the active catalog so header pill and tab agree.
+    api
+      .getAssetHealth(activeCatalogId)
+      .then(setAssetHealth)
+      .catch(() => undefined);
   }, [activeCatalogId, loadCatalogTree]);
+
+  // Ctrl/Cmd+K command palette
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setActiveTabState(initialTab());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  const navigate = useCallback(
+    (t: NavTarget) => {
+      if (t.settingsSubTab) setSettingsSubTab(t.settingsSubTab);
+      if (t.prId) setFocusPrId(t.prId);
+      if (t.channelId) setFocusChannelId(t.channelId);
+      if (t.fqn) setSelectedFqn(t.fqn);
+      setActiveTab(t.tab);
+      window.scrollTo({ top: 0 });
+    },
+    [setActiveTab]
+  );
+
+  const seedDemo = useCallback(async () => {
+    setSeeding(true);
+    try {
+      const res = await api.seedMultibranchDemo(activeCatalogIdRef.current || undefined);
+      setSeedResult(res);
+      notify(
+        'ok',
+        'Multi-branch demo seeded',
+        `${res.target_table}: ${res.branches.length} refs · ${res.channels.length} channels · ${res.prs.length} PRs`
+      );
+      if (res.catalog_id && res.catalog_id !== activeCatalogIdRef.current) setActiveCatalogId(res.catalog_id);
+      await Promise.all([loadGlobalData(), loadCatalogTree(res.catalog_id || activeCatalogIdRef.current)]);
+      setSelectedFqn(res.target_table);
+    } catch (err) {
+      notify('error', 'Demo seed failed', describeApiError(err));
+    } finally {
+      setSeeding(false);
+    }
+  }, [loadCatalogTree, loadGlobalData, notify]);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([loadGlobalData(), loadCatalogTree(activeCatalogIdRef.current)]);
+    if (selectedFqn) await loadTableDetail(activeCatalogIdRef.current, selectedFqn);
+  }, [loadGlobalData, loadCatalogTree, loadTableDetail, selectedFqn]);
+
+  const humanQueue = useMemo(
+    () =>
+      buildHumanQueue({
+        catalogId: activeCatalogId,
+        prs,
+        channels,
+        alerts,
+        workflowRuns,
+        scheduler,
+        auditVerify,
+        me,
+      }),
+    [activeCatalogId, prs, channels, alerts, workflowRuns, scheduler, auditVerify, me]
+  );
+
+  const ltsReaderCount = channels
+    .filter((c) => c.channel_tier === 'LTS' || c.channel_tier === 'DEPRECATED')
+    .reduce((s, c) => s + c.consumers_on_lts + c.consumers_dual_reading, 0);
+
+  const paletteCommands: PaletteCommand[] = useMemo(() => {
+    const go = (tab: NavTabId, label: string, icon: React.ReactNode, keywords?: string): PaletteCommand => ({
+      id: `go-${tab}`,
+      label,
+      group: 'Go to',
+      icon,
+      keywords,
+      run: () => navigate({ tab }),
+    });
+    const cmds: PaletteCommand[] = [
+      go('mission', 'Mission Control', <Gauge size={14} />, 'home overview dashboard kpi queue'),
+      go('code', 'Code & Tables', <Code2 size={14} />, 'explorer checkin'),
+      go('commits', 'Commits (snapshot DAG)', <GitCommitHorizontal size={14} />, 'revert snapshot'),
+      go('branches', 'Branch Topology', <GitBranch size={14} />, 'refs tags lanes merge fast-forward'),
+      go('prs', 'Pull Requests', <GitPullRequest size={14} />, 'approve merge review'),
+      go('actions', 'Workflows / Actions', <PlayCircle size={14} />, 'ci runs'),
+      go('channels', 'Release Channels (LTS)', <Radio size={14} />, 'lts sunset consumers backport'),
+      go('integrations', 'Integrations', <Webhook size={14} />, 'ingest connectors'),
+      go('health', 'Asset Health', <HeartPulse size={14} />, 'score freshness quality'),
+      go('lineage', 'Lineage & Migrations', <GitFork size={14} />, 'blast radius'),
+      go('plugins', 'Plugins', <Puzzle size={14} />),
+      {
+        id: 'go-access',
+        label: 'Access & Audit (RBAC, tokens, audit log)',
+        group: 'Go to',
+        icon: <UserCog size={14} />,
+        keywords: 'rbac roles tokens audit hash chain',
+        run: () => navigate({ tab: 'settings', settingsSubTab: 'access' }),
+      },
+      {
+        id: 'go-gitops',
+        label: 'GitOps export / import',
+        group: 'Go to',
+        icon: <FolderGit2 size={14} />,
+        keywords: 'git branch deploy bundle export import plan',
+        run: () => navigate({ tab: 'settings', settingsSubTab: 'gitops' }),
+      },
+      {
+        id: 'go-alerts',
+        label: 'Alerts & Webhooks',
+        group: 'Go to',
+        icon: <Bell size={14} />,
+        run: () => navigate({ tab: 'settings', settingsSubTab: 'alerts' }),
+      },
+      {
+        id: 'go-settings',
+        label: 'Settings (guardrails, hooks, keys, repos, storage)',
+        group: 'Go to',
+        icon: <Settings size={14} />,
+        run: () => navigate({ tab: 'settings', settingsSubTab: 'guardrails' }),
+      },
+      {
+        id: 'act-seed',
+        label: 'Seed multi-branch demo',
+        group: 'Action',
+        icon: <Sparkles size={14} />,
+        keywords: 'demo example lts feature hotfix',
+        run: seedDemo,
+      },
+      {
+        id: 'act-refresh',
+        label: 'Refresh all data',
+        group: 'Action',
+        icon: <RefreshCw size={14} />,
+        run: refreshAll,
+      },
+      {
+        id: 'act-health',
+        label: 'Evaluate asset health now',
+        group: 'Action',
+        icon: <HeartPulse size={14} />,
+        run: async () => {
+          try {
+            const r = await api.evaluateAssetHealth(activeCatalogIdRef.current);
+            setAssetHealth(r);
+            notify('ok', 'Asset health evaluated', `${r.overall_score}/100 across ${r.total_assets} assets`);
+          } catch (err) {
+            notify('error', 'Evaluation failed', describeApiError(err));
+          }
+        },
+      },
+      {
+        id: 'act-theme',
+        label: 'Toggle light / dark theme',
+        group: 'Action',
+        icon: <Moon size={14} />,
+        run: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
+      },
+    ];
+    for (const item of humanQueue.slice(0, 8)) {
+      cmds.push({
+        id: `q-${item.key}`,
+        label: item.title,
+        group: 'Needs a human',
+        icon: <Gauge size={14} />,
+        run: () => navigate(item.target),
+      });
+    }
+    for (const ns of namespaces) {
+      for (const a of ns.assets) {
+        cmds.push({
+          id: `tbl-${a.fqn}`,
+          label: a.fqn,
+          group: 'Table',
+          hint: (a.branches?.length ?? 0) > 1 ? `${a.branches?.length} refs` : undefined,
+          icon: <Table2 size={14} />,
+          keywords: 'table open',
+          run: () => navigate({ tab: (a.branches?.length ?? 0) > 1 ? 'branches' : 'code', fqn: a.fqn }),
+        });
+      }
+    }
+    for (const c of channels) {
+      cmds.push({
+        id: `ch-${c.id}`,
+        label: `${c.logical_asset}:${c.channel_name}`,
+        group: 'Channel',
+        hint: c.channel_tier,
+        icon: <Radio size={14} />,
+        run: () => navigate({ tab: 'channels', channelId: c.id }),
+      });
+    }
+    for (const p of prs.filter((x) => ['OPEN', 'CHECKS_RUNNING', 'READY', 'BLOCKED'].includes(x.status))) {
+      cmds.push({
+        id: `pr-${p.id}`,
+        label: `PR #${p.number} ${p.title}`,
+        group: 'Pull request',
+        hint: p.status,
+        icon: <GitPullRequest size={14} />,
+        run: () => navigate({ tab: 'prs', prId: p.id }),
+      });
+    }
+    return cmds;
+  }, [navigate, seedDemo, refreshAll, humanQueue, namespaces, channels, prs, notify]);
 
   useEffect(() => {
     if (selectedFqn) {
@@ -256,10 +566,13 @@ export const App: React.FC = () => {
         }}
         openPrCount={openPrCount}
         overallHealthScore={
-          assetHealth?.overall_score ?? healthz?.overall_health_score ?? null
+          assetHealth && assetHealth.total_assets > 0 ? assetHealth.overall_score : null
         }
+        ltsReaderCount={ltsReaderCount}
+        humanQueueCount={humanQueue.length}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onOpenPalette={() => setPaletteOpen(true)}
       />
 
       <main className="main-content">
@@ -274,6 +587,72 @@ export const App: React.FC = () => {
               Retry
             </button>
           </div>
+        )}
+
+        {activeTab === 'mission' && (
+          <MissionControlTab
+            catalogId={activeCatalogId}
+            namespaces={namespaces}
+            treeLoading={treeLoading}
+            prs={prs}
+            channels={channels}
+            alerts={alerts}
+            workflowRuns={workflowRuns}
+            assetHealth={assetHealth}
+            scheduler={scheduler}
+            schedulerError={schedulerError}
+            auditVerify={auditVerify}
+            me={me}
+            seeding={seeding}
+            seedResult={seedResult}
+            onSeedDemo={seedDemo}
+            onNavigate={navigate}
+            onAckAlert={async (id) => {
+              try {
+                await api.ackAlert(id);
+                await loadGlobalData();
+              } catch (err) {
+                notify('error', 'Ack failed', describeApiError(err));
+              }
+            }}
+            onRefresh={refreshAll}
+            notify={notify}
+          />
+        )}
+
+        {activeTab === 'branches' && (
+          <BranchTopologyTab
+            catalogId={activeCatalogId}
+            namespaces={namespaces}
+            selectedFqn={selectedFqn}
+            onSelectFqn={setSelectedFqn}
+            tableDetail={tableDetail}
+            detailLoading={detailLoading}
+            prs={prs}
+            channels={channels}
+            onRefresh={refreshAll}
+            onOpenPr={(id) => navigate({ tab: 'prs', prId: id })}
+            onOpenChannels={() => navigate({ tab: 'channels' })}
+            onSeedDemo={seedDemo}
+            seeding={seeding}
+            notify={notify}
+          />
+        )}
+
+        {activeTab === 'channels' && (
+          <ReleaseChannelsTab
+            catalogId={activeCatalogId}
+            channels={channels}
+            channelsError={channelsError}
+            loading={channelsLoading}
+            namespaces={namespaces}
+            focusChannelId={focusChannelId}
+            onRefresh={loadEnterpriseData}
+            onSeedDemo={seedDemo}
+            seeding={seeding}
+            onOpenTopology={(fqn) => navigate({ tab: 'branches', fqn })}
+            notify={notify}
+          />
         )}
 
         {activeTab === 'code' && (
@@ -312,8 +691,12 @@ export const App: React.FC = () => {
             catalogId={activeCatalogId}
             prs={prs}
             namespaces={namespaces}
-            onRefreshPrs={loadGlobalData}
+            onRefreshPrs={async () => {
+              await loadGlobalData();
+              if (selectedFqn) await loadTableDetail(activeCatalogIdRef.current, selectedFqn);
+            }}
             notify={notify}
+            focusPrId={focusPrId}
           />
         )}
 
@@ -393,6 +776,8 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={paletteCommands} />
 
       <ToastContainer
         toasts={toasts}

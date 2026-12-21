@@ -96,9 +96,7 @@ pub struct PolyglotResult {
 
 pub async fn docker_available_with(docker_cmd: &str) -> bool {
     let mut cmd = Command::new(docker_cmd);
-    cmd.arg("info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("info").stdout(Stdio::null()).stderr(Stdio::null());
     matches!(
         tokio::time::timeout(Duration::from_secs(5), cmd.status()).await,
         Ok(Ok(status)) if status.success()
@@ -224,14 +222,7 @@ pub async fn execute_polyglot(
     };
 
     let (sandbox_mode, warning, stdout, stderr) = if use_container {
-        let (out, err) = run_in_container(
-            runtime,
-            entry_name,
-            &in_dir,
-            &code_dir,
-            config,
-        )
-        .await?;
+        let (out, err) = run_in_container(runtime, entry_name, &in_dir, &code_dir, config).await?;
         (SandboxMode::ContainerIsolated, None, out, err)
     } else {
         if !config.allow_dev_fallback {
@@ -377,9 +368,9 @@ async fn run_child_with_timeout(
     runtime: &str,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     cmd.kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| {
-        IceAgeError::Execution(format!("failed to spawn {runtime} process: {e}"))
-    })?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| IceAgeError::Execution(format!("failed to spawn {runtime} process: {e}")))?;
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
         .await
@@ -416,12 +407,7 @@ fn tail_redacted(bytes: &[u8], max_chars: usize) -> String {
     redact_secrets(tail.trim())
 }
 
-fn write_input(
-    in_dir: &Path,
-    alias: &str,
-    batches: &[RecordBatch],
-    protocol: &str,
-) -> Result<()> {
+fn write_input(in_dir: &Path, alias: &str, batches: &[RecordBatch], protocol: &str) -> Result<()> {
     let path = match protocol {
         "arrow" => {
             let p = in_dir.join(format!("{alias}.arrow"));
@@ -548,18 +534,16 @@ fn parse_output(
             }
         }
         "jsonl" => {
-            let text = std::str::from_utf8(stdout).map_err(|e| {
-                IceAgeError::TransformFailed(format!("non-UTF8 JSONL output: {e}"))
-            })?;
+            let text = std::str::from_utf8(stdout)
+                .map_err(|e| IceAgeError::TransformFailed(format!("non-UTF8 JSONL output: {e}")))?;
             let mut rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
             for line in text.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-                    IceAgeError::TransformFailed(format!("invalid JSONL row: {e}"))
-                })?;
+                let val: serde_json::Value = serde_json::from_str(trimmed)
+                    .map_err(|e| IceAgeError::TransformFailed(format!("invalid JSONL row: {e}")))?;
                 let obj = val.as_object().ok_or_else(|| {
                     IceAgeError::TransformFailed("JSONL row must be a JSON object".into())
                 })?;
@@ -573,9 +557,8 @@ fn parse_output(
             Ok(vec![batch])
         }
         "tsv" => {
-            let text = std::str::from_utf8(stdout).map_err(|e| {
-                IceAgeError::TransformFailed(format!("non-UTF8 TSV output: {e}"))
-            })?;
+            let text = std::str::from_utf8(stdout)
+                .map_err(|e| IceAgeError::TransformFailed(format!("non-UTF8 TSV output: {e}")))?;
             let mut lines = text.lines().filter(|l| !l.trim().is_empty());
             let Some(header_line) = lines.next() else {
                 if let Some(schema) = schema_opt {
@@ -949,7 +932,11 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
                 .await
                 .unwrap();
             assert_eq!(res.sandbox_mode, SandboxMode::DevFallback);
-            assert!(res.warning.as_deref().unwrap_or("").contains("dev fallback"));
+            assert!(res
+                .warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("dev fallback"));
             assert_eq!(res.batches[0].num_rows(), 1);
         }
     }

@@ -18,9 +18,7 @@ use iceage_storage::iceberg::{
 use iceage_storage::routes::StorageRouter;
 
 use crate::polyglot::{execute_polyglot, PolyglotConfig, SandboxMode};
-use crate::sail::{
-    arrow_diff_rows, render_bound_sql, CatalogBridge, DiffPreview, SailClient,
-};
+use crate::sail::{arrow_diff_rows, render_bound_sql, CatalogBridge, DiffPreview, SailClient};
 use crate::wasm_sandbox::execute_wasm;
 
 #[derive(Debug, Clone)]
@@ -87,9 +85,10 @@ pub async fn pin_external_inputs(
     let mut pins = BTreeMap::new();
     for (alias, fqn) in &manifest.inputs {
         let loaded = rest.load_table_fqn(fqn).await?;
-        let snap = loaded.metadata.current_snapshot().ok_or_else(|| {
-            IceAgeError::Iceberg(format!("input table {fqn} has no snapshots"))
-        })?;
+        let snap = loaded
+            .metadata
+            .current_snapshot()
+            .ok_or_else(|| IceAgeError::Iceberg(format!("input table {fqn} has no snapshots")))?;
         pins.insert(alias.clone(), snap.snapshot_id);
     }
     Ok(pins)
@@ -256,7 +255,9 @@ pub async fn execute_bundle_on_branch(
                 (res.batches, Some(res.sandbox_mode), res.warning)
             }
             other => {
-                return Err(IceAgeError::Bundle(format!("unknown bundle kind {other:?}")));
+                return Err(IceAgeError::Bundle(format!(
+                    "unknown bundle kind {other:?}"
+                )));
             }
         };
         timings_ms.insert(
@@ -286,7 +287,11 @@ pub async fn execute_bundle_on_branch(
         let blob_props = build_blob_properties(
             signed_props,
             &pins,
-            if is_multi { Some(out_spec.name.as_str()) } else { None },
+            if is_multi {
+                Some(out_spec.name.as_str())
+            } else {
+                None
+            },
             if is_multi || opts.run_id.is_some() {
                 Some(run_id.as_str())
             } else {
@@ -308,9 +313,15 @@ pub async fn execute_bundle_on_branch(
         );
 
         // Evaluate quality gates (built-in Sail/Arrow + optional plugin gates)
-        let mut gate_failures =
-            evaluate_all_gates(&bridge, &out_spec.target, Some(&opts.branch), Some(&batches), &out_spec.gates, ctx.plugins.as_deref())
-                .await?;
+        let mut gate_failures = evaluate_all_gates(
+            &bridge,
+            &out_spec.target,
+            Some(&opts.branch),
+            Some(&batches),
+            &out_spec.gates,
+            ctx.plugins.as_deref(),
+        )
+        .await?;
         for f in &gate_failures {
             all_gate_failures.push(if is_multi {
                 format!("{}: {f}", out_spec.target)
@@ -334,7 +345,10 @@ pub async fn execute_bundle_on_branch(
         });
     }
 
-    timings_ms.insert("total".to_string(), total_start.elapsed().as_millis() as u64);
+    timings_ms.insert(
+        "total".to_string(),
+        total_start.elapsed().as_millis() as u64,
+    );
 
     if opts.fail_on_gate && !all_gate_failures.is_empty() {
         return Err(IceAgeError::GateFailed(all_gate_failures));
@@ -381,7 +395,9 @@ async fn evaluate_all_gates(
 
     for pg in plugin_gates {
         let exec = plugins.ok_or_else(|| {
-            IceAgeError::Plugin("manifest specifies a plugin gate but no PluginExecutor is configured".into())
+            IceAgeError::Plugin(
+                "manifest specifies a plugin gate but no PluginExecutor is configured".into(),
+            )
         })?;
         let plugin_id = pg
             .get("plugin")
@@ -393,7 +409,10 @@ async fn evaluate_all_gates(
             .and_then(|v| v.as_str())
             .unwrap_or("quality_check")
             .to_string();
-        let inputs = pg.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+        let inputs = pg
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
         let mut context = BTreeMap::new();
         context.insert("catalog_id".into(), bridge.catalog_id.to_string());
         context.insert("table".into(), fqn.to_string());
@@ -448,7 +467,13 @@ pub async fn reproduce_snapshot(
         .await?
         .map_err(|reason| IceAgeError::NotFound(reason.message()))?;
 
-    let verified = verify_bundle(&code.payload, &code.properties, ctx.keyring, Some(fqn), false)?;
+    let verified = verify_bundle(
+        &code.payload,
+        &code.properties,
+        ctx.keyring,
+        Some(fqn),
+        false,
+    )?;
     let manifest = verified.bundle.manifest()?;
     let pins = read_pins_prop(&code.properties)?;
     let all_names = resolve_bundle_names(&manifest)?;
@@ -462,7 +487,9 @@ pub async fn reproduce_snapshot(
         .bundle
         .files
         .get(&out_spec.entrypoint)
-        .ok_or_else(|| IceAgeError::Bundle(format!("missing entrypoint {:?}", out_spec.entrypoint)))?;
+        .ok_or_else(|| {
+            IceAgeError::Bundle(format!("missing entrypoint {:?}", out_spec.entrypoint))
+        })?;
 
     if manifest.kind == "sql" {
         let sail = ctx
@@ -548,10 +575,7 @@ mod tests {
             .to_vec(),
         );
         files.insert("clean.sql".into(), b"SELECT * FROM {{orders}}".to_vec());
-        files.insert(
-            "rev.sql".into(),
-            b"SELECT * FROM {{clean_orders}}".to_vec(),
-        );
+        files.insert("rev.sql".into(), b"SELECT * FROM {{clean_orders}}".to_vec());
         let bundle = Bundle::new(files).unwrap();
         let manifest = bundle.manifest().unwrap();
         let names = resolve_bundle_names(&manifest).unwrap();
@@ -685,10 +709,18 @@ mod tests {
 
         // POST /v1/namespaces
         if method == "POST" && segs == ["v1", "namespaces"] {
-            return ("200 OK", serde_json::json!({ "namespace": ["ns"], "properties": {} }));
+            return (
+                "200 OK",
+                serde_json::json!({ "namespace": ["ns"], "properties": {} }),
+            );
         }
         // POST /v1/namespaces/{ns}/tables
-        if method == "POST" && segs.len() == 4 && segs[0] == "v1" && segs[1] == "namespaces" && segs[3] == "tables" {
+        if method == "POST"
+            && segs.len() == 4
+            && segs[0] == "v1"
+            && segs[1] == "namespaces"
+            && segs[3] == "tables"
+        {
             let ns = segs[2];
             let req: CreateTableRequest = serde_json::from_slice(body).unwrap();
             let fqn = format!("{ns}.{}", req.name);
@@ -727,7 +759,10 @@ mod tests {
                     Some(meta) => (
                         "200 OK",
                         serde_json::to_value(LoadTableResponse {
-                            metadata_location: Some(format!("{}/metadata/cur.metadata.json", meta.location)),
+                            metadata_location: Some(format!(
+                                "{}/metadata/cur.metadata.json",
+                                meta.location
+                            )),
                             metadata: meta.clone(),
                             config: BTreeMap::new(),
                         })
@@ -775,6 +810,7 @@ mod tests {
                                 SnapshotRef {
                                     snapshot_id: sid,
                                     ref_type: rtype,
+                                    max_ref_age_ms: upd["max-ref-age-ms"].as_i64(),
                                 },
                             );
                             if rname == "main" {
@@ -784,7 +820,8 @@ mod tests {
                         "set-statistics" => {
                             let stats: iceage_core::puffin::StatisticsFileMetadata =
                                 serde_json::from_value(upd["statistics"].clone()).unwrap();
-                            meta.statistics.retain(|s| s.snapshot_id != stats.snapshot_id);
+                            meta.statistics
+                                .retain(|s| s.snapshot_id != stats.snapshot_id);
                             meta.statistics.push(stats);
                         }
                         _ => {}
@@ -920,7 +957,10 @@ print(json.dumps({"order_id": cnt, "amount": total}))
         assert_eq!(res.outputs[0].rows, 2); // orders 1 and 2
         assert_eq!(res.outputs[1].rows, 1); // count=2, total=30.0
         assert_eq!(res.pins.get("orders").copied(), Some(raw_snap));
-        assert_eq!(res.pins.get("clean").copied(), Some(res.outputs[0].snapshot_id));
+        assert_eq!(
+            res.pins.get("clean").copied(),
+            Some(res.outputs[0].snapshot_id)
+        );
 
         // Verify PyIceberg 0.12 compat (`blob-metadata: []`) & summary props
         {
@@ -928,13 +968,21 @@ print(json.dumps({"order_id": cnt, "amount": total}))
             let totals_meta = &guard["mart.totals"];
             assert_eq!(totals_meta.statistics.len(), 1);
             assert!(totals_meta.statistics[0].blob_metadata.is_empty());
-            let snap = totals_meta.snapshot_by_id(res.outputs[1].snapshot_id).unwrap();
+            let snap = totals_meta
+                .snapshot_by_id(res.outputs[1].snapshot_id)
+                .unwrap();
             assert_eq!(
-                snap.summary.additional_properties.get(SUMMARY_RUN).map(String::as_str),
+                snap.summary
+                    .additional_properties
+                    .get(SUMMARY_RUN)
+                    .map(String::as_str),
                 Some("run_test_123")
             );
             assert_eq!(
-                snap.summary.additional_properties.get(SUMMARY_SHA).map(String::as_str),
+                snap.summary
+                    .additional_properties
+                    .get(SUMMARY_SHA)
+                    .map(String::as_str),
                 Some(res.bundle_sha256.as_str())
             );
             // Puffin code blob must record chained `clean` snapshot ID in `inputs`

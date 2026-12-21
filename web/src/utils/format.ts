@@ -54,8 +54,9 @@ export function codeStatusBadge(status?: CodeStatus | null): {
 }
 
 export function scoreColorClass(score: number): 'green' | 'yellow' | 'red' {
-  if (score >= 80) return 'green';
-  if (score >= 55) return 'yellow';
+  // Keep in sync with HEALTH_HEALTHY_MIN / HEALTH_WARNING_MIN (backend summarize_health thresholds).
+  if (score >= 70) return 'green';
+  if (score >= 40) return 'yellow';
   return 'red';
 }
 
@@ -63,4 +64,58 @@ export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
   return 'Unexpected error';
+}
+
+/** "3m ago", "in 2d", etc. */
+export function formatRelative(iso?: string | null): string {
+  if (!iso) return '—';
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return iso;
+  const diff = t - Date.now();
+  const abs = Math.abs(diff);
+  const units: Array<[number, string]> = [
+    [86_400_000, 'd'],
+    [3_600_000, 'h'],
+    [60_000, 'm'],
+    [1000, 's'],
+  ];
+  for (const [ms, u] of units) {
+    if (abs >= ms) {
+      const n = Math.floor(abs / ms);
+      return diff < 0 ? `${n}${u} ago` : `in ${n}${u}`;
+    }
+  }
+  return 'just now';
+}
+
+/** Health thresholds — must match iceage-ops `summarize_health` (healthy >= 70, warning >= 40). */
+export const HEALTH_HEALTHY_MIN = 70;
+export const HEALTH_WARNING_MIN = 40;
+
+export function tierTone(tier?: string | null): 'purple' | 'green' | 'yellow' | 'red' | 'muted' {
+  switch ((tier ?? '').toUpperCase()) {
+    case 'LTS':
+      return 'purple';
+    case 'CURRENT':
+      return 'green';
+    case 'CANARY':
+      return 'yellow';
+    case 'DEPRECATED':
+      return 'red';
+    default:
+      return 'muted';
+  }
+}
+
+export function consumerStatusTone(status?: string | null): 'purple' | 'blue' | 'green' | 'muted' {
+  switch ((status ?? '').toUpperCase()) {
+    case 'ON_LTS':
+      return 'purple';
+    case 'DUAL_READING':
+      return 'blue';
+    case 'MIGRATED':
+      return 'green';
+    default:
+      return 'muted';
+  }
 }

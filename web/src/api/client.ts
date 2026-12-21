@@ -1,5 +1,29 @@
 import type {
+  AddConsumerInput,
   AlertItem,
+  ApiToken,
+  AuditChainVerification,
+  AuditEvent,
+  AuditQuery,
+  AuthConfig,
+  AuthMe,
+  ChannelBackport,
+  ChannelConsumer,
+  ChannelDetail,
+  CreateChannelInput,
+  CreatedApiToken,
+  CreateTokenInput,
+  GitOpsBundle,
+  GitOpsExportInput,
+  GitOpsExportResult,
+  GitOpsImportInput,
+  GitOpsImportResult,
+  GitOpsPlan,
+  HeartbeatInput,
+  ReleaseChannel,
+  RoleBinding,
+  SchedulerStatus,
+  SeedMultibranchResponse,
   AssetHealthItem,
   AssetHealthSummary,
   BlastRadiusResponse,
@@ -51,10 +75,83 @@ export class ApiError extends Error {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Session identity (RBAC). Stored in localStorage so a demo operator can switch
+// between an API token (enforced mode) and dev actor headers (dev mode).
+// ---------------------------------------------------------------------------
+
+const LS_TOKEN = 'iceage.auth.token';
+const LS_ACTOR = 'iceage.auth.actor';
+const LS_ROLE = 'iceage.auth.role';
+
+export interface SessionIdentity {
+  token: string;
+  actor: string;
+  role: string;
+}
+
+function lsGet(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function lsSet(key: string, value: string): void {
+  try {
+    if (value) window.localStorage.setItem(key, value);
+    else window.localStorage.removeItem(key);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function getSessionIdentity(): SessionIdentity {
+  return { token: lsGet(LS_TOKEN), actor: lsGet(LS_ACTOR), role: lsGet(LS_ROLE) };
+}
+
+export function setSessionIdentity(id: Partial<SessionIdentity>): void {
+  if (id.token !== undefined) lsSet(LS_TOKEN, id.token.trim());
+  if (id.actor !== undefined) lsSet(LS_ACTOR, id.actor.trim());
+  if (id.role !== undefined) lsSet(LS_ROLE, id.role.trim());
+}
+
+function authHeaders(): Record<string, string> {
+  const { token, actor, role } = getSessionIdentity();
+  const h: Record<string, string> = {};
+  if (token) h.Authorization = `Bearer ${token}`;
+  if (actor) h['X-IceAge-Actor'] = actor;
+  if (role) h['X-IceAge-Role'] = role;
+  return h;
+}
+
+/** True for 401/403 errors so views can show an RBAC-specific message. */
+export function isAuthError(err: unknown): err is ApiError {
+  return err instanceof ApiError && (err.status === 401 || err.status === 403);
+}
+
+/** Human-friendly message that explains 401/403 in RBAC terms. */
+export function describeApiError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 401) {
+      return `Not authenticated: ${err.message}. Set an API token under Settings → Access & Audit.`;
+    }
+    if (err.status === 403) {
+      return `Permission denied: ${err.message}. Your role cannot perform this action — ask an Admin for a role binding.`;
+    }
+    if (err.status === 0) return err.message;
+    return err.message;
+  }
+  if (err instanceof Error) return err.message;
+  return typeof err === 'string' ? err : 'Unexpected error';
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+    ...authHeaders(),
     ...(init?.headers as Record<string, string> | undefined),
   };
 
@@ -182,10 +279,12 @@ export const api = {
   createPr: (input: CreatePrInput) =>
     request<PullRequest>('/api/prs', { method: 'POST', body: JSON.stringify(input) }),
   getPr: (id: string) => request<PullRequest>(`/api/prs/${enc(id)}`),
-  approvePr: (id: string, approver = 'data-eng') =>
+  // The server attributes the approval to the authenticated subject when no approver is sent,
+  // which keeps the non-self-approval rule meaningful.
+  approvePr: (id: string, approver?: string) =>
     request<PullRequest>(`/api/prs/${enc(id)}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ approver }),
+      body: JSON.stringify(approver ? { approver } : {}),
     }),
   mergePr: (id: string) =>
     request<PullRequest>(`/api/prs/${enc(id)}/merge`, { method: 'POST', body: '{}' }),
@@ -264,7 +363,10 @@ export const api = {
     ),
 
   // Asset Health
-  getAssetHealth: () => request<AssetHealthSummary>('/api/asset-health'),
+  getAssetHealth: (catalogId?: string) =>
+    request<AssetHealthSummary>(
+      catalogId ? `/api/asset-health?catalog=${enc(catalogId)}` : '/api/asset-health'
+    ),
   evaluateAssetHealth: (catalogId?: string) =>
     request<AssetHealthSummary>('/api/asset-health/evaluate', {
       method: 'POST',
@@ -368,4 +470,120 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // Scheduler HA lease
+  schedulerStatus: () => request<SchedulerStatus>('/api/scheduler/status'),
+  schedulerPause: () =>
+    request<{ ok: boolean; paused: boolean }>('/api/scheduler/pause', { method: 'POST', body: '{}' }),
+  schedulerResume: () =>
+    request<{ ok: boolean; paused: boolean }>('/api/scheduler/resume', { method: 'POST', body: '{}' }),
+
+  // Auth, RBAC & Audit
+  authMe: () => request<AuthMe>('/api/auth/me'),
+  authConfig: () => request<AuthConfig>('/api/auth/config'),
+  listTokens: async (): Promise<ApiToken[]> =>
+    unwrapArray<ApiToken>(await request('/api/auth/tokens'), 'tokens'),
+  createToken: (input: CreateTokenInput) =>
+    request<CreatedApiToken>('/api/auth/tokens', { method: 'POST', body: JSON.stringify(input) }),
+  revokeToken: (id: string) =>
+    request<{ ok: boolean }>(`/api/auth/tokens/${enc(id)}`, { method: 'DELETE' }),
+  listRoleBindings: async (): Promise<RoleBinding[]> =>
+    unwrapArray<RoleBinding>(await request('/api/auth/role-bindings'), 'role_bindings'),
+  upsertRoleBinding: (input: { subject: string; role: string; provider?: string }) =>
+    request<RoleBinding>('/api/auth/role-bindings', { method: 'POST', body: JSON.stringify(input) }),
+  deleteRoleBinding: (id: string) =>
+    request<{ ok: boolean }>(`/api/auth/role-bindings/${enc(id)}`, { method: 'DELETE' }),
+  listAuditEvents: async (q: AuditQuery = {}): Promise<AuditEvent[]> => {
+    const params = new URLSearchParams();
+    if (q.limit) params.set('limit', String(q.limit));
+    if (q.actor) params.set('actor', q.actor);
+    if (q.action) params.set('action', q.action);
+    if (q.resource_type) params.set('resource_type', q.resource_type);
+    const qs = params.toString();
+    return unwrapArray<AuditEvent>(
+      await request(`/api/audit-events${qs ? `?${qs}` : ''}`),
+      'events'
+    );
+  },
+  verifyAuditChain: () => request<AuditChainVerification>('/api/audit-events/verify'),
+
+  // Demo
+  seedMultibranchDemo: (catalogId?: string) =>
+    request<SeedMultibranchResponse>('/api/demo/seed-multibranch', {
+      method: 'POST',
+      body: JSON.stringify(catalogId ? { catalog_id: catalogId } : {}),
+    }),
+
+  // Branch ops
+  dropBranch: (catalogId: string, fqn: string, branch: string) =>
+    request<{ ok: boolean }>(
+      `/api/catalogs/${enc(catalogId)}/tables/${enc(fqn)}/branches/${enc(branch)}/drop`,
+      { method: 'POST', body: '{}' }
+    ),
+  /** Admin-only break-glass move of main; refused while the branch has an open PR or if main moved. */
+  fastForwardBranch: (catalogId: string, fqn: string, branch: string, expectedMainSnapshot?: string | null) =>
+    request<{ ok: boolean }>(
+      `/api/catalogs/${enc(catalogId)}/tables/${enc(fqn)}/branches/${enc(branch)}/fast-forward`,
+      {
+        method: 'POST',
+        body: JSON.stringify(expectedMainSnapshot ? { expected_main_snapshot: String(expectedMainSnapshot) } : {}),
+      }
+    ),
+
+  // LTS Release Channels
+  listChannels: async (filter?: { catalog_id?: string; logical_asset?: string }): Promise<ReleaseChannel[]> => {
+    const params = new URLSearchParams();
+    if (filter?.catalog_id) params.set('catalog_id', filter.catalog_id);
+    if (filter?.logical_asset) params.set('logical_asset', filter.logical_asset);
+    const qs = params.toString();
+    return unwrapArray<ReleaseChannel>(await request(`/api/channels${qs ? `?${qs}` : ''}`), 'channels');
+  },
+  getChannel: (id: string) => request<ChannelDetail>(`/api/channels/${enc(id)}`),
+  createChannel: (input: CreateChannelInput) =>
+    request<ReleaseChannel>('/api/channels', { method: 'POST', body: JSON.stringify(input) }),
+  addChannelConsumer: (id: string, input: AddConsumerInput) =>
+    request<ChannelConsumer>(`/api/channels/${enc(id)}/consumers`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateConsumerStatus: (id: string, consumerId: string, status: string) =>
+    request<ChannelConsumer>(
+      `/api/channels/${enc(id)}/consumers/${enc(consumerId)}/status`,
+      { method: 'POST', body: JSON.stringify({ status }) }
+    ),
+  channelHeartbeat: (id: string, input: HeartbeatInput) =>
+    request<ChannelConsumer>(`/api/channels/${enc(id)}/heartbeat`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  backportChannel: (id: string, sourceChannelId?: string) =>
+    request<ChannelBackport>(`/api/channels/${enc(id)}/backport`, {
+      method: 'POST',
+      body: JSON.stringify({
+        trigger_kind: 'manual',
+        ...(sourceChannelId ? { source_channel_id: sourceChannelId } : {}),
+      }),
+    }),
+  promoteChannel: (id: string, tier?: string, schemaVersion?: string) =>
+    request<ReleaseChannel>(`/api/channels/${enc(id)}/promote`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(tier ? { tier } : {}),
+        ...(schemaVersion ? { schema_version: schemaVersion } : {}),
+      }),
+    }),
+  retireChannel: (id: string, force = false) =>
+    request<ReleaseChannel>(`/api/channels/${enc(id)}/retire`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+
+  // GitOps
+  gitopsBundle: () => request<GitOpsBundle>('/api/gitops/bundle'),
+  gitopsExport: (input: GitOpsExportInput) =>
+    request<GitOpsExportResult>('/api/gitops/export', { method: 'POST', body: JSON.stringify(input) }),
+  gitopsPlan: (input: GitOpsImportInput) =>
+    request<GitOpsPlan>('/api/gitops/plan', { method: 'POST', body: JSON.stringify(input) }),
+  gitopsImport: (input: GitOpsImportInput) =>
+    request<GitOpsImportResult>('/api/gitops/import', { method: 'POST', body: JSON.stringify(input) }),
 };

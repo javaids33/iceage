@@ -99,9 +99,7 @@ pub fn validate_git_location(source_type: &str, location: &str) -> Result<()> {
             } else if lower.starts_with("git@") {
                 let after_at = &trimmed[4..];
                 let host = after_at.split(&[':', '/'][..]).next().unwrap_or("");
-                if host.is_empty()
-                    || host.starts_with('-')
-                    || host.chars().any(char::is_whitespace)
+                if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace)
                 {
                     return Err(IceAgeError::Security(format!(
                         "git@ SSH host cannot start with '-': {location:?}"
@@ -326,7 +324,10 @@ pub async fn package_from_git(
     }
 
     let valid_ref = validate_git_ref(git_ref)?;
-    let sub_clean = subpath.map(validate_subpath).transpose()?.unwrap_or_default();
+    let sub_clean = subpath
+        .map(validate_subpath)
+        .transpose()?
+        .unwrap_or_default();
 
     // Check working-tree cleanliness
     let status_bytes = run_git(Some(repo_path), &["status", "--porcelain"]).await?;
@@ -385,9 +386,9 @@ pub async fn package_from_git(
             .get(MANIFEST_FILE)
             .ok_or_else(|| IceAgeError::Bundle("missing manifest.json".into()))?;
         let mut val: serde_json::Value = serde_json::from_slice(raw_manifest)?;
-        let obj = val.as_object_mut().ok_or_else(|| {
-            IceAgeError::Bundle("manifest.json must be a JSON object".into())
-        })?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| IceAgeError::Bundle("manifest.json must be a JSON object".into()))?;
         obj.insert(
             "target".to_string(),
             serde_json::Value::String(target.to_string()),
@@ -464,7 +465,10 @@ fn extract_archive_tar_in_memory(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if raw_path == "pax_global_header" || et.is_pax_global_extensions() || et.is_pax_local_extensions() {
+        if raw_path == "pax_global_header"
+            || et.is_pax_global_extensions()
+            || et.is_pax_local_extensions()
+        {
             continue;
         }
         if et.is_dir() {
@@ -493,7 +497,9 @@ fn extract_archive_tar_in_memory(
             continue;
         }
         if !seen.insert(rel.clone()) {
-            return Err(IceAgeError::Bundle(format!("duplicate archive entry: {rel:?}")));
+            return Err(IceAgeError::Bundle(format!(
+                "duplicate archive entry: {rel:?}"
+            )));
         }
 
         let declared = entry.header().size().unwrap_or(0) as usize;
@@ -518,6 +524,218 @@ fn extract_archive_tar_in_memory(
         files.insert(rel, buf);
     }
     Ok(files)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitToBranchResult {
+    pub branch: String,
+    pub commit_sha: String,
+    pub files_written: usize,
+    pub pushed: bool,
+}
+
+/// Safely write and commit `files` (relative path -> UTF-8 content) to `branch` inside `repo_path`
+/// without disrupting the currently checked-out working tree. Handles brand-new/empty repos,
+/// new branches, and existing branches cleanly via a temporary git worktree (or isolated clone).
+pub async fn commit_files_to_branch(
+    repo_path: &Path,
+    branch: &str,
+    files: &BTreeMap<String, String>,
+    commit_message: &str,
+    push: bool,
+) -> Result<CommitToBranchResult> {
+    let valid_branch = validate_git_ref(branch)?;
+    if files.is_empty() {
+        return Err(IceAgeError::InvalidInput(
+            "commit_files_to_branch requires at least one file".into(),
+        ));
+    }
+    let mut validated_files: Vec<(String, &str)> = Vec::with_capacity(files.len());
+    for (rel, content) in files {
+        let clean = validate_subpath(rel)?;
+        if clean.is_empty() {
+            return Err(IceAgeError::Security(format!(
+                "invalid target file path in gitops commit: {rel:?}"
+            )));
+        }
+        validated_files.push((clean, content.as_str()));
+    }
+
+    // Check if repo has any commits yet
+    let has_head = run_git(Some(repo_path), &["rev-parse", "--verify", "HEAD"])
+        .await
+        .is_ok();
+    let local_branch_ref = format!("refs/heads/{valid_branch}");
+    let branch_exists = run_git(
+        Some(repo_path),
+        &["show-ref", "--verify", "--quiet", &local_branch_ref],
+    )
+    .await
+    .is_ok();
+
+    let current_branch = run_git(Some(repo_path), &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string());
+
+    // Use a temporary directory for an isolated git worktree so the main working tree is untouched.
+    // Note: git forbids checking out the currently checked-out branch in a second worktree; in
+    // that case (or an empty repo with no HEAD), create an isolated temporary clone/staging repo
+    // and push the branch back into `repo_path` (or commit directly in a bare-safe way).
+    let tmp = tempfile::TempDir::new()?;
+    let wt_dir = tmp.path().join("wt");
+    let wt_str = wt_dir.to_string_lossy().to_string();
+
+    let use_worktree = has_head && current_branch.as_deref() != Some(valid_branch);
+
+    let commit_sha = if use_worktree {
+        if branch_exists {
+            run_git(
+                Some(repo_path),
+                &["worktree", "add", "--", &wt_str, valid_branch],
+            )
+            .await?;
+        } else {
+            run_git(
+                Some(repo_path),
+                &["worktree", "add", "-b", valid_branch, "--", &wt_str, "HEAD"],
+            )
+            .await?;
+        }
+
+        let commit_res: Result<String> = async {
+            write_files_to_dir(&wt_dir, &validated_files)?;
+            run_git(Some(&wt_dir), &["add", "-A"]).await?;
+            let msg = if commit_message.trim().is_empty() {
+                "iceage: gitops export snapshot"
+            } else {
+                commit_message.trim()
+            };
+            run_git(
+                Some(&wt_dir),
+                &[
+                    "-c",
+                    "user.name=IceAge GitOps Bot",
+                    "-c",
+                    "user.email=gitops@iceage.local",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    msg,
+                ],
+            )
+            .await?;
+            let sha = run_git(Some(&wt_dir), &["rev-parse", "HEAD"]).await?;
+            Ok(String::from_utf8_lossy(&sha).trim().to_string())
+        }
+        .await;
+
+        let _ = run_git(
+            Some(repo_path),
+            &["worktree", "remove", "--force", "--", &wt_str],
+        )
+        .await;
+        let _ = run_git(Some(repo_path), &["worktree", "prune"]).await;
+        commit_res?
+    } else {
+        // Empty repo or target branch is currently checked out: build commit in an isolated temp repo
+        // and fetch it cleanly into `repo_path` ref `refs/heads/<branch>` without touching working tree!
+        std::fs::create_dir_all(&wt_dir)?;
+        run_git(Some(&wt_dir), &["init", "-b", valid_branch]).await?;
+        if branch_exists {
+            let src = repo_path.to_string_lossy().to_string();
+            let refspec = format!("refs/heads/{valid_branch}:refs/heads/{valid_branch}");
+            run_git(Some(&wt_dir), &["fetch", "--", &src, &refspec]).await?;
+            run_git(Some(&wt_dir), &["checkout", "-f", valid_branch]).await?;
+        }
+        write_files_to_dir(&wt_dir, &validated_files)?;
+        run_git(Some(&wt_dir), &["add", "-A"]).await?;
+        let msg = if commit_message.trim().is_empty() {
+            "iceage: gitops export snapshot"
+        } else {
+            commit_message.trim()
+        };
+        run_git(
+            Some(&wt_dir),
+            &[
+                "-c",
+                "user.name=IceAge GitOps Bot",
+                "-c",
+                "user.email=gitops@iceage.local",
+                "commit",
+                "--allow-empty",
+                "-m",
+                msg,
+            ],
+        )
+        .await?;
+        let sha = run_git(Some(&wt_dir), &["rev-parse", "HEAD"]).await?;
+        let sha_str = String::from_utf8_lossy(&sha).trim().to_string();
+
+        // Fetch the new commit into `repo_path` updating `refs/heads/<valid_branch>`
+        let refspec = format!("+refs/heads/{valid_branch}:refs/heads/{valid_branch}");
+        run_git(Some(repo_path), &["fetch", "--", &wt_str, &refspec]).await?;
+        sha_str
+    };
+
+    let mut pushed = false;
+    if push {
+        run_git(Some(repo_path), &["push", "origin", valid_branch]).await?;
+        pushed = true;
+    }
+
+    Ok(CommitToBranchResult {
+        branch: valid_branch.to_string(),
+        commit_sha,
+        files_written: validated_files.len(),
+        pushed,
+    })
+}
+
+fn write_files_to_dir(dir: &Path, files: &[(String, &str)]) -> Result<()> {
+    for (rel, content) in files {
+        let dest = iceage_core::security::safe_join_within(dir, rel)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, content.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Read UTF-8 text files from a Git branch/ref without modifying the working tree.
+pub async fn read_files_from_branch(
+    repo_path: &Path,
+    git_ref: &str,
+    subpath: Option<&str>,
+) -> Result<BTreeMap<String, String>> {
+    let valid_ref = validate_git_ref(git_ref)?;
+    let sub_clean = subpath
+        .map(validate_subpath)
+        .transpose()?
+        .unwrap_or_default();
+    let rev_arg = format!("{valid_ref}^{{commit}}");
+    let sha_bytes = run_git(Some(repo_path), &["rev-parse", "--verify", &rev_arg]).await?;
+    let commit_sha = String::from_utf8_lossy(&sha_bytes).trim().to_string();
+
+    let tar_bytes = if sub_clean.is_empty() {
+        run_git(Some(repo_path), &["archive", "--format=tar", &commit_sha]).await?
+    } else {
+        run_git(
+            Some(repo_path),
+            &["archive", "--format=tar", &commit_sha, "--", &sub_clean],
+        )
+        .await?
+    };
+
+    let raw_files = extract_archive_tar_in_memory(&tar_bytes, &sub_clean)?;
+    let mut out = BTreeMap::new();
+    for (k, v) in raw_files {
+        if let Ok(s) = String::from_utf8(v) {
+            out.insert(k, s);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -546,7 +764,10 @@ mod tests {
         assert!(validate_git_location("remote", "ext::sh -c id").is_err());
         assert!(validate_git_location("remote", "--upload-pack=evil").is_err());
         assert!(validate_git_location("remote", "ssh://-oProxyCommand=id/repo.git").is_err());
-        assert!(validate_git_location("remote", "ssh://-oProxyCommand=id@github.com/org/repo.git").is_err());
+        assert!(
+            validate_git_location("remote", "ssh://-oProxyCommand=id@github.com/org/repo.git")
+                .is_err()
+        );
         assert!(validate_git_location("remote", "ssh://git@-oProxyCommand=id/repo.git").is_err());
         assert!(validate_git_location("remote", "git@-oProxyCommand=id:org/repo.git").is_err());
         assert!(validate_git_location("remote", "ssh://git@github.com/org/repo.git").is_ok());
@@ -583,15 +804,22 @@ mod tests {
         git_cmd(repo, &["add", "."]).await;
         git_cmd(repo, &["commit", "-m", "bump revenue query"]).await;
 
-        let commits = list_commits(repo, Some("transforms/revenue"), 10).await.unwrap();
+        let commits = list_commits(repo, Some("transforms/revenue"), 10)
+            .await
+            .unwrap();
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].message, "bump revenue query");
         assert_eq!(commits[1].message, "initial revenue transform");
         assert!(commits[0].files.iter().any(|f| f.ends_with("query.sql")));
 
-        let diff = diff_commits(repo, &commits[1].sha, &commits[0].sha, Some("transforms/revenue"))
-            .await
-            .unwrap();
+        let diff = diff_commits(
+            repo,
+            &commits[1].sha,
+            &commits[0].sha,
+            Some("transforms/revenue"),
+        )
+        .await
+        .unwrap();
         assert!(diff.contains("-SELECT 1 AS rev"));
         assert!(diff.contains("+SELECT 2 AS rev"));
 
@@ -648,5 +876,71 @@ mod tests {
         .await
         .unwrap();
         assert!(pkg_dirty.provenance.dirty);
+    }
+
+    #[tokio::test]
+    async fn commit_files_to_branch_does_not_disrupt_main_working_tree() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+
+        git_cmd(repo, &["init", "-b", "main"]).await;
+        git_cmd(repo, &["config", "user.name", "Alice"]).await;
+        git_cmd(repo, &["config", "user.email", "alice@iceage.dev"]).await;
+        std::fs::write(repo.join("README.md"), b"# main\n").unwrap();
+        git_cmd(repo, &["add", "."]).await;
+        git_cmd(repo, &["commit", "-m", "init"]).await;
+
+        // Dirty local file on main must remain untouched
+        std::fs::write(repo.join("local_wip.txt"), b"do not touch").unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "iceage-deployment.yaml".to_string(),
+            "version: 1\ncatalogs: []\n".to_string(),
+        );
+        files.insert("workflows/ci.yaml".to_string(), "name: ci\n".to_string());
+
+        let res1 = commit_files_to_branch(
+            repo,
+            "iceage-gitops-export",
+            &files,
+            "export snapshot 1",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1.branch, "iceage-gitops-export");
+        assert_eq!(res1.files_written, 2);
+        assert!(!res1.commit_sha.is_empty());
+
+        // Main branch working tree still intact
+        assert_eq!(
+            std::fs::read_to_string(repo.join("local_wip.txt")).unwrap(),
+            "do not touch"
+        );
+        assert!(!repo.join("iceage-deployment.yaml").exists());
+
+        // Update existing export branch
+        files.insert(
+            "iceage-deployment.yaml".to_string(),
+            "version: 2\ncatalogs: []\n".to_string(),
+        );
+        let res2 = commit_files_to_branch(
+            repo,
+            "iceage-gitops-export",
+            &files,
+            "export snapshot 2",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(res1.commit_sha, res2.commit_sha);
+
+        // Read back from branch without checkout
+        let read_back = read_files_from_branch(repo, "iceage-gitops-export", None)
+            .await
+            .unwrap();
+        assert!(read_back["iceage-deployment.yaml"].contains("version: 2"));
+        assert_eq!(read_back["workflows/ci.yaml"], "name: ci\n");
     }
 }

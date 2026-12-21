@@ -3,15 +3,19 @@ import {
   Activity,
   Bell,
   Code2,
+  Command,
   Database,
+  GitBranch,
   GitCommitHorizontal,
   GitFork,
   GitPullRequest,
+  Gauge,
   HeartPulse,
   Moon,
   PlayCircle,
   Plus,
   Puzzle,
+  Radio,
   Settings,
   Sun,
   Webhook,
@@ -20,6 +24,9 @@ import {
 import type { AlertItem, CatalogConfig, HealthzResponse } from '../api/types';
 
 export type NavTabId =
+  | 'mission'
+  | 'branches'
+  | 'channels'
   | 'code'
   | 'commits'
   | 'prs'
@@ -29,6 +36,25 @@ export type NavTabId =
   | 'lineage'
   | 'plugins'
   | 'settings';
+
+export type SettingsSubTabId =
+  | 'guardrails'
+  | 'hooks'
+  | 'keys'
+  | 'git'
+  | 'storage'
+  | 'alerts'
+  | 'access'
+  | 'gitops';
+
+/** Deep-link target used by Mission Control, the command palette and cross-tab links. */
+export interface NavTarget {
+  tab: NavTabId;
+  settingsSubTab?: SettingsSubTabId;
+  prId?: string;
+  fqn?: string;
+  channelId?: string;
+}
 
 interface HeaderProps {
   activeTab: NavTabId;
@@ -48,8 +74,11 @@ interface HeaderProps {
   onOpenAlertsSettings: () => void;
   openPrCount: number;
   overallHealthScore: number | null;
+  ltsReaderCount: number;
+  humanQueueCount: number;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  onOpenPalette: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -65,8 +94,11 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenAlertsSettings,
   openPrCount,
   overallHealthScore,
+  ltsReaderCount,
+  humanQueueCount,
   theme,
   onToggleTheme,
+  onOpenPalette,
 }) => {
   const [showAlertsPopover, setShowAlertsPopover] = useState(false);
   const [showAddCatalog, setShowAddCatalog] = useState(false);
@@ -80,11 +112,12 @@ export const Header: React.FC<HeaderProps> = ({
   const unreadAlerts = alerts.filter((a) => a.status === 'OPEN');
   const unreadCount = unreadAlerts.length;
 
+  // Thresholds match the backend summarize_health buckets (healthy >= 70, warning >= 40).
   const healthTone =
     healthz?.status === 'ok' || healthz?.status === 'healthy'
-      ? overallHealthScore !== null && overallHealthScore < 55
+      ? overallHealthScore !== null && overallHealthScore < 40
         ? 'crit'
-        : overallHealthScore !== null && overallHealthScore < 80
+        : overallHealthScore !== null && overallHealthScore < 70
           ? 'warn'
           : 'ok'
       : 'warn';
@@ -96,6 +129,13 @@ export const Header: React.FC<HeaderProps> = ({
     icon: React.ReactNode;
     count?: number;
   }> = [
+    {
+      id: 'mission',
+      label: 'Mission Control',
+      testId: 'tab-mission',
+      icon: <Gauge size={15} />,
+      count: humanQueueCount > 0 ? humanQueueCount : undefined,
+    },
     { id: 'code', label: 'Code & Tables', testId: 'tab-code', icon: <Code2 size={15} /> },
     {
       id: 'commits',
@@ -103,6 +143,7 @@ export const Header: React.FC<HeaderProps> = ({
       testId: 'tab-commits',
       icon: <GitCommitHorizontal size={15} />,
     },
+    { id: 'branches', label: 'Branches', testId: 'tab-branches', icon: <GitBranch size={15} /> },
     {
       id: 'prs',
       label: 'Pull Requests',
@@ -111,6 +152,13 @@ export const Header: React.FC<HeaderProps> = ({
       count: openPrCount > 0 ? openPrCount : undefined,
     },
     { id: 'actions', label: 'Workflows / Actions', testId: 'tab-actions', icon: <PlayCircle size={15} /> },
+    {
+      id: 'channels',
+      label: 'Release Channels',
+      testId: 'tab-channels',
+      icon: <Radio size={15} />,
+      count: ltsReaderCount > 0 ? ltsReaderCount : undefined,
+    },
     {
       id: 'integrations',
       label: 'Integrations',
@@ -166,16 +214,10 @@ export const Header: React.FC<HeaderProps> = ({
             className="brand-lockup"
             onClick={(e) => {
               e.preventDefault();
-              onSelectTab('code');
+              onSelectTab('mission');
             }}
             title="IceAge — Executable Iceberg Git Platform"
           >
-            <img
-              src="/iceage-icon.svg"
-              alt="IceAge Icon"
-              className="header-icon-img"
-              data-testid="iceage-icon"
-            />
             <img
               src="/iceage-logo.svg"
               alt="IceAge"
@@ -218,6 +260,18 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div className="header-right" style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className="header-pill"
+            onClick={onOpenPalette}
+            title="Command palette (Ctrl/Cmd + K)"
+            data-testid="open-command-palette"
+          >
+            <Command size={13} />
+            <span>Commands</span>
+            <span className="kbd">Ctrl K</span>
+          </button>
+
           <button
             type="button"
             className={`header-pill ${healthTone}`}

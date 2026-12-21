@@ -48,7 +48,13 @@ export interface HealthzResponse {
   catalogs_count?: number;
   active_catalog?: string;
   unread_alerts?: number;
-  overall_health_score?: number;
+  overall_health_score?: number | null;
+  scheduler_leader?: boolean;
+  scheduler_holder_id?: string;
+  scheduler_fencing_token?: number;
+  scheduler_paused?: boolean;
+  last_tick_at?: string | null;
+  db_backend?: string;
 }
 
 export interface CatalogConfig {
@@ -177,6 +183,32 @@ export interface CommitNode {
   git_provenance?: GitProvenance | null;
   entrypoint_preview?: string | null;
   source_files?: Record<string, string>;
+  /** ref name -> "branch" | "tag" */
+  ref_types?: Record<string, string>;
+  schema_id?: number | null;
+}
+
+/** Mirrors iceage-server `BranchSummaryDto` (snapshot ids serialized as strings). */
+export type BranchRole =
+  | 'production'
+  | 'lts'
+  | 'release_tag'
+  | 'candidate'
+  | 'quarantined'
+  | 'branch'
+  | string;
+
+export interface BranchSummary {
+  name: string;
+  ref_type: 'branch' | 'tag' | string;
+  snapshot_id: string;
+  schema_id?: number | null;
+  max_ref_age_ms?: number | null;
+  code_version?: string | null;
+  code_status: CodeStatus;
+  row_count?: number | null;
+  channel_tier?: ChannelTier | null;
+  role: BranchRole;
 }
 
 export interface CronStatus {
@@ -203,6 +235,8 @@ export interface TableDetailResponse {
   hold: boolean;
   schema: SchemaField[];
   refs: SnapshotRef[];
+  branch_summaries?: BranchSummary[];
+  raw_refs?: unknown;
   snapshots: CommitNode[];
   active_manifest?: TableManifest | null;
   active_source?: string | null;
@@ -627,4 +661,327 @@ export interface PluginExecuteResult {
   logs: string[];
   artifacts?: Record<string, unknown>;
   checks?: Array<{ name: string; ok: boolean; detail?: string }>;
+}
+
+
+// ---------------------------------------------------------------------------
+// Enterprise: Auth, RBAC, Audit, Scheduler HA
+// ---------------------------------------------------------------------------
+
+export type RoleName = 'viewer' | 'engineer' | 'approver' | 'admin';
+
+export interface AuthMe {
+  subject: string;
+  role: RoleName | string;
+  auth_method: string;
+  token_id?: string | null;
+  permissions: {
+    read: boolean;
+    write_data: boolean;
+    approve_or_merge: boolean;
+    admin: boolean;
+  };
+}
+
+export interface DbBackendInfo {
+  backend: string;
+  ha_ready: boolean;
+  notes?: string | null;
+}
+
+export interface AuthConfig {
+  auth_mode: string;
+  oidc_configured: boolean;
+  oidc_issuer?: string | null;
+  oidc_client_id?: string | null;
+  github_sso_configured: boolean;
+  bootstrap_admin_token_configured: boolean;
+  db_backend?: DbBackendInfo | string | null;
+}
+
+/** `ApiTokenRecord` (token_hash is never serialized). */
+export interface ApiToken {
+  id: string;
+  name: string;
+  subject: string;
+  role: string;
+  created_by: string;
+  created_at: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+}
+
+/** Response of POST /api/auth/tokens — `token` is only ever shown once. */
+export interface CreatedApiToken extends ApiToken {
+  token: string;
+}
+
+export interface CreateTokenInput {
+  name: string;
+  subject?: string;
+  role?: RoleName;
+  expires_in_days?: number;
+}
+
+export interface RoleBinding {
+  id: string;
+  subject: string;
+  role: string;
+  provider: string;
+  created_at: string;
+}
+
+export interface AuditEvent {
+  id: string;
+  ts: string;
+  actor: string;
+  actor_role: string;
+  auth_method: string;
+  action: string;
+  resource_type: string;
+  resource_id?: string | null;
+  catalog_id?: string | null;
+  outcome: string;
+  status_code: number;
+  details_json: unknown;
+  prev_hash: string;
+  event_hash: string;
+}
+
+export interface AuditChainVerification {
+  valid: boolean;
+  total_events: number;
+  checked_events: number;
+  broken_event_id?: string | null;
+  error?: string | null;
+  head_hash?: string | null;
+}
+
+export interface AuditQuery {
+  limit?: number;
+  actor?: string;
+  action?: string;
+  resource_type?: string;
+}
+
+export interface SchedulerStatus {
+  scheduler_leader: boolean;
+  scheduler_holder_id: string;
+  local_node_id: string;
+  scheduler_fencing_token: number;
+  lease_acquired_at?: string | null;
+  lease_expires_at?: string | null;
+  paused: boolean;
+  last_tick_at?: string | null;
+  db_backend: string;
+  db_ha_ready: boolean;
+  db_notes?: string | null;
+  auth_mode: string;
+}
+
+// ---------------------------------------------------------------------------
+// LTS Release Channels (iceage-cicd/src/channels.rs)
+// ---------------------------------------------------------------------------
+
+export type ChannelTier = 'LTS' | 'CURRENT' | 'CANARY' | 'DEPRECATED' | 'RETIRED';
+export type ChannelBackingMode = 'compat_view' | 'dual_table' | 'iceberg_branch';
+export type ConsumerStatus = 'ON_LTS' | 'DUAL_READING' | 'MIGRATED' | 'WAIVED';
+
+export interface ChannelBackport {
+  id: string;
+  source_channel_id: string;
+  target_channel_id: string;
+  trigger_kind: string;
+  /** i64 in Rust; serialized as a JSON number (may lose precision past 2^53). */
+  source_snapshot_id?: string | number | null;
+  target_snapshot_id?: string | number | null;
+  status: string;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+/** `ChannelView` = flattened `ReleaseChannelRecord` + computed telemetry. */
+export interface ReleaseChannel {
+  id: string;
+  catalog_id: string;
+  logical_asset: string;
+  channel_name: string;
+  channel_tier: ChannelTier | string;
+  backing_mode: ChannelBackingMode | string;
+  target_fqn: string;
+  iceberg_ref?: string | null;
+  schema_version: string;
+  pinned_bundle_sha256?: string | null;
+  migration_id?: string | null;
+  auto_backport: boolean;
+  sunset_at?: string | null;
+  sunset_policy: string;
+  last_published_snapshot_id?: string | number | null;
+  last_published_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  consumers_total: number;
+  consumers_on_lts: number;
+  consumers_dual_reading: number;
+  consumers_migrated: number;
+  consumers_waived: number;
+  consumer_progress_pct: number;
+  traffic_progress_pct: number;
+  reads_24h: number;
+  reads_total: number;
+  days_to_sunset?: number | null;
+  overdue: boolean;
+  latest_backport?: ChannelBackport | null;
+}
+
+export interface ChannelConsumer {
+  id: string;
+  channel_id: string;
+  consumer_name: string;
+  consumer_kind: string;
+  owner: string;
+  contact_channel?: string | null;
+  migration_status: ConsumerStatus | string;
+  read_count_total: number;
+  read_count_24h: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  migrated_at?: string | null;
+  metadata_json: unknown;
+}
+
+export interface ChannelDetail {
+  channel: ReleaseChannel;
+  consumers: ChannelConsumer[];
+  backports: ChannelBackport[];
+}
+
+export interface CreateChannelInput {
+  catalog_id: string;
+  logical_asset: string;
+  channel_name: string;
+  channel_tier?: ChannelTier;
+  backing_mode?: ChannelBackingMode;
+  target_fqn: string;
+  source_table?: string;
+  iceberg_ref?: string;
+  schema_version?: string;
+  pinned_bundle_sha256?: string;
+  migration_id?: string;
+  auto_backport?: boolean;
+  sunset_at?: string;
+  sunset_policy?: string;
+  compat_columns?: string[];
+  create_compat_view?: boolean;
+}
+
+export interface AddConsumerInput {
+  consumer_name: string;
+  consumer_kind?: string;
+  owner?: string;
+  contact_channel?: string;
+  migration_status?: ConsumerStatus;
+  initial_reads?: number;
+}
+
+export interface HeartbeatInput {
+  consumer_name: string;
+  consumer_kind?: string;
+  owner?: string;
+  query_engine?: string;
+  rows_scanned?: number;
+  read_count?: number;
+}
+
+// ---------------------------------------------------------------------------
+// GitOps (iceage-ops/src/gitops.rs)
+// ---------------------------------------------------------------------------
+
+export interface GitOpsSummary {
+  catalogs: number;
+  storage_routes: number;
+  guardrails: number;
+  hooks: number;
+  workflows: number;
+  integrations: number;
+  migrations: number;
+  release_channels: number;
+  webhooks: number;
+  role_bindings: number;
+  trusted_keys: number;
+  manifests: number;
+  secret_placeholders: number;
+}
+
+export interface GitOpsBundle {
+  exported_at: string;
+  files: Record<string, string>;
+  secret_placeholders: string[];
+  summary: GitOpsSummary;
+}
+
+export interface GitOpsExportInput {
+  repo_id: string;
+  branch?: string;
+  subpath?: string;
+  commit_message?: string;
+  push?: boolean;
+}
+
+export interface GitOpsExportResult {
+  branch: string;
+  commit_sha: string;
+  files_written: number;
+  pushed: boolean;
+  secret_placeholders: string[];
+  summary: GitOpsSummary;
+  files: string[];
+}
+
+export interface GitOpsImportInput {
+  repo_id?: string;
+  git_ref?: string;
+  subpath?: string;
+  files?: Record<string, string>;
+  env_overrides?: Record<string, string>;
+  dry_run?: boolean;
+}
+
+export interface GitOpsDiffItem {
+  resource_type: string;
+  resource_id: string;
+  action: 'create' | 'update' | 'unchanged' | string;
+  detail: string;
+}
+
+export interface GitOpsPlan {
+  actions: GitOpsDiffItem[];
+  summary: { create: number; update: number; unchanged: number };
+  warnings: string[];
+  missing_secrets: string[];
+}
+
+export interface GitOpsImportResult {
+  applied: boolean;
+  dry_run: boolean;
+  plan: GitOpsPlan;
+}
+
+// ---------------------------------------------------------------------------
+// Demo seeder (iceage-server/src/demo.rs)
+// ---------------------------------------------------------------------------
+
+export interface SeedMultibranchResponse {
+  ok: boolean;
+  catalog_id: string;
+  target_table: string;
+  compat_view: string;
+  sail_used: boolean;
+  signing_key_id: string;
+  v1_snapshot_id: string;
+  branches: string[];
+  channels: string[];
+  prs: Array<{ id: string; number: number; status: string; branch: string; [k: string]: unknown }>;
+  gitops_repo: { id?: string; name?: string; [k: string]: unknown } | null;
 }

@@ -21,6 +21,8 @@ interface PullRequestsTabProps {
   namespaces: TreeNamespace[];
   onRefreshPrs: () => Promise<void>;
   notify: (tone: 'ok' | 'error' | 'info' | 'warn', title: string, detail?: string) => void;
+  /** Deep-link from Mission Control / Branch Topology. */
+  focusPrId?: string | null;
 }
 
 export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
@@ -29,9 +31,17 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
   namespaces,
   onRefreshPrs,
   notify,
+  focusPrId,
 }) => {
   const [filterStatus, setFilterStatus] = useState<'ALL' | 'OPEN' | 'MERGED' | 'CLOSED'>('ALL');
-  const [selectedPrId, setSelectedPrId] = useState<string | null>(null);
+  const [selectedPrId, setSelectedPrId] = useState<string | null>(focusPrId ?? null);
+
+  useEffect(() => {
+    if (focusPrId) {
+      setFilterStatus('ALL');
+      setSelectedPrId(focusPrId);
+    }
+  }, [focusPrId]);
   const [selectedPr, setSelectedPr] = useState<PullRequest | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);

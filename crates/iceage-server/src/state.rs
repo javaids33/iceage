@@ -1,21 +1,35 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 
+use chrono::Utc;
 use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
 
 use iceage_cicd::alerts::AlertEngine;
+use iceage_cicd::channels::ChannelEngine;
 use iceage_cicd::hooks::HookEngine;
 use iceage_cicd::migrations::MigrationEngine;
 use iceage_cicd::workflows::WorkflowEngine;
-use iceage_core::keyring::{public_id, signing_key_from_hex, KeyStatus, Keyring, TrustedKey};
+use iceage_core::bundle::Bundle;
+use iceage_core::keyring::{
+    public_id, sign_bundle, signing_key_from_hex, KeyStatus, Keyring, TrustedKey,
+    VaultTransitSigner,
+};
 use iceage_core::plugin::PluginInfo;
+use iceage_core::rbac::AuthMode;
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::polyglot::PolyglotConfig;
 use iceage_exec::sail::SailClient;
 use iceage_ops::plugins::PluginRegistry;
 use iceage_storage::db::{CatalogRecord, StateDb};
 use iceage_storage::iceberg::IcebergRestClient;
+use iceage_storage::postgres::{detect_backend_from_env, DbBackendInfo};
 use iceage_storage::routes::StorageRouter;
+
+pub const SCHEDULER_LEASE_NAME: &str = "background-scheduler";
+pub const SCHEDULER_LEASE_TTL_SECS: i64 = 45;
 
 const DEFAULT_WORKFLOW_YAML: &str = r#"name: iceage-data-ci
 on:
@@ -39,6 +53,120 @@ jobs:
         uses: iceage/evaluate-guardrails@v1
 "#;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthConfig {
+    pub mode: AuthMode,
+    pub oidc_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_audience: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_jwks_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_client_id: Option<String>,
+    pub github_sso_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_client_id: Option<String>,
+    pub bootstrap_admin_token_configured: bool,
+}
+
+impl AuthConfig {
+    pub fn from_env() -> Self {
+        let non_empty = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let oidc_issuer = non_empty("ICEAGE_OIDC_ISSUER");
+        let oidc_audience = non_empty("ICEAGE_OIDC_AUDIENCE");
+        let oidc_jwks_url = non_empty("ICEAGE_OIDC_JWKS_URL");
+        let oidc_client_id = non_empty("ICEAGE_OIDC_CLIENT_ID");
+        let github_client_id = non_empty("ICEAGE_GITHUB_CLIENT_ID");
+        let bootstrap_admin_token_configured = non_empty("ICEAGE_BOOTSTRAP_ADMIN_TOKEN").is_some();
+
+        Self {
+            mode: AuthMode::from_env(),
+            oidc_configured: oidc_issuer.is_some()
+                && (oidc_jwks_url.is_some() || oidc_client_id.is_some()),
+            oidc_issuer,
+            oidc_audience,
+            oidc_jwks_url,
+            oidc_client_id,
+            github_sso_configured: github_client_id.is_some(),
+            github_client_id,
+            bootstrap_admin_token_configured,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SchedulerRuntimeState {
+    pub holder_id: String,
+    pub db_backend: DbBackendInfo,
+    paused: Arc<AtomicBool>,
+    leader: Arc<AtomicBool>,
+    fencing_token: Arc<AtomicI64>,
+    last_tick_at: Arc<RwLock<Option<String>>>,
+}
+
+impl SchedulerRuntimeState {
+    pub fn new() -> Self {
+        let holder_id = std::env::var("ICEAGE_INSTANCE_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("iceage-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        Self {
+            holder_id,
+            db_backend: detect_backend_from_env(),
+            paused: Arc::new(AtomicBool::new(false)),
+            leader: Arc::new(AtomicBool::new(false)),
+            fencing_token: Arc::new(AtomicI64::new(0)),
+            last_tick_at: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused(&self, val: bool) {
+        self.paused.store(val, Ordering::SeqCst);
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::SeqCst)
+    }
+
+    pub fn set_leader(&self, val: bool, fencing_token: i64) {
+        self.leader.store(val, Ordering::SeqCst);
+        if val {
+            self.fencing_token.store(fencing_token, Ordering::SeqCst);
+        }
+    }
+
+    pub fn fencing_token(&self) -> i64 {
+        self.fencing_token.load(Ordering::SeqCst)
+    }
+
+    pub fn last_tick_at(&self) -> Option<String> {
+        self.last_tick_at.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn record_tick(&self) {
+        if let Ok(mut guard) = self.last_tick_at.write() {
+            *guard = Some(Utc::now().to_rfc3339());
+        }
+    }
+}
+
+impl Default for SchedulerRuntimeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<StateDb>,
@@ -47,9 +175,12 @@ pub struct AppState {
     pub hooks: HookEngine,
     pub workflows: WorkflowEngine,
     pub migrations: MigrationEngine,
+    pub channels: ChannelEngine,
     pub data_dir: PathBuf,
     pub keys_dir: PathBuf,
     pub polyglot: PolyglotConfig,
+    pub auth_config: AuthConfig,
+    pub scheduler: SchedulerRuntimeState,
 }
 
 impl AppState {
@@ -74,8 +205,11 @@ impl AppState {
         let hooks = HookEngine::new(db.clone());
         let workflows = WorkflowEngine::new(db.clone());
         let migrations = MigrationEngine::new(db.clone());
+        let channels = ChannelEngine::new(db.clone());
         let plugins = Arc::new(PluginRegistry::new(db.clone()));
         let polyglot = PolyglotConfig::from_env(true);
+        let auth_config = AuthConfig::from_env();
+        let scheduler = SchedulerRuntimeState::new();
 
         let state = Self {
             db,
@@ -84,9 +218,12 @@ impl AppState {
             hooks,
             workflows,
             migrations,
+            channels,
             data_dir,
             keys_dir,
             polyglot,
+            auth_config,
+            scheduler,
         };
 
         state.ensure_default_workflow()?;
@@ -166,13 +303,18 @@ impl AppState {
         Ok(())
     }
 
-    pub fn load_signing_key(&self, key_id_or_pub: Option<&str>) -> Result<(TrustedKey, SigningKey)> {
+    pub fn load_signing_key(
+        &self,
+        key_id_or_pub: Option<&str>,
+    ) -> Result<(TrustedKey, SigningKey)> {
         let keys = self.db.list_trusted_keys()?;
         if let Some(requested) = key_id_or_pub.map(str::trim).filter(|s| !s.is_empty()) {
             let entry = keys
                 .into_iter()
                 .find(|k| k.key_id == requested || k.public_key_hex.eq_ignore_ascii_case(requested))
-                .ok_or_else(|| IceAgeError::NotFound(format!("signing key {requested:?} not found")))?;
+                .ok_or_else(|| {
+                    IceAgeError::NotFound(format!("signing key {requested:?} not found"))
+                })?;
             if entry.status != KeyStatus::Active {
                 return Err(IceAgeError::Keyring(format!(
                     "signing key '{}' has status {}; must be ACTIVE",
@@ -184,7 +326,6 @@ impl AppState {
             return Ok((entry, sk));
         }
 
-        // Auto-select first ACTIVE key that has an available local private key
         for entry in keys.into_iter().filter(|k| k.status == KeyStatus::Active) {
             if let Ok(sk) = self.read_private_key_for(&entry) {
                 return Ok((entry, sk));
@@ -194,6 +335,36 @@ impl AppState {
         Err(IceAgeError::InvalidInput(
             "No ACTIVE Ed25519 signing key with a local private key is available. Generate one in Settings -> Ed25519 Keys or run 'iceage keys generate'.".into(),
         ))
+    }
+
+    pub async fn sign_bundle_with_key(
+        &self,
+        bundle: &Bundle,
+        key_id_or_pub: Option<&str>,
+    ) -> Result<(TrustedKey, BTreeMap<String, String>)> {
+        if let Some(requested) = key_id_or_pub.map(str::trim).filter(|s| !s.is_empty()) {
+            let keys = self.db.list_trusted_keys()?;
+            if let Some(entry) = keys
+                .into_iter()
+                .find(|k| k.key_id == requested || k.public_key_hex.eq_ignore_ascii_case(requested))
+            {
+                if entry.status != KeyStatus::Active {
+                    return Err(IceAgeError::Keyring(format!(
+                        "signing key '{}' has status {}; must be ACTIVE",
+                        entry.key_id,
+                        entry.status.as_str()
+                    )));
+                }
+                if entry.provider == "hashicorp_vault" {
+                    let signer = VaultTransitSigner::from_trusted_key(&entry)?;
+                    let props = signer.sign_bundle(bundle, &entry).await?;
+                    return Ok((entry, props));
+                }
+            }
+        }
+        let (entry, sk) = self.load_signing_key(key_id_or_pub)?;
+        let props = sign_bundle(bundle, &sk)?;
+        Ok((entry, props))
     }
 
     fn read_private_key_for(&self, entry: &TrustedKey) -> Result<SigningKey> {

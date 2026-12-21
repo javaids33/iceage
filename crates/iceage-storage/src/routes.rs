@@ -271,13 +271,9 @@ impl StorageRouter {
         } else {
             uri_scheme_and_authority(prefix_uri)?
         };
-        let metas: Vec<_> = store
-            .list(Some(&path))
-            .try_collect()
-            .await
-            .map_err(|e| {
-                IceAgeError::Storage(format!("object_store LIST {prefix_uri} failed: {e}"))
-            })?;
+        let metas: Vec<_> = store.list(Some(&path)).try_collect().await.map_err(|e| {
+            IceAgeError::Storage(format!("object_store LIST {prefix_uri} failed: {e}"))
+        })?;
         Ok(metas
             .into_iter()
             .map(|m| {
@@ -293,8 +289,8 @@ impl StorageRouter {
 }
 
 fn uri_scheme_and_authority(uri: &str) -> Result<String> {
-    let url = Url::parse(uri)
-        .map_err(|e| IceAgeError::Storage(format!("invalid URI {uri:?}: {e}")))?;
+    let url =
+        Url::parse(uri).map_err(|e| IceAgeError::Storage(format!("invalid URI {uri:?}: {e}")))?;
     let host = url.host_str().unwrap_or("");
     if host.is_empty() {
         Ok(format!("{}://", url.scheme()))
@@ -304,8 +300,8 @@ fn uri_scheme_and_authority(uri: &str) -> Result<String> {
 }
 
 fn uri_to_object_path(uri: &str) -> Result<ObjectPath> {
-    let url = Url::parse(uri)
-        .map_err(|e| IceAgeError::Storage(format!("invalid URI {uri:?}: {e}")))?;
+    let url =
+        Url::parse(uri).map_err(|e| IceAgeError::Storage(format!("invalid URI {uri:?}: {e}")))?;
     let trimmed = url.path().trim_start_matches('/');
     ObjectPath::parse(trimmed)
         .map_err(|e| IceAgeError::Storage(format!("invalid object path in {uri:?}: {e}")))
@@ -321,7 +317,9 @@ fn local_rel_path(route: &StorageRouteConfig, uri: &str) -> Result<ObjectPath> {
 }
 
 fn cfg_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    val.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+    val.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
 }
 
 fn cfg_bool(val: &serde_json::Value, key: &str, default: bool) -> bool {
@@ -332,8 +330,8 @@ pub fn build_store_from_route(
     route: &StorageRouteConfig,
     uri: &str,
 ) -> Result<Arc<dyn ObjectStore>> {
-    let url = Url::parse(uri)
-        .map_err(|e| IceAgeError::Storage(format!("invalid URI {uri:?}: {e}")))?;
+    let url =
+        Url::parse(uri).map_err(|e| IceAgeError::Storage(format!("invalid URI {uri:?}: {e}")))?;
     let bucket_or_container = url
         .username()
         .is_empty()
@@ -342,8 +340,7 @@ pub fn build_store_from_route(
 
     match route.provider {
         StorageProvider::Minio | StorageProvider::AwsS3 => {
-            let bucket = cfg_str(&route.config_json, "bucket_name")
-                .unwrap_or(bucket_or_container);
+            let bucket = cfg_str(&route.config_json, "bucket_name").unwrap_or(bucket_or_container);
             let mut builder = AmazonS3Builder::new().with_bucket_name(bucket);
             if let Some(region) = cfg_str(&route.config_json, "region") {
                 builder = builder.with_region(region);
@@ -390,8 +387,8 @@ pub fn build_store_from_route(
             Ok(Arc::new(store))
         }
         StorageProvider::AzureBlob => {
-            let container = cfg_str(&route.config_json, "container_name")
-                .unwrap_or(bucket_or_container);
+            let container =
+                cfg_str(&route.config_json, "container_name").unwrap_or(bucket_or_container);
             let mut builder = MicrosoftAzureBuilder::new().with_container_name(container);
             if let Some(acct) = cfg_str(&route.config_json, "account_name") {
                 builder = builder.with_account(acct);
@@ -429,8 +426,7 @@ pub fn build_store_from_route(
             Ok(Arc::new(store))
         }
         StorageProvider::GcpGcs => {
-            let bucket = cfg_str(&route.config_json, "bucket_name")
-                .unwrap_or(bucket_or_container);
+            let bucket = cfg_str(&route.config_json, "bucket_name").unwrap_or(bucket_or_container);
             let mut builder = GoogleCloudStorageBuilder::new().with_bucket_name(bucket);
             if let Some(sa_path) = cfg_str(&route.config_json, "service_account_path") {
                 builder = builder.with_service_account_path(sa_path);
@@ -463,7 +459,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn route(id: &str, prefix: &str, provider: StorageProvider, cfg: serde_json::Value, creds: serde_json::Value) -> StorageRouteConfig {
+    fn route(
+        id: &str,
+        prefix: &str,
+        provider: StorageProvider,
+        cfg: serde_json::Value,
+        creds: serde_json::Value,
+    ) -> StorageRouteConfig {
         StorageRouteConfig {
             id: id.into(),
             name: id.into(),
@@ -481,18 +483,54 @@ mod tests {
         let store_a = Arc::new(InMemory::new());
         let store_b = Arc::new(InMemory::new());
         let router = StorageRouter::new(vec![
-            route("wh", "s3://warehouse/", StorageProvider::Minio, json!({"endpoint":"http://127.0.0.1:19000"}), json!({"access_key_id":"admin","secret_access_key":"password"})),
-            route("other", "s3://othersite/", StorageProvider::Minio, json!({"endpoint":"http://127.0.0.1:19000"}), json!({"access_key_id":"admin","secret_access_key":"password"})),
+            route(
+                "wh",
+                "s3://warehouse/",
+                StorageProvider::Minio,
+                json!({"endpoint":"http://127.0.0.1:19000"}),
+                json!({"access_key_id":"admin","secret_access_key":"password"}),
+            ),
+            route(
+                "other",
+                "s3://othersite/",
+                StorageProvider::Minio,
+                json!({"endpoint":"http://127.0.0.1:19000"}),
+                json!({"access_key_id":"admin","secret_access_key":"password"}),
+            ),
         ])
         .with_memory_store("s3://warehouse/", store_a)
         .with_memory_store("s3://othersite/", store_b);
 
-        router.put_bytes("s3://warehouse/story/anomalies/data.txt", b"site-a".to_vec()).await.unwrap();
-        router.put_bytes("s3://othersite/iot/anomalies/data.txt", b"site-b".to_vec()).await.unwrap();
+        router
+            .put_bytes(
+                "s3://warehouse/story/anomalies/data.txt",
+                b"site-a".to_vec(),
+            )
+            .await
+            .unwrap();
+        router
+            .put_bytes("s3://othersite/iot/anomalies/data.txt", b"site-b".to_vec())
+            .await
+            .unwrap();
 
-        assert_eq!(router.get_bytes("s3://warehouse/story/anomalies/data.txt").await.unwrap(), Bytes::from_static(b"site-a"));
-        assert_eq!(router.get_bytes("s3://othersite/iot/anomalies/data.txt").await.unwrap(), Bytes::from_static(b"site-b"));
-        assert!(router.exists("s3://warehouse/story/anomalies/data.txt").await.unwrap());
+        assert_eq!(
+            router
+                .get_bytes("s3://warehouse/story/anomalies/data.txt")
+                .await
+                .unwrap(),
+            Bytes::from_static(b"site-a")
+        );
+        assert_eq!(
+            router
+                .get_bytes("s3://othersite/iot/anomalies/data.txt")
+                .await
+                .unwrap(),
+            Bytes::from_static(b"site-b")
+        );
+        assert!(router
+            .exists("s3://warehouse/story/anomalies/data.txt")
+            .await
+            .unwrap());
         assert!(!router.exists("s3://warehouse/missing.txt").await.unwrap());
     }
 
@@ -593,7 +631,10 @@ mod tests {
         )]);
 
         let file_uri = "local://warehouse/subpath/ns/tbl/part-0.parquet";
-        router.put_bytes(file_uri, b"pq-bytes".to_vec()).await.unwrap();
+        router
+            .put_bytes(file_uri, b"pq-bytes".to_vec())
+            .await
+            .unwrap();
         let listed = router
             .list_prefix("local://warehouse/subpath/ns/tbl/")
             .await

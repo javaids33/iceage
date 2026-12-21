@@ -8,6 +8,7 @@ use clap::Parser;
 use serde_json::{json, Value};
 
 use iceage_cicd::alerts::UpsertWebhookRequest;
+use iceage_cicd::channels::{CreateChannelRequest, HeartbeatRequest};
 use iceage_cicd::guardrails::{
     compute_schema_diff, evaluate_guardrails, resolve_guardrail_for_target, upsert_guardrail,
     GuardrailEvalInput, SchemaDiff, TargetGuardrailInput, UpsertGuardrailRequest,
@@ -26,7 +27,13 @@ use iceage_core::security::{redact_secrets, validate_identifier};
 use iceage_exec::git_repo::{list_commits, package_from_git, sync_repo};
 use iceage_exec::runner::{execute_bundle_on_branch, BuildBranchOptions, ExecContext};
 use iceage_exec::sail::arrow_diff_rows;
-use iceage_ops::health::{evaluate_catalog_health, list_latest_health, summarize_health, HealthEvalContext};
+use iceage_ops::gitops::{
+    apply_gitops_import, export_deployment_snapshot, export_to_git_branch_at,
+    load_bundle_from_git_branch, plan_gitops_import,
+};
+use iceage_ops::health::{
+    evaluate_catalog_health, list_latest_health, summarize_health, HealthEvalContext,
+};
 use iceage_ops::integrations::{
     list_integration_runs, list_integrations, run_integration, upsert_integration,
     IntegrationExecContext, UpsertIntegrationRequest,
@@ -36,9 +43,9 @@ use iceage_storage::dag::reconstruct_table_dag;
 use iceage_storage::iceberg::{find_code, scan_table};
 
 use cli::{
-    AlertCommands, Cli, Commands, DiffArgs, GuardrailCommands, HealthArgs, HookCommands,
-    IntegrationCommands, KeyCommands, LogArgs, MigrateCommands, PluginCommands, PrCommands,
-    RevertArgs, RunArgs, SyncArgs,
+    AlertCommands, AuditCommands, ChannelCommands, Cli, Commands, DemoCommands, DiffArgs,
+    GitopsCommands, GuardrailCommands, HealthArgs, HookCommands, IntegrationCommands, KeyCommands,
+    LogArgs, MigrateCommands, PluginCommands, PrCommands, RevertArgs, RunArgs, SyncArgs,
 };
 
 fn build_env_filter(json_mode: bool) -> tracing_subscriber::EnvFilter {
@@ -90,7 +97,10 @@ fn resolve_data_dir(state_db: Option<&Path>) -> PathBuf {
 
 fn print_out(json_mode: bool, val: &Value, human: impl FnOnce()) {
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into()));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into())
+        );
     } else {
         human();
     }
@@ -105,27 +115,41 @@ fn parse_git_spec(spec: &str) -> Result<(String, String)> {
 
 struct ApiClient {
     base: String,
+    token: Option<String>,
     http: reqwest::Client,
 }
 
 impl ApiClient {
-    fn new(base: &str) -> Self {
+    fn new(base: &str, token: Option<&str>) -> Self {
         Self {
             base: base.trim_end_matches('/').to_string(),
+            token: token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             http: reqwest::Client::new(),
         }
     }
 
+    fn attach_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(ref tok) = self.token {
+            req.header("Authorization", format!("Bearer {tok}"))
+        } else {
+            req
+        }
+    }
+
     async fn get(&self, path: &str) -> Result<Value> {
-        let resp = self.http.get(format!("{}{path}", self.base)).send().await?;
+        let resp = self
+            .attach_auth(self.http.get(format!("{}{path}", self.base)))
+            .send()
+            .await?;
         self.decode_resp(resp).await
     }
 
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         let resp = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .json(&body)
+            .attach_auth(self.http.post(format!("{}{path}", self.base)).json(&body))
             .send()
             .await?;
         self.decode_resp(resp).await
@@ -133,16 +157,17 @@ impl ApiClient {
 
     async fn put(&self, path: &str, body: Value) -> Result<Value> {
         let resp = self
-            .http
-            .put(format!("{}{path}", self.base))
-            .json(&body)
+            .attach_auth(self.http.put(format!("{}{path}", self.base)).json(&body))
             .send()
             .await?;
         self.decode_resp(resp).await
     }
 
     async fn del(&self, path: &str) -> Result<Value> {
-        let resp = self.http.delete(format!("{}{path}", self.base)).send().await?;
+        let resp = self
+            .attach_auth(self.http.delete(format!("{}{path}", self.base)))
+            .send()
+            .await?;
         self.decode_resp(resp).await
     }
 
@@ -151,10 +176,7 @@ impl ApiClient {
         let text = resp.text().await?;
         let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
         if !status.is_success() {
-            let msg = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&text);
+            let msg = val.get("error").and_then(|v| v.as_str()).unwrap_or(&text);
             bail!("HTTP {}: {}", status.as_u16(), msg);
         }
         Ok(val)
@@ -172,7 +194,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
     }
 
     if let Some(ref api_url) = cli.api_url {
-        let api = ApiClient::new(api_url);
+        let api = ApiClient::new(api_url, cli.token.as_deref());
         if run_remote(&api, &cli).await? {
             return Ok(());
         }
@@ -182,6 +204,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
     run_local(&state, &cli).await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_guardrail_payload(
     existing_list: &[Value],
     scope: &str,
@@ -193,6 +216,7 @@ fn merge_guardrail_payload(
     require_git_clean: Option<bool>,
     max_branch_age: Option<i64>,
     require_approvals: Option<i64>,
+    require_independent_approver: Option<bool>,
 ) -> Value {
     let base = existing_list
         .iter()
@@ -234,6 +258,10 @@ fn merge_guardrail_payload(
         .and_then(|g| g.get("require_approvals"))
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    let cur_independent = base
+        .and_then(|g| g.get("require_independent_approver"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     json!({
         "scope": scope,
@@ -245,6 +273,7 @@ fn merge_guardrail_payload(
         "require_git_clean": require_git_clean.unwrap_or(cur_git_clean),
         "max_branch_age_hours": max_branch_age.unwrap_or(cur_branch_age),
         "require_approvals": require_approvals.unwrap_or(cur_approvals),
+        "require_independent_approver": require_independent_approver.unwrap_or(cur_independent),
     })
 }
 
@@ -270,9 +299,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             let routes = api.get("/api/storage-routes").await?;
             let prs = api.get("/api/prs").await?;
             let alerts = api.get("/api/alerts?status=OPEN").await?;
-            let health = api
-                .get(&format!("/api/asset-health?catalog={cat}"))
-                .await?;
+            let health = api.get(&format!("/api/asset-health?catalog={cat}")).await?;
             let tree = api.get(&format!("/api/catalogs/{cat}/tree")).await.ok();
 
             let mut tables_count = 0usize;
@@ -334,7 +361,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
         Commands::Log(args) => {
             let query = if args.with_git { "?with_git=true" } else { "" };
             let detail = api
-                .get(&format!("/api/catalogs/{cat}/tables/{}{query}", args.table_fqn))
+                .get(&format!(
+                    "/api/catalogs/{cat}/tables/{}{query}",
+                    args.table_fqn
+                ))
                 .await?;
             let git_commits = detail
                 .get("git_commits")
@@ -434,7 +464,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             PrCommands::Approve { id, approver } => {
                 let pr = api
-                    .post(&format!("/api/prs/{id}/approve"), json!({ "approver": approver }))
+                    .post(
+                        &format!("/api/prs/{id}/approve"),
+                        json!({ "approver": approver }),
+                    )
                     .await?;
                 print_out(cli.json, &pr, || {
                     println!("Approved PR #{} [{}]", pr["number"], pr["status"]);
@@ -598,7 +631,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             MigrateCommands::Retire { id } => {
-                let m = api.post(&format!("/api/migrations/{id}/retire"), json!({})).await?;
+                let m = api
+                    .post(&format!("/api/migrations/{id}/retire"), json!({}))
+                    .await?;
                 print_out(cli.json, &m, || {
                     println!("Retired migration '{}' -> {}", m["name"], m["status"]);
                 });
@@ -655,7 +690,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             IntegrationCommands::Run { id } => {
-                let run = api.post(&format!("/api/integrations/{id}/run"), json!({})).await?;
+                let run = api
+                    .post(&format!("/api/integrations/{id}/run"), json!({}))
+                    .await?;
                 print_out(cli.json, &run, || {
                     println!(
                         "Integration run {} [{}] rows={}",
@@ -684,7 +721,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
         },
         Commands::Sync(args) => {
             if let Some(ref id) = args.integration {
-                let run = api.post(&format!("/api/integrations/{id}/run"), json!({})).await?;
+                let run = api
+                    .post(&format!("/api/integrations/{id}/run"), json!({}))
+                    .await?;
                 print_out(cli.json, &run, || {
                     println!(
                         "Synced '{}' [{}] rows={}",
@@ -699,13 +738,19 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 for i in list.as_array().into_iter().flatten() {
                     if i["enabled"].as_bool().unwrap_or(true) {
                         if let Some(id) = i["id"].as_str() {
-                            results.push(api.post(&format!("/api/integrations/{id}/run"), json!({})).await?);
+                            results.push(
+                                api.post(&format!("/api/integrations/{id}/run"), json!({}))
+                                    .await?,
+                            );
                         }
                     }
                 }
                 let val = Value::Array(results);
                 print_out(cli.json, &val, || {
-                    println!("Synced {} integration(s)", val.as_array().map(|a| a.len()).unwrap_or(0));
+                    println!(
+                        "Synced {} integration(s)",
+                        val.as_array().map(|a| a.len()).unwrap_or(0)
+                    );
                 });
             }
             Ok(true)
@@ -774,6 +819,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 require_git_clean,
                 max_branch_age,
                 require_approvals,
+                require_independent_approver,
             } => {
                 let current = api.get("/api/guardrails").await?;
                 let merged = merge_guardrail_payload(
@@ -787,6 +833,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     *require_git_clean,
                     *max_branch_age,
                     *require_approvals,
+                    *require_independent_approver,
                 );
                 let updated = api.put("/api/guardrails", merged).await?;
                 print_out(cli.json, &updated, || {
@@ -877,12 +924,16 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             AlertCommands::Ack { id } => {
-                let a = api.post(&format!("/api/alerts/{id}/ack"), json!({})).await?;
+                let a = api
+                    .post(&format!("/api/alerts/{id}/ack"), json!({}))
+                    .await?;
                 print_out(cli.json, &a, || println!("Alert {id} ACKED"));
                 Ok(true)
             }
             AlertCommands::Resolve { id } => {
-                let a = api.post(&format!("/api/alerts/{id}/resolve"), json!({})).await?;
+                let a = api
+                    .post(&format!("/api/alerts/{id}/resolve"), json!({}))
+                    .await?;
                 print_out(cli.json, &a, || println!("Alert {id} RESOLVED"));
                 Ok(true)
             }
@@ -926,9 +977,14 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             AlertCommands::TestWebhook { id } => {
-                let res = api.post(&format!("/api/webhooks/{id}/test"), json!({})).await?;
+                let res = api
+                    .post(&format!("/api/webhooks/{id}/test"), json!({}))
+                    .await?;
                 print_out(cli.json, &res, || {
-                    println!("Webhook test ok={} status={}", res["ok"], res["http_status"]);
+                    println!(
+                        "Webhook test ok={} status={}",
+                        res["ok"], res["http_status"]
+                    );
                 });
                 Ok(true)
             }
@@ -1007,7 +1063,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             KeyCommands::Rotate { key_id } => {
-                let k = api.post(&format!("/api/keys/{key_id}/rotate"), json!({})).await?;
+                let k = api
+                    .post(&format!("/api/keys/{key_id}/rotate"), json!({}))
+                    .await?;
                 print_out(cli.json, &k, || {
                     println!("Rotated {key_id} -> new ACTIVE key {}", k["key_id"]);
                 });
@@ -1064,14 +1122,20 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             PluginCommands::Enable { id } => {
                 let p = api
-                    .post(&format!("/api/plugins/{id}/toggle"), json!({ "enabled": true }))
+                    .post(
+                        &format!("/api/plugins/{id}/toggle"),
+                        json!({ "enabled": true }),
+                    )
                     .await?;
                 print_out(cli.json, &p, || println!("Enabled plugin {id}"));
                 Ok(true)
             }
             PluginCommands::Disable { id } => {
                 let p = api
-                    .post(&format!("/api/plugins/{id}/toggle"), json!({ "enabled": false }))
+                    .post(
+                        &format!("/api/plugins/{id}/toggle"),
+                        json!({ "enabled": false }),
+                    )
                     .await?;
                 print_out(cli.json, &p, || println!("Disabled plugin {id}"));
                 Ok(true)
@@ -1109,6 +1173,383 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
         },
+        Commands::Channels { action } => match action {
+            ChannelCommands::List { asset } => {
+                let mut qs = vec![format!("catalog_id={cat}")];
+                if let Some(a) = asset {
+                    qs.push(format!("logical_asset={a}"));
+                }
+                let list = api.get(&format!("/api/channels?{}", qs.join("&"))).await?;
+                print_out(cli.json, &list, || {
+                    for c in list.as_array().into_iter().flatten() {
+                        println!(
+                            "{} [{}] {}:{} -> {} (consumers={} progress={}%)",
+                            c["id"].as_str().unwrap_or(""),
+                            c["channel_tier"].as_str().unwrap_or(""),
+                            c["logical_asset"].as_str().unwrap_or(""),
+                            c["channel_name"].as_str().unwrap_or(""),
+                            c["target_fqn"].as_str().unwrap_or(""),
+                            c["consumers_total"],
+                            c["consumer_progress_pct"],
+                        );
+                    }
+                });
+                Ok(true)
+            }
+            ChannelCommands::Create {
+                asset,
+                name,
+                tier,
+                backing_mode,
+                target,
+                source_table,
+                iceberg_ref,
+                schema_version,
+                sunset,
+                sunset_policy,
+                create_compat_view,
+            } => {
+                let ch = api
+                    .post(
+                        "/api/channels",
+                        json!({
+                            "catalog_id": cat,
+                            "logical_asset": asset,
+                            "channel_name": name,
+                            "channel_tier": tier,
+                            "backing_mode": backing_mode,
+                            "target_fqn": target,
+                            "source_table": source_table,
+                            "iceberg_ref": iceberg_ref,
+                            "schema_version": schema_version,
+                            "sunset_at": sunset,
+                            "sunset_policy": sunset_policy,
+                            "create_compat_view": create_compat_view,
+                        }),
+                    )
+                    .await?;
+                print_out(cli.json, &ch, || {
+                    println!(
+                        "Saved channel '{}:{}' [{}] ({})",
+                        ch["logical_asset"].as_str().unwrap_or(asset),
+                        ch["channel_name"].as_str().unwrap_or(name),
+                        ch["channel_tier"].as_str().unwrap_or(tier),
+                        ch["id"].as_str().unwrap_or(""),
+                    );
+                });
+                Ok(true)
+            }
+            ChannelCommands::Show { id } => {
+                let detail = api.get(&format!("/api/channels/{id}")).await?;
+                print_out(cli.json, &detail, || {
+                    let ch = &detail["channel"];
+                    println!(
+                        "Channel {}:{} [{}] target={} mode={} consumers={} progress={}%",
+                        ch["logical_asset"].as_str().unwrap_or(""),
+                        ch["channel_name"].as_str().unwrap_or(""),
+                        ch["channel_tier"].as_str().unwrap_or(""),
+                        ch["target_fqn"].as_str().unwrap_or(""),
+                        ch["backing_mode"].as_str().unwrap_or(""),
+                        ch["consumers_total"],
+                        ch["consumer_progress_pct"],
+                    );
+                });
+                Ok(true)
+            }
+            ChannelCommands::Backport { id, source } => {
+                let bp = api
+                    .post(
+                        &format!("/api/channels/{id}/backport"),
+                        json!({ "source_channel_id": source, "trigger_kind": "cli" }),
+                    )
+                    .await?;
+                print_out(cli.json, &bp, || {
+                    println!(
+                        "Backport {} [{}] source_snap={} target_snap={}",
+                        bp["id"].as_str().unwrap_or(""),
+                        bp["status"].as_str().unwrap_or(""),
+                        bp["source_snapshot_id"],
+                        bp["target_snapshot_id"],
+                    );
+                });
+                Ok(true)
+            }
+            ChannelCommands::Promote {
+                id,
+                tier,
+                schema_version,
+            } => {
+                let ch = api
+                    .post(
+                        &format!("/api/channels/{id}/promote"),
+                        json!({ "tier": tier, "schema_version": schema_version }),
+                    )
+                    .await?;
+                print_out(cli.json, &ch, || {
+                    println!(
+                        "Promoted channel '{}' -> {}",
+                        ch["channel_name"].as_str().unwrap_or(id),
+                        ch["channel_tier"].as_str().unwrap_or(""),
+                    );
+                });
+                Ok(true)
+            }
+            ChannelCommands::Retire { id, force } => {
+                let ch = api
+                    .post(
+                        &format!("/api/channels/{id}/retire"),
+                        json!({ "force": force }),
+                    )
+                    .await?;
+                print_out(cli.json, &ch, || {
+                    println!(
+                        "Retired channel '{}' -> {}",
+                        ch["channel_name"].as_str().unwrap_or(id),
+                        ch["channel_tier"].as_str().unwrap_or("RETIRED"),
+                    );
+                });
+                Ok(true)
+            }
+            ChannelCommands::Consumers { id } => {
+                let list = api.get(&format!("/api/channels/{id}/consumers")).await?;
+                print_out(cli.json, &list, || {
+                    for c in list.as_array().into_iter().flatten() {
+                        println!(
+                            "{} [{}] kind={} owner={} reads_total={}",
+                            c["consumer_name"].as_str().unwrap_or(""),
+                            c["migration_status"].as_str().unwrap_or(""),
+                            c["consumer_kind"].as_str().unwrap_or(""),
+                            c["owner"].as_str().unwrap_or(""),
+                            c["read_count_total"],
+                        );
+                    }
+                });
+                Ok(true)
+            }
+            ChannelCommands::Heartbeat {
+                id,
+                consumer,
+                kind,
+                owner,
+                engine,
+                reads,
+                rows_scanned,
+            } => {
+                let rec = api
+                    .post(
+                        &format!("/api/channels/{id}/consumers/heartbeat"),
+                        json!({
+                            "consumer_name": consumer,
+                            "consumer_kind": kind,
+                            "owner": owner,
+                            "query_engine": engine,
+                            "read_count": reads,
+                            "rows_scanned": rows_scanned,
+                        }),
+                    )
+                    .await?;
+                print_out(cli.json, &rec, || {
+                    println!(
+                        "Recorded heartbeat for '{}' total_reads={}",
+                        rec["consumer_name"].as_str().unwrap_or(consumer),
+                        rec["read_count_total"],
+                    );
+                });
+                Ok(true)
+            }
+            ChannelCommands::MarkMigrated {
+                id,
+                consumer,
+                status,
+            } => {
+                let rec = api
+                    .post(
+                        &format!("/api/channels/{id}/consumers/{consumer}/status"),
+                        json!({ "status": status }),
+                    )
+                    .await?;
+                print_out(cli.json, &rec, || {
+                    println!(
+                        "Consumer '{}' -> {}",
+                        rec["consumer_name"].as_str().unwrap_or(consumer),
+                        rec["migration_status"].as_str().unwrap_or(status),
+                    );
+                });
+                Ok(true)
+            }
+        },
+        Commands::Gitops { action } => match action {
+            GitopsCommands::Export {
+                repo,
+                branch,
+                subpath,
+                push,
+                message,
+                out,
+            } => {
+                if let Some(dir) = out {
+                    let bundle = api.get("/api/gitops/bundle").await?;
+                    write_gitops_bundle_to_dir(&bundle, dir)?;
+                    print_out(cli.json, &bundle, || {
+                        println!("Exported GitOps bundle to {}", dir.display());
+                    });
+                    return Ok(true);
+                }
+                let repo_id = repo
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("provide --repo <id_or_name> or --out <dir>"))?;
+                let res = api
+                    .post(
+                        "/api/gitops/export",
+                        json!({
+                            "repo_id": repo_id,
+                            "branch": branch,
+                            "subpath": subpath,
+                            "push": push,
+                            "commit_message": message,
+                        }),
+                    )
+                    .await?;
+                print_out(cli.json, &res, || {
+                    println!(
+                        "Exported GitOps snapshot to branch '{}' commit={} files={}",
+                        res["branch"].as_str().unwrap_or(branch),
+                        res["commit_sha"].as_str().unwrap_or(""),
+                        res["files_written"],
+                    );
+                });
+                Ok(true)
+            }
+            GitopsCommands::Diff {
+                repo,
+                git_ref,
+                subpath,
+                dir,
+            } => {
+                let body = if let Some(d) = dir {
+                    let files = read_gitops_files_from_dir(d)?;
+                    json!({ "files": files })
+                } else {
+                    json!({
+                        "repo_id": repo,
+                        "git_ref": git_ref,
+                        "subpath": subpath,
+                    })
+                };
+                let plan = api.post("/api/gitops/plan", body).await?;
+                print_out(cli.json, &plan, || {
+                    println!(
+                        "GitOps Plan: create={} update={} unchanged={} missing_secrets={}",
+                        plan["summary"]["create"],
+                        plan["summary"]["update"],
+                        plan["summary"]["unchanged"],
+                        plan["missing_secrets"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0),
+                    );
+                });
+                Ok(true)
+            }
+            GitopsCommands::Import {
+                repo,
+                git_ref,
+                subpath,
+                dir,
+                dry_run,
+            } => {
+                let body = if let Some(d) = dir {
+                    let files = read_gitops_files_from_dir(d)?;
+                    json!({ "files": files, "dry_run": dry_run })
+                } else {
+                    json!({
+                        "repo_id": repo,
+                        "git_ref": git_ref,
+                        "subpath": subpath,
+                        "dry_run": dry_run,
+                    })
+                };
+                let res = api.post("/api/gitops/import", body).await?;
+                print_out(cli.json, &res, || {
+                    println!(
+                        "GitOps Import applied={} dry_run={} create={} update={} unchanged={}",
+                        res["applied"],
+                        res["dry_run"],
+                        res["plan"]["summary"]["create"],
+                        res["plan"]["summary"]["update"],
+                        res["plan"]["summary"]["unchanged"],
+                    );
+                });
+                Ok(true)
+            }
+        },
+        Commands::Audit { action } => match action {
+            AuditCommands::List {
+                limit,
+                actor,
+                action: act,
+                resource_type,
+            } => {
+                let mut qs = vec![format!("limit={limit}")];
+                if let Some(a) = actor {
+                    qs.push(format!("actor={a}"));
+                }
+                if let Some(ac) = act {
+                    qs.push(format!("action={ac}"));
+                }
+                if let Some(rt) = resource_type {
+                    qs.push(format!("resource_type={rt}"));
+                }
+                let list = api
+                    .get(&format!("/api/audit-events?{}", qs.join("&")))
+                    .await?;
+                print_out(cli.json, &list, || {
+                    for ev in list.as_array().into_iter().flatten() {
+                        println!(
+                            "{} | {} ({}) | {} {} [{}]",
+                            ev["ts"].as_str().unwrap_or(""),
+                            ev["actor"].as_str().unwrap_or(""),
+                            ev["actor_role"].as_str().unwrap_or(""),
+                            ev["action"].as_str().unwrap_or(""),
+                            ev["resource_type"].as_str().unwrap_or(""),
+                            ev["outcome"].as_str().unwrap_or(""),
+                        );
+                    }
+                });
+                Ok(true)
+            }
+            AuditCommands::Verify => {
+                let res = api.get("/api/audit-events/verify").await?;
+                print_out(cli.json, &res, || {
+                    println!(
+                        "Audit Chain valid={} checked={}/{} head={}",
+                        res["valid"],
+                        res["checked_events"],
+                        res["total_events"],
+                        res["head_hash"].as_str().unwrap_or("-"),
+                    );
+                });
+                Ok(true)
+            }
+        },
+        Commands::Demo { action } => match action {
+            DemoCommands::SeedMultibranch => {
+                let res = api
+                    .post("/api/demo/seed-multibranch", json!({ "catalog_id": cat }))
+                    .await?;
+                print_out(cli.json, &res, || {
+                    println!(
+                        "Seeded multi-branch demo on {} -> {} (branches={})",
+                        res["catalog_id"].as_str().unwrap_or(cat),
+                        res["target_table"]
+                            .as_str()
+                            .unwrap_or("mart.orders_revenue"),
+                        res["branches"],
+                    );
+                });
+                Ok(true)
+            }
+        },
         Commands::Diff(_) | Commands::Run(_) | Commands::Serve(_) => Ok(false),
     }
 }
@@ -1130,6 +1571,10 @@ async fn run_local(state: &AppState, cli: &Cli) -> Result<()> {
         Commands::Alerts { action } => cmd_alerts(state, cli, action).await,
         Commands::Keys { action } => cmd_keys(state, cli, action).await,
         Commands::Plugins { action } => cmd_plugins(state, cli, action).await,
+        Commands::Channels { action } => cmd_channels(state, cli, action).await,
+        Commands::Gitops { action } => cmd_gitops(state, cli, action).await,
+        Commands::Audit { action } => cmd_audit(state, cli, action).await,
+        Commands::Demo { action } => cmd_demo(state, cli, action).await,
         Commands::Serve(_) => unreachable!(),
     }
 }
@@ -1223,7 +1668,9 @@ async fn cmd_log(state: &AppState, cli: &Cli, args: &LogArgs) -> Result<()> {
                         .find(|r| r.id == gp.repo_id || r.name == gp.repo_id)
                     {
                         if let Ok(path) = sync_repo(&repo, &state.repos_dir()).await {
-                            if let Ok(cs) = list_commits(&path, gp.subpath.as_deref(), args.limit).await {
+                            if let Ok(cs) =
+                                list_commits(&path, gp.subpath.as_deref(), args.limit).await
+                            {
                                 git_commits.extend(cs);
                             }
                         }
@@ -1252,13 +1699,19 @@ async fn cmd_log(state: &AppState, cli: &Cli, args: &LogArgs) -> Result<()> {
                 n.refs,
                 n.code_status,
                 n.code_version.as_deref().unwrap_or("-"),
-                n.signer.as_deref().map(|s| &s[..s.len().min(12)]).unwrap_or("-"),
+                n.signer
+                    .as_deref()
+                    .map(|s| &s[..s.len().min(12)])
+                    .unwrap_or("-"),
             );
         }
         if !git_commits.is_empty() {
             println!("Linked Git Commits:");
             for gc in &git_commits {
-                println!("  [{}] {} - {} ({})", gc.short_sha, gc.timestamp, gc.message, gc.author);
+                println!(
+                    "  [{}] {} - {} ({})",
+                    gc.short_sha, gc.timestamp, gc.message, gc.author
+                );
             }
         }
     });
@@ -1283,7 +1736,10 @@ async fn cmd_diff(state: &AppState, cli: &Cli, args: &DiffArgs) -> Result<()> {
                 .map(|s| s.snapshot_id)
                 .ok_or_else(|| anyhow!("snapshot {id} not found on {}", args.table_fqn))
         } else {
-            bail!("branch/ref or snapshot {spec:?} not found on {}", args.table_fqn)
+            bail!(
+                "branch/ref or snapshot {spec:?} not found on {}",
+                args.table_fqn
+            )
         }
     };
 
@@ -1314,8 +1770,14 @@ async fn cmd_diff(state: &AppState, cli: &Cli, args: &DiffArgs) -> Result<()> {
         arrow_diff_rows(&left, &right, args.limit)?
     };
 
-    let base_code = find_code(&router, &loaded.metadata, Some(base_snap)).await.ok().and_then(|r| r.ok());
-    let head_code = find_code(&router, &loaded.metadata, Some(head_snap)).await.ok().and_then(|r| r.ok());
+    let base_code = find_code(&router, &loaded.metadata, Some(base_snap))
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    let head_code = find_code(&router, &loaded.metadata, Some(head_snap))
+        .await
+        .ok()
+        .and_then(|r| r.ok());
     let code_changed = base_code.as_ref().map(|c| c.properties.get("sha256"))
         != head_code.as_ref().map(|c| c.properties.get("sha256"));
 
@@ -1395,7 +1857,12 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
             print_out(cli.json, &val, || {
                 println!(
                     "PR #{} [{}] {}\nBranch: {} -> main\nTargets: {}\nApprovals: {}",
-                    pr.number, pr.status, pr.title, pr.branch_name, pr.targets_json, pr.approvals_json
+                    pr.number,
+                    pr.status,
+                    pr.title,
+                    pr.branch_name,
+                    pr.targets_json,
+                    pr.approvals_json
                 );
             });
         }
@@ -1432,7 +1899,8 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                         .find(|r| r.id == repo_id || r.name == repo_id)
                         .ok_or_else(|| anyhow!("Git repo {repo_id:?} not found"))?;
                     let repo_path = sync_repo(&repo, &state.repos_dir()).await?;
-                    let remote_url = (repo.source_type == "remote").then_some(repo.location.as_str());
+                    let remote_url =
+                        (repo.source_type == "remote").then_some(repo.location.as_str());
                     let pkg = package_from_git(
                         &repo.id,
                         &repo_path,
@@ -1457,16 +1925,14 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                     let signed = sign_bundle(&bundle, &sk)?;
                     (bundle.pack()?, signed, None, None, None)
                 } else {
-                    let target = args
-                        .target
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("provide --bundle, --from-git, or --target + --code"))?;
+                    let target = args.target.as_deref().ok_or_else(|| {
+                        anyhow!("provide --bundle, --from-git, or --target + --code")
+                    })?;
                     let kind = args.kind.as_deref().unwrap_or("sql");
                     let ep = args.entrypoint.as_deref().unwrap_or("query.sql");
-                    let code = args
-                        .code
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("--code is required when not using --bundle or --from-git"))?;
+                    let code = args.code.as_deref().ok_or_else(|| {
+                        anyhow!("--code is required when not using --bundle or --from-git")
+                    })?;
                     let mut files = BTreeMap::new();
                     files.insert(ep.to_string(), code.as_bytes().to_vec());
                     let mut m = json!({
@@ -1478,7 +1944,9 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                         "inputs": {},
                     });
                     if let Some(ref rt) = args.runtime {
-                        m.as_object_mut().unwrap().insert("runtime".into(), json!(rt));
+                        m.as_object_mut()
+                            .unwrap()
+                            .insert("runtime".into(), json!(rt));
                     }
                     files.insert("manifest.json".into(), serde_json::to_vec_pretty(&m)?);
                     let bundle = Bundle::new(files)?;
@@ -1524,8 +1992,12 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                 if let Some(ref target) = args.target {
                     validate_identifier(target, true)?;
                     let mut mv = bundle.manifest_value()?;
-                    mv.as_object_mut().unwrap().insert("target".into(), json!(target));
-                    bundle.files.insert("manifest.json".into(), serde_json::to_vec_pretty(&mv)?);
+                    mv.as_object_mut()
+                        .unwrap()
+                        .insert("target".into(), json!(target));
+                    bundle
+                        .files
+                        .insert("manifest.json".into(), serde_json::to_vec_pretty(&mv)?);
                 }
                 let signed = sign_bundle(&bundle, &sk)?;
                 releases.push((bundle.pack()?, signed));
@@ -1775,7 +2247,10 @@ async fn cmd_run(state: &AppState, cli: &Cli, args: &RunArgs) -> Result<()> {
             res.run_id
         );
         for o in &res.outputs {
-            println!("  -> {} snapshot={} rows={}", o.target, o.snapshot_id, o.rows);
+            println!(
+                "  -> {} snapshot={} rows={}",
+                o.target, o.snapshot_id, o.rows
+            );
         }
     });
     Ok(())
@@ -1964,10 +2439,7 @@ async fn cmd_health(state: &AppState, cli: &Cli, args: &HealthArgs) -> Result<()
                 summary.critical_count
             );
             for a in &summary.assets {
-                println!(
-                    "  {} [{}] score={}/100",
-                    a.asset_fqn, a.asset_kind, a.score
-                );
+                println!("  {} [{}] score={}/100", a.asset_fqn, a.asset_kind, a.score);
             }
         });
     }
@@ -2004,6 +2476,7 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
             require_git_clean,
             max_branch_age,
             require_approvals,
+            require_independent_approver,
         } => {
             let existing = state.db.list_guardrails()?;
             let cur = existing
@@ -2019,13 +2492,13 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
                     require_active_signer: require_active_signer
                         .unwrap_or(cur.require_active_signer),
                     require_gates_pass: require_gates.unwrap_or(cur.require_gates_pass),
-                    schema_change_policy: schema_policy
-                        .clone()
-                        .unwrap_or(cur.schema_change_policy),
+                    schema_change_policy: schema_policy.clone().unwrap_or(cur.schema_change_policy),
                     max_row_delta_percent: max_row_delta.or(cur.max_row_delta_percent),
                     require_git_clean: require_git_clean.unwrap_or(cur.require_git_clean),
                     max_branch_age_hours: max_branch_age.unwrap_or(cur.max_branch_age_hours),
                     require_approvals: require_approvals.unwrap_or(cur.require_approvals),
+                    require_independent_approver: require_independent_approver
+                        .unwrap_or(cur.require_independent_approver),
                 },
             )?;
             let val = serde_json::to_value(&updated)?;
@@ -2048,7 +2521,11 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
                 .iter()
                 .map(|t| TargetGuardrailInput {
                     target: t.clone(),
-                    schema_diff: ds.schema_diffs.get(t).cloned().unwrap_or_else(SchemaDiff::none),
+                    schema_diff: ds
+                        .schema_diffs
+                        .get(t)
+                        .cloned()
+                        .unwrap_or_else(SchemaDiff::none),
                     base_rows: ds.base_rows.get(t).copied(),
                     head_rows: ds.head_rows.get(t).copied(),
                 })
@@ -2068,6 +2545,7 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
                     now: chrono::Utc::now(),
                     approvals,
                     schema_change_approved: false,
+                    author: Some(pr.author.clone()),
                 },
             )?;
             let val = serde_json::to_value(&report)?;
@@ -2152,17 +2630,11 @@ async fn cmd_hooks(state: &AppState, cli: &Cli, action: &HookCommands) -> Result
                 plugins: Some(state.plugins.clone()),
             };
             let execs = state.hooks.run_hooks(&hook.point, &ctx).await?;
-            let matching: Vec<_> = execs
-                .into_iter()
-                .filter(|e| e.hook_id == hook.id)
-                .collect();
+            let matching: Vec<_> = execs.into_iter().filter(|e| e.hook_id == hook.id).collect();
             let val = serde_json::to_value(&matching)?;
             print_out(cli.json, &val, || {
                 for ex in &matching {
-                    println!(
-                        "Hook '{}' [{}]: {}",
-                        hook.name, ex.status, ex.output_text
-                    );
+                    println!("Hook '{}' [{}]: {}", hook.name, ex.status, ex.output_text);
                 }
             });
         }
@@ -2196,9 +2668,13 @@ async fn cmd_alerts(state: &AppState, cli: &Cli, action: &AlertCommands) -> Resu
             if !state.alerts.resolve_alert(id)? {
                 bail!("alert {id:?} not found");
             }
-            print_out(cli.json, &json!({ "ok": true, "status": "RESOLVED" }), || {
-                println!("Alert {id} RESOLVED");
-            });
+            print_out(
+                cli.json,
+                &json!({ "ok": true, "status": "RESOLVED" }),
+                || {
+                    println!("Alert {id} RESOLVED");
+                },
+            );
         }
         AlertCommands::Webhooks {
             add_name,
@@ -2420,6 +2896,445 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
     Ok(())
 }
 
+async fn cmd_channels(state: &AppState, cli: &Cli, action: &ChannelCommands) -> Result<()> {
+    match action {
+        ChannelCommands::List { asset } => {
+            let list = state
+                .channels
+                .list_channels(Some(&cli.catalog), asset.as_deref())?;
+            let val = serde_json::to_value(&list)?;
+            print_out(cli.json, &val, || {
+                for c in &list {
+                    println!(
+                        "{} [{}] {}:{} -> {} (consumers={} progress={:.1}%)",
+                        c.channel.id,
+                        c.channel.channel_tier,
+                        c.channel.logical_asset,
+                        c.channel.channel_name,
+                        c.channel.target_fqn,
+                        c.consumers_total,
+                        c.consumer_progress_pct,
+                    );
+                }
+            });
+        }
+        ChannelCommands::Create {
+            asset,
+            name,
+            tier,
+            backing_mode,
+            target,
+            source_table,
+            iceberg_ref,
+            schema_version,
+            sunset,
+            sunset_policy,
+            create_compat_view,
+        } => {
+            let cat = state.catalog_record(&cli.catalog)?;
+            let rest = state.rest_client(&cat);
+            let sail = state.sail_client(&cat)?;
+            let created = state
+                .channels
+                .create_channel(
+                    &rest,
+                    sail.as_ref(),
+                    CreateChannelRequest {
+                        catalog_id: cat.id,
+                        logical_asset: asset.clone(),
+                        channel_name: name.clone(),
+                        channel_tier: tier.clone(),
+                        backing_mode: backing_mode.clone(),
+                        target_fqn: target.clone(),
+                        source_table: source_table.clone(),
+                        iceberg_ref: iceberg_ref.clone(),
+                        schema_version: schema_version.clone(),
+                        pinned_bundle_sha256: None,
+                        migration_id: None,
+                        auto_backport: true,
+                        sunset_at: sunset.clone(),
+                        sunset_policy: sunset_policy.clone(),
+                        compat_columns: vec![],
+                        create_compat_view: *create_compat_view,
+                    },
+                )
+                .await?;
+            let val = serde_json::to_value(&created)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Saved channel '{}:{}' [{}] ({})",
+                    created.channel.logical_asset,
+                    created.channel.channel_name,
+                    created.channel.channel_tier,
+                    created.channel.id,
+                );
+            });
+        }
+        ChannelCommands::Show { id } => {
+            let detail = state.channels.get_channel_detail(id)?;
+            let val = serde_json::to_value(&detail)?;
+            print_out(cli.json, &val, || {
+                let c = &detail.channel;
+                println!(
+                    "Channel {}:{} [{}] target={} consumers={} progress={:.1}%",
+                    c.channel.logical_asset,
+                    c.channel.channel_name,
+                    c.channel.channel_tier,
+                    c.channel.target_fqn,
+                    c.consumers_total,
+                    c.consumer_progress_pct,
+                );
+            });
+        }
+        ChannelCommands::Backport { id, source } => {
+            let detail = state.channels.get_channel_detail(id)?;
+            let cat = state.catalog_record(&detail.channel.channel.catalog_id)?;
+            let rest = state.rest_client(&cat);
+            let router = state.router()?;
+            let sail = state.sail_client(&cat)?;
+            let bp = state
+                .channels
+                .backport_to_lts(
+                    &rest,
+                    &router,
+                    sail.as_ref(),
+                    &detail.channel.channel.id,
+                    source.as_deref(),
+                    "cli",
+                )
+                .await?;
+            let val = serde_json::to_value(&bp)?;
+            print_out(cli.json, &val, || {
+                println!("Backport {} [{}]", bp.id, bp.status);
+            });
+        }
+        ChannelCommands::Promote {
+            id,
+            tier,
+            schema_version,
+        } => {
+            let ch =
+                state
+                    .channels
+                    .promote_channel(id, tier.as_deref(), schema_version.as_deref())?;
+            let val = serde_json::to_value(&ch)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Promoted channel '{}' -> {}",
+                    ch.channel.channel_name, ch.channel.channel_tier
+                );
+            });
+        }
+        ChannelCommands::Retire { id, force } => {
+            let detail = state.channels.get_channel_detail(id)?;
+            let cat = state.catalog_record(&detail.channel.channel.catalog_id)?;
+            let rest = state.rest_client(&cat);
+            let sail = state.sail_client(&cat)?;
+            let ch = state
+                .channels
+                .retire_channel(&rest, sail.as_ref(), &state.alerts, id, *force)
+                .await?;
+            let val = serde_json::to_value(&ch)?;
+            print_out(cli.json, &val, || {
+                println!("Retired channel '{}'", ch.channel.channel_name);
+            });
+        }
+        ChannelCommands::Consumers { id } => {
+            let detail = state.channels.get_channel_detail(id)?;
+            let val = serde_json::to_value(&detail.consumers)?;
+            print_out(cli.json, &val, || {
+                for c in &detail.consumers {
+                    println!(
+                        "{} [{}] kind={} owner={} reads_total={}",
+                        c.consumer_name,
+                        c.migration_status,
+                        c.consumer_kind,
+                        c.owner,
+                        c.read_count_total
+                    );
+                }
+            });
+        }
+        ChannelCommands::Heartbeat {
+            id,
+            consumer,
+            kind,
+            owner,
+            engine,
+            reads,
+            rows_scanned,
+        } => {
+            let rec = state.channels.record_heartbeat(
+                id,
+                HeartbeatRequest {
+                    consumer_name: consumer.clone(),
+                    consumer_kind: kind.clone(),
+                    owner: owner.clone(),
+                    query_engine: engine.clone(),
+                    snapshot_id: None,
+                    rows_scanned: *rows_scanned,
+                    read_count: *reads,
+                },
+            )?;
+            let val = serde_json::to_value(&rec)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Recorded heartbeat for '{}' total_reads={}",
+                    rec.consumer_name, rec.read_count_total
+                );
+            });
+        }
+        ChannelCommands::MarkMigrated {
+            id,
+            consumer,
+            status,
+        } => {
+            let rec = state
+                .channels
+                .update_consumer_status(id, consumer, status)?;
+            let val = serde_json::to_value(&rec)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Consumer '{}' -> {}",
+                    rec.consumer_name, rec.migration_status
+                );
+            });
+        }
+    }
+    Ok(())
+}
+
+fn write_gitops_bundle_to_dir(bundle_val: &Value, dir: &Path) -> Result<()> {
+    let files = bundle_val
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("GitOps bundle missing 'files' map"))?;
+    std::fs::create_dir_all(dir)?;
+    for (rel, content_val) in files {
+        if let Some(content) = content_val.as_str() {
+            let dest = iceage_core::security::safe_join_within(dir, rel)?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, content.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_gitops_files_from_dir(dir: &Path) -> Result<BTreeMap<String, String>> {
+    if !dir.is_dir() {
+        bail!("GitOps directory does not exist: {}", dir.display());
+    }
+    let mut out = BTreeMap::new();
+    collect_dir_utf8(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+fn collect_dir_utf8(root: &Path, cur: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
+    for entry in std::fs::read_dir(cur)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                continue;
+            }
+            collect_dir_utf8(root, &path, out)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    out.insert(rel_str, content);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_gitops(state: &AppState, cli: &Cli, action: &GitopsCommands) -> Result<()> {
+    match action {
+        GitopsCommands::Export {
+            repo,
+            branch,
+            subpath,
+            push,
+            message,
+            out,
+        } => {
+            let manifests = BTreeMap::new();
+            let refs = BTreeMap::new();
+            if let Some(dir) = out {
+                let bundle = export_deployment_snapshot(&state.db, &manifests, &refs)?;
+                let val = serde_json::to_value(&bundle)?;
+                write_gitops_bundle_to_dir(&val, dir)?;
+                print_out(cli.json, &val, || {
+                    println!(
+                        "Exported {} GitOps file(s) to {}",
+                        bundle.files.len(),
+                        dir.display()
+                    );
+                });
+                return Ok(());
+            }
+            let repo_spec = repo
+                .as_deref()
+                .ok_or_else(|| anyhow!("provide --repo <id_or_name_or_path> or --out <dir>"))?;
+            let repo_path = resolve_local_gitops_repo_path(state, repo_spec).await?;
+            let res = export_to_git_branch_at(
+                &state.db,
+                &repo_path,
+                branch,
+                subpath.as_deref(),
+                message,
+                *push,
+                &manifests,
+                &refs,
+            )
+            .await?;
+            let val = serde_json::to_value(&res)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Exported GitOps snapshot to branch '{}' commit={} files={}",
+                    res.branch, res.commit_sha, res.files_written
+                );
+            });
+        }
+        GitopsCommands::Diff {
+            repo,
+            git_ref,
+            subpath,
+            dir,
+        } => {
+            let files = if let Some(d) = dir {
+                read_gitops_files_from_dir(d)?
+            } else {
+                let repo_spec = repo
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("provide --repo <id_or_name_or_path> or --dir <dir>"))?;
+                let repo_path = resolve_local_gitops_repo_path(state, repo_spec).await?;
+                load_bundle_from_git_branch(&repo_path, git_ref, subpath.as_deref()).await?
+            };
+            let plan = plan_gitops_import(&state.db, &files, &BTreeMap::new())?;
+            let val = serde_json::to_value(&plan)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "GitOps Diff Plan: create={} update={} unchanged={} missing_secrets={}",
+                    plan.summary.create,
+                    plan.summary.update,
+                    plan.summary.unchanged,
+                    plan.missing_secrets.len()
+                );
+            });
+        }
+        GitopsCommands::Import {
+            repo,
+            git_ref,
+            subpath,
+            dir,
+            dry_run,
+        } => {
+            let files = if let Some(d) = dir {
+                read_gitops_files_from_dir(d)?
+            } else {
+                let repo_spec = repo
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("provide --repo <id_or_name_or_path> or --dir <dir>"))?;
+                let repo_path = resolve_local_gitops_repo_path(state, repo_spec).await?;
+                load_bundle_from_git_branch(&repo_path, git_ref, subpath.as_deref()).await?
+            };
+            let res = apply_gitops_import(&state.db, &files, &BTreeMap::new(), *dry_run)?;
+            let val = serde_json::to_value(&res)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "GitOps Import applied={} dry_run={} create={} update={} unchanged={}",
+                    res.applied,
+                    res.dry_run,
+                    res.plan.summary.create,
+                    res.plan.summary.update,
+                    res.plan.summary.unchanged
+                );
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_local_gitops_repo_path(state: &AppState, spec: &str) -> Result<PathBuf> {
+    if let Some(repo) = state
+        .db
+        .list_git_repos()?
+        .into_iter()
+        .find(|r| r.id == spec || r.name == spec)
+    {
+        return Ok(sync_repo(&repo, &state.repos_dir()).await?);
+    }
+    let p = PathBuf::from(spec);
+    if p.exists() {
+        return Ok(p);
+    }
+    bail!("Git repo {spec:?} not found in StateDb or local filesystem")
+}
+
+async fn cmd_audit(state: &AppState, cli: &Cli, action: &AuditCommands) -> Result<()> {
+    match action {
+        AuditCommands::List {
+            limit,
+            actor,
+            action: act,
+            resource_type,
+        } => {
+            let list = state.db.list_audit_events(
+                *limit,
+                actor.as_deref(),
+                act.as_deref(),
+                resource_type.as_deref(),
+            )?;
+            let val = serde_json::to_value(&list)?;
+            print_out(cli.json, &val, || {
+                for ev in &list {
+                    println!(
+                        "{} | {} ({}) | {} {} [{}]",
+                        ev.ts, ev.actor, ev.actor_role, ev.action, ev.resource_type, ev.outcome
+                    );
+                }
+            });
+        }
+        AuditCommands::Verify => {
+            let res = state.db.verify_audit_chain()?;
+            let val = serde_json::to_value(&res)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Audit Chain valid={} checked={}/{} head={}",
+                    res.valid,
+                    res.checked_events,
+                    res.total_events,
+                    res.head_hash.as_deref().unwrap_or("-"),
+                );
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_demo(state: &AppState, cli: &Cli, action: &DemoCommands) -> Result<()> {
+    match action {
+        DemoCommands::SeedMultibranch => {
+            let res = iceage_server::demo::seed_multibranch_demo(state, &cli.catalog)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let val = serde_json::to_value(&res)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Seeded multi-branch demo on {} -> {}",
+                    res.catalog_id, res.target_table,
+                );
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2433,19 +3348,17 @@ mod tests {
 
     #[test]
     fn guardrails_set_merge_preserves_unspecified_fields() {
-        let existing = vec![
-            json!({
-                "scope": "global",
-                "require_signed_bundle": true,
-                "require_active_signer": false,
-                "require_gates_pass": true,
-                "schema_change_policy": "block_breaking",
-                "max_row_delta_percent": 12.5,
-                "require_git_clean": true,
-                "max_branch_age_hours": 18,
-                "require_approvals": 2,
-            }),
-        ];
+        let existing = vec![json!({
+            "scope": "global",
+            "require_signed_bundle": true,
+            "require_active_signer": false,
+            "require_gates_pass": true,
+            "schema_change_policy": "block_breaking",
+            "max_row_delta_percent": 12.5,
+            "require_git_clean": true,
+            "max_branch_age_hours": 18,
+            "require_approvals": 2,
+        })];
         // Update only `require_approvals` on global -> must preserve `max_row_delta_percent=12.5`, `block_breaking`, `require_git_clean=true`, etc.
         let merged = merge_guardrail_payload(
             &existing,
@@ -2458,6 +3371,7 @@ mod tests {
             None,
             None,
             Some(3),
+            Some(true),
         );
         assert_eq!(merged["scope"], "global");
         assert_eq!(merged["schema_change_policy"], "block_breaking");
@@ -2465,6 +3379,7 @@ mod tests {
         assert_eq!(merged["require_git_clean"], true);
         assert_eq!(merged["max_branch_age_hours"], 18);
         assert_eq!(merged["require_approvals"], 3);
+        assert_eq!(merged["require_independent_approver"], true);
     }
 
     #[test]
@@ -2506,6 +3421,7 @@ mod tests {
                 require_git_clean: true,
                 max_branch_age_hours: 12,
                 require_approvals: 2,
+                require_independent_approver: false,
             },
         )
         .unwrap();
@@ -2546,7 +3462,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let base_url = format!("http://{addr}");
-        let api = ApiClient::new(&base_url);
+        let api = ApiClient::new(&base_url, None);
 
         // Remote guardrails set preserving unspecified fields
         let cli_set = Cli::try_parse_from([

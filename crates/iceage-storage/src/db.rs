@@ -1,12 +1,44 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+
+/// Iceberg snapshot ids are 64-bit and routinely exceed 2^53, which JavaScript rounds. Serialize
+/// them as JSON strings, like every other snapshot id in the API, and accept either a string or a
+/// number when reading (older GitOps exports and clients send numbers).
+pub mod snapshot_id_str {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(id) => s.serialize_str(&id.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Num(i64),
+            Str(String),
+        }
+        match Option::<Raw>::deserialize(d)? {
+            None => Ok(None),
+            Some(Raw::Num(n)) => Ok(Some(n)),
+            Some(Raw::Str(t)) if t.trim().is_empty() => Ok(None),
+            Some(Raw::Str(t)) => t.trim().parse().map(Some).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use iceage_core::keyring::{KeyStatus, TrustedKey};
+use iceage_core::rbac::AuthMode;
 use iceage_core::{IceAgeError, Result};
 
 use crate::routes::{StorageProvider, StorageRouteConfig};
@@ -117,6 +149,8 @@ pub struct GuardrailRecord {
     pub require_git_clean: bool,
     pub max_branch_age_hours: i64,
     pub require_approvals: i64,
+    #[serde(default)]
+    pub require_independent_approver: bool,
     pub updated_at: String,
 }
 
@@ -211,6 +245,7 @@ pub struct IntegrationRunRecord {
     pub integration_id: String,
     pub status: String,
     pub rows_ingested: i64,
+    #[serde(default, with = "crate::db::snapshot_id_str")]
     pub snapshot_id: Option<i64>,
     pub downstream_triggered_json: serde_json::Value,
     pub error: Option<String>,
@@ -263,6 +298,148 @@ pub struct PluginRecord {
     pub config_json: serde_json::Value,
     pub enabled: bool,
     pub installed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiTokenRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing)]
+    pub token_hash: String,
+    pub subject: String,
+    pub role: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleBindingRecord {
+    pub id: String,
+    pub subject: String,
+    pub role: String,
+    pub provider: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEventRecord {
+    pub id: String,
+    pub ts: String,
+    pub actor: String,
+    pub actor_role: String,
+    pub auth_method: String,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: Option<String>,
+    pub catalog_id: Option<String>,
+    pub outcome: String,
+    pub status_code: i64,
+    pub details_json: serde_json::Value,
+    pub prev_hash: String,
+    pub event_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAuditEvent {
+    pub actor: String,
+    pub actor_role: String,
+    pub auth_method: String,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: Option<String>,
+    pub catalog_id: Option<String>,
+    pub outcome: String,
+    pub status_code: i64,
+    pub details_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditChainVerification {
+    pub valid: bool,
+    pub total_events: usize,
+    pub checked_events: usize,
+    pub broken_event_id: Option<String>,
+    pub error: Option<String>,
+    pub head_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulerLeaseRecord {
+    pub lease_name: String,
+    pub holder_id: String,
+    pub acquired_at: String,
+    pub expires_at: String,
+    pub fencing_token: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseChannelRecord {
+    pub id: String,
+    pub catalog_id: String,
+    pub logical_asset: String,
+    pub channel_name: String,
+    pub channel_tier: String,
+    pub backing_mode: String,
+    pub target_fqn: String,
+    pub iceberg_ref: Option<String>,
+    pub schema_version: String,
+    pub pinned_bundle_sha256: Option<String>,
+    pub migration_id: Option<String>,
+    pub auto_backport: bool,
+    pub sunset_at: Option<String>,
+    pub sunset_policy: String,
+    #[serde(default, with = "crate::db::snapshot_id_str")]
+    pub last_published_snapshot_id: Option<i64>,
+    pub last_published_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseChannelConsumerRecord {
+    pub id: String,
+    pub channel_id: String,
+    pub consumer_name: String,
+    pub consumer_kind: String,
+    pub owner: String,
+    pub contact_channel: Option<String>,
+    pub migration_status: String,
+    pub read_count_total: i64,
+    pub read_count_24h: i64,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub migrated_at: Option<String>,
+    pub metadata_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelReadEventRecord {
+    pub id: String,
+    pub channel_id: String,
+    pub consumer_id: String,
+    pub query_engine: String,
+    #[serde(default, with = "crate::db::snapshot_id_str")]
+    pub snapshot_id: Option<i64>,
+    pub rows_scanned: i64,
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelBackportRecord {
+    pub id: String,
+    pub source_channel_id: String,
+    pub target_channel_id: String,
+    pub trigger_kind: String,
+    #[serde(default, with = "crate::db::snapshot_id_str")]
+    pub source_snapshot_id: Option<i64>,
+    #[serde(default, with = "crate::db::snapshot_id_str")]
+    pub target_snapshot_id: Option<i64>,
+    pub status: String,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
 }
 
 pub struct StateDb {
@@ -592,6 +769,162 @@ impl StateDb {
             )
             .map_err(map_sql)?;
         }
+
+        // ---- v2 Migration: Enterprise Auth/RBAC, Tamper-Evident Audit, Leases, KMS, Release Channels ----
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL,
+                subject TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                revoked_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS role_bindings (
+                id TEXT PRIMARY KEY,
+                subject TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'local',
+                created_at TEXT NOT NULL,
+                UNIQUE(subject, provider)
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                actor_role TEXT NOT NULL,
+                auth_method TEXT NOT NULL,
+                action TEXT NOT NULL,
+                resource_type TEXT NOT NULL,
+                resource_id TEXT,
+                catalog_id TEXT,
+                outcome TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                prev_hash TEXT NOT NULL,
+                event_hash TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scheduler_leases (
+                lease_name TEXT PRIMARY KEY,
+                holder_id TEXT NOT NULL,
+                acquired_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                fencing_token INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS release_channels (
+                id TEXT PRIMARY KEY,
+                catalog_id TEXT NOT NULL,
+                logical_asset TEXT NOT NULL,
+                channel_name TEXT NOT NULL,
+                channel_tier TEXT NOT NULL,
+                backing_mode TEXT NOT NULL,
+                target_fqn TEXT NOT NULL,
+                iceberg_ref TEXT,
+                schema_version TEXT NOT NULL,
+                pinned_bundle_sha256 TEXT,
+                migration_id TEXT,
+                auto_backport INTEGER NOT NULL DEFAULT 0,
+                sunset_at TEXT,
+                sunset_policy TEXT NOT NULL DEFAULT 'WARN_ONLY',
+                last_published_snapshot_id INTEGER,
+                last_published_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(catalog_id, logical_asset, channel_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS release_channel_consumers (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                consumer_name TEXT NOT NULL,
+                consumer_kind TEXT NOT NULL DEFAULT 'bi_dashboard',
+                owner TEXT NOT NULL DEFAULT 'analytics',
+                contact_channel TEXT,
+                migration_status TEXT NOT NULL DEFAULT 'ON_LTS',
+                read_count_total INTEGER NOT NULL DEFAULT 0,
+                read_count_24h INTEGER NOT NULL DEFAULT 0,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                migrated_at TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(channel_id, consumer_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS channel_read_events (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                consumer_id TEXT NOT NULL,
+                query_engine TEXT NOT NULL DEFAULT 'sail',
+                snapshot_id INTEGER,
+                rows_scanned INTEGER NOT NULL DEFAULT 0,
+                observed_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS channel_backports (
+                id TEXT PRIMARY KEY,
+                source_channel_id TEXT NOT NULL,
+                target_channel_id TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                source_snapshot_id INTEGER,
+                target_snapshot_id INTEGER,
+                status TEXT NOT NULL,
+                error TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            ",
+        )
+        .map_err(map_sql)?;
+
+        ensure_column(
+            &conn,
+            "guardrails",
+            "require_independent_approver",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "trusted_keys",
+            "provider",
+            "TEXT NOT NULL DEFAULT 'local_ed25519'",
+        )?;
+        ensure_column(
+            &conn,
+            "trusted_keys",
+            "algorithm",
+            "TEXT NOT NULL DEFAULT 'ed25519'",
+        )?;
+        ensure_column(&conn, "trusted_keys", "external_key_ref", "TEXT")?;
+        ensure_column(
+            &conn,
+            "trusted_keys",
+            "provider_config_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )?;
+
+        let applied_v2: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 2",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?;
+        if applied_v2.is_none() {
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(map_sql)?;
+        }
         Ok(())
     }
 
@@ -627,8 +960,18 @@ impl StateDb {
             })
             .to_string();
             for (id, name, prefix, bucket) in [
-                ("route-warehouse", "minio-warehouse", "s3://warehouse/", "warehouse"),
-                ("route-othersite", "minio-othersite", "s3://othersite/", "othersite"),
+                (
+                    "route-warehouse",
+                    "minio-warehouse",
+                    "s3://warehouse/",
+                    "warehouse",
+                ),
+                (
+                    "route-othersite",
+                    "minio-othersite",
+                    "s3://othersite/",
+                    "othersite",
+                ),
                 ("route-jobs", "minio-jobs", "s3://jobs/", "jobs"),
             ] {
                 let cfg = serde_json::json!({
@@ -667,19 +1010,32 @@ impl StateDb {
         }
 
         let guardrail_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM guardrails WHERE scope = 'global'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM guardrails WHERE scope = 'global'",
+                [],
+                |r| r.get(0),
+            )
             .map_err(map_sql)?;
         if guardrail_count == 0 {
+            let default_indep = if AuthMode::from_env() == AuthMode::Enforced {
+                1
+            } else {
+                0
+            };
             conn.execute(
-                "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, updated_at)
-                 VALUES ('guardrail-global', 'global', 1, 0, 1, 'require_approval', NULL, 0, 24, 0, ?1)",
-                params![now],
+                "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, updated_at)
+                 VALUES ('guardrail-global', 'global', 1, 0, 1, 'require_approval', NULL, 0, 24, 0, ?1, ?2)",
+                params![default_indep, now],
             )
             .map_err(map_sql)?;
         }
 
         let wf_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM workflows WHERE name = 'iceage-data-ci'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM workflows WHERE name = 'iceage-data-ci'",
+                [],
+                |r| r.get(0),
+            )
             .map_err(map_sql)?;
         if wf_count == 0 {
             let default_yaml = r#"name: iceage-data-ci
@@ -877,7 +1233,8 @@ jobs:
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT key_id, public_key_hex, label, owner, status, created_at, rotated_at, revoked_at, reason
+                "SELECT key_id, public_key_hex, label, owner, status, created_at, rotated_at, revoked_at, reason,
+                        provider, algorithm, external_key_ref, provider_config_json
                  FROM trusted_keys ORDER BY created_at ASC",
             )
             .map_err(map_sql)?;
@@ -893,13 +1250,30 @@ jobs:
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<String>>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, String>(12)?,
                 ))
             })
             .map_err(map_sql)?;
         let mut out = Vec::new();
         for row in rows {
-            let (key_id, public_key_hex, label, owner, status_s, created_at, rotated_at, revoked_at, reason) =
-                row.map_err(map_sql)?;
+            let (
+                key_id,
+                public_key_hex,
+                label,
+                owner,
+                status_s,
+                created_at,
+                rotated_at,
+                revoked_at,
+                reason,
+                provider,
+                algorithm,
+                external_key_ref,
+                provider_config_s,
+            ) = row.map_err(map_sql)?;
             out.push(TrustedKey {
                 key_id,
                 public_key_hex,
@@ -910,6 +1284,11 @@ jobs:
                 rotated_at,
                 revoked_at,
                 reason,
+                provider,
+                algorithm,
+                external_key_ref,
+                provider_config: serde_json::from_str(&provider_config_s)
+                    .unwrap_or_else(|_| serde_json::json!({})),
             });
         }
         Ok(out)
@@ -918,12 +1297,18 @@ jobs:
     pub fn upsert_trusted_key(&self, key: &TrustedKey) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO trusted_keys (key_id, public_key_hex, label, owner, status, created_at, rotated_at, revoked_at, reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO trusted_keys (
+                key_id, public_key_hex, label, owner, status, created_at, rotated_at, revoked_at, reason,
+                provider, algorithm, external_key_ref, provider_config_json
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(public_key_hex) DO UPDATE SET
                 key_id=excluded.key_id, label=excluded.label, owner=excluded.owner,
                 status=excluded.status, rotated_at=excluded.rotated_at,
-                revoked_at=excluded.revoked_at, reason=excluded.reason",
+                revoked_at=excluded.revoked_at, reason=excluded.reason,
+                provider=excluded.provider, algorithm=excluded.algorithm,
+                external_key_ref=excluded.external_key_ref,
+                provider_config_json=excluded.provider_config_json",
             params![
                 key.key_id,
                 key.public_key_hex.to_lowercase(),
@@ -934,6 +1319,10 @@ jobs:
                 key.rotated_at,
                 key.revoked_at,
                 key.reason,
+                key.provider,
+                key.algorithm,
+                key.external_key_ref,
+                key.provider_config.to_string(),
             ],
         )
         .map_err(map_sql)?;
@@ -961,7 +1350,8 @@ jobs:
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn upsert_git_repo(&self, repo: &GitRepoRecord) -> Result<()> {
@@ -1049,15 +1439,20 @@ jobs:
                     status: r.get(6)?,
                     branch_name: r.get(7)?,
                     targets_json: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
-                    base_snapshots_json: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
-                    head_snapshots_json: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+                    base_snapshots_json: serde_json::from_str(&r.get::<_, String>(9)?)
+                        .unwrap_or_default(),
+                    head_snapshots_json: serde_json::from_str(&r.get::<_, String>(10)?)
+                        .unwrap_or_default(),
                     bundle_sha256: r.get(11)?,
                     git_repo_id: r.get(12)?,
                     git_ref: r.get(13)?,
                     git_commit_sha: r.get(14)?,
-                    diff_summary_json: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
-                    blast_radius_json: serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or_default(),
-                    approvals_json: serde_json::from_str(&r.get::<_, String>(17)?).unwrap_or_default(),
+                    diff_summary_json: serde_json::from_str(&r.get::<_, String>(15)?)
+                        .unwrap_or_default(),
+                    blast_radius_json: serde_json::from_str(&r.get::<_, String>(16)?)
+                        .unwrap_or_default(),
+                    approvals_json: serde_json::from_str(&r.get::<_, String>(17)?)
+                        .unwrap_or_default(),
                     expires_at: r.get(18)?,
                     created_at: r.get(19)?,
                     updated_at: r.get(20)?,
@@ -1065,7 +1460,8 @@ jobs:
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn get_pull_request(&self, id_or_num: &str) -> Result<Option<PullRequestRecord>> {
@@ -1091,14 +1487,16 @@ jobs:
                     name: r.get(1)?,
                     source_path: r.get(2)?,
                     definition_yaml: r.get(3)?,
-                    triggers_json: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                    triggers_json: serde_json::from_str(&r.get::<_, String>(4)?)
+                        .unwrap_or_default(),
                     enabled: r.get::<_, i64>(5)? != 0,
                     created_at: r.get(6)?,
                     updated_at: r.get(7)?,
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn upsert_workflow(&self, wf: &WorkflowRecord) -> Result<()> {
@@ -1157,11 +1555,13 @@ jobs:
             })
         };
         let rows = if let Some(pid) = pr_id {
-            stmt.query_map(params![pid], map_row).map_err(map_sql)?
+            stmt.query_map(params![pid], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         } else {
-            stmt.query_map([], map_row).map_err(map_sql)?
+            stmt.query_map([], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         };
@@ -1209,14 +1609,15 @@ jobs:
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     // ---- Guardrails ----
     pub fn list_guardrails(&self) -> Result<Vec<GuardrailRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, updated_at FROM guardrails ORDER BY scope ASC")
+            .prepare("SELECT id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, updated_at FROM guardrails ORDER BY scope ASC")
             .map_err(map_sql)?;
         let rows = stmt
             .query_map([], |r| {
@@ -1231,18 +1632,20 @@ jobs:
                     require_git_clean: r.get::<_, i64>(7)? != 0,
                     max_branch_age_hours: r.get(8)?,
                     require_approvals: r.get(9)?,
-                    updated_at: r.get(10)?,
+                    require_independent_approver: r.get::<_, i64>(10)? != 0,
+                    updated_at: r.get(11)?,
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn upsert_guardrail(&self, g: &GuardrailRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(scope) DO UPDATE SET
                 require_signed_bundle=excluded.require_signed_bundle,
                 require_active_signer=excluded.require_active_signer,
@@ -1252,6 +1655,7 @@ jobs:
                 require_git_clean=excluded.require_git_clean,
                 max_branch_age_hours=excluded.max_branch_age_hours,
                 require_approvals=excluded.require_approvals,
+                require_independent_approver=excluded.require_independent_approver,
                 updated_at=excluded.updated_at",
             params![
                 g.id, g.scope,
@@ -1263,6 +1667,7 @@ jobs:
                 if g.require_git_clean { 1 } else { 0 },
                 g.max_branch_age_hours,
                 g.require_approvals,
+                if g.require_independent_approver { 1 } else { 0 },
                 g.updated_at
             ],
         )
@@ -1294,11 +1699,13 @@ jobs:
             })
         };
         let rows = if let Some(pt) = point {
-            stmt.query_map(params![pt], map_row).map_err(map_sql)?
+            stmt.query_map(params![pt], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         } else {
-            stmt.query_map([], map_row).map_err(map_sql)?
+            stmt.query_map([], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         };
@@ -1326,7 +1733,9 @@ jobs:
 
     pub fn delete_hook(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute("DELETE FROM hooks WHERE id = ?1", params![id]).map_err(map_sql)?;
+        let n = conn
+            .execute("DELETE FROM hooks WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
         Ok(n > 0)
     }
 
@@ -1364,7 +1773,8 @@ jobs:
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     // ---- Alerts & Webhooks ----
@@ -1407,11 +1817,13 @@ jobs:
             })
         };
         let rows = if let Some(st) = status {
-            stmt.query_map(params![st], map_row).map_err(map_sql)?
+            stmt.query_map(params![st], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         } else {
-            stmt.query_map([], map_row).map_err(map_sql)?
+            stmt.query_map([], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         };
@@ -1455,7 +1867,8 @@ jobs:
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn upsert_webhook(&self, wh: &WebhookRecord) -> Result<()> {
@@ -1480,7 +1893,9 @@ jobs:
 
     pub fn delete_webhook(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute("DELETE FROM webhooks WHERE id = ?1", params![id]).map_err(map_sql)?;
+        let n = conn
+            .execute("DELETE FROM webhooks WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
         Ok(n > 0)
     }
 
@@ -1503,7 +1918,10 @@ jobs:
         Ok(())
     }
 
-    pub fn list_webhook_deliveries(&self, webhook_id: Option<&str>) -> Result<Vec<WebhookDeliveryRecord>> {
+    pub fn list_webhook_deliveries(
+        &self,
+        webhook_id: Option<&str>,
+    ) -> Result<Vec<WebhookDeliveryRecord>> {
         let conn = self.conn.lock().unwrap();
         let sql = if webhook_id.is_some() {
             "SELECT id, webhook_id, alert_id, attempt, http_status, response_body, error, delivered_at FROM webhook_deliveries WHERE webhook_id = ?1 ORDER BY delivered_at DESC LIMIT 100"
@@ -1524,11 +1942,13 @@ jobs:
             })
         };
         let rows = if let Some(wid) = webhook_id {
-            stmt.query_map(params![wid], map_row).map_err(map_sql)?
+            stmt.query_map(params![wid], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         } else {
-            stmt.query_map([], map_row).map_err(map_sql)?
+            stmt.query_map([], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         };
@@ -1548,7 +1968,8 @@ jobs:
                     name: r.get(1)?,
                     connector_type: r.get(2)?,
                     config_json: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
-                    credentials_json: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                    credentials_json: serde_json::from_str(&r.get::<_, String>(4)?)
+                        .unwrap_or_default(),
                     target_catalog_id: r.get(5)?,
                     target_table: r.get(6)?,
                     write_mode: r.get(7)?,
@@ -1560,7 +1981,8 @@ jobs:
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn upsert_integration(&self, i: &IntegrationRecord) -> Result<()> {
@@ -1586,7 +2008,9 @@ jobs:
 
     pub fn delete_integration(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute("DELETE FROM integrations WHERE id = ?1", params![id]).map_err(map_sql)?;
+        let n = conn
+            .execute("DELETE FROM integrations WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
         Ok(n > 0)
     }
 
@@ -1620,14 +2044,16 @@ jobs:
                     status: r.get(2)?,
                     rows_ingested: r.get(3)?,
                     snapshot_id: r.get(4)?,
-                    downstream_triggered_json: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    downstream_triggered_json: serde_json::from_str(&r.get::<_, String>(5)?)
+                        .unwrap_or_default(),
                     error: r.get(6)?,
                     started_at: r.get(7)?,
                     finished_at: r.get(8)?,
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     // ---- Asset Health ----
@@ -1646,7 +2072,10 @@ jobs:
         Ok(())
     }
 
-    pub fn list_latest_asset_health(&self, catalog_id: Option<&str>) -> Result<Vec<AssetHealthRecord>> {
+    pub fn list_latest_asset_health(
+        &self,
+        catalog_id: Option<&str>,
+    ) -> Result<Vec<AssetHealthRecord>> {
         let conn = self.conn.lock().unwrap();
         let sql = if catalog_id.is_some() {
             "SELECT h.id, h.catalog_id, h.asset_fqn, h.asset_kind, h.score, h.freshness_score, h.quality_score, h.contract_score, h.maintenance_score, h.stale_branches_count, h.unsigned_writes_count, h.issues_json, h.checked_at
@@ -1684,11 +2113,13 @@ jobs:
             })
         };
         let rows = if let Some(cid) = catalog_id {
-            stmt.query_map(params![cid], map_row).map_err(map_sql)?
+            stmt.query_map(params![cid], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         } else {
-            stmt.query_map([], map_row).map_err(map_sql)?
+            stmt.query_map([], map_row)
+                .map_err(map_sql)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_sql)?
         };
@@ -1720,7 +2151,8 @@ jobs:
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn upsert_migration(&self, m: &MigrationRecord) -> Result<()> {
@@ -1756,14 +2188,16 @@ jobs:
                     version: r.get(2)?,
                     kind: r.get(3)?,
                     manifest_path: r.get(4)?,
-                    capabilities_json: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    capabilities_json: serde_json::from_str(&r.get::<_, String>(5)?)
+                        .unwrap_or_default(),
                     config_json: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
                     enabled: r.get::<_, i64>(7)? != 0,
                     installed_at: r.get(8)?,
                 })
             })
             .map_err(map_sql)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(map_sql)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
     }
 
     pub fn upsert_plugin(&self, p: &PluginRecord) -> Result<()> {
@@ -1788,6 +2222,862 @@ jobs:
     pub fn new_id() -> String {
         Uuid::new_v4().to_string()
     }
+
+    // ---- API Tokens ----
+    pub fn insert_api_token(&self, tok: &ApiTokenRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO api_tokens (id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                tok.id,
+                tok.name,
+                tok.token_hash,
+                tok.subject,
+                tok.role,
+                tok.created_by,
+                tok.created_at,
+                tok.expires_at,
+                tok.revoked_at,
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at
+                 FROM api_tokens ORDER BY created_at DESC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ApiTokenRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    token_hash: r.get(2)?,
+                    subject: r.get(3)?,
+                    role: r.get(4)?,
+                    created_by: r.get(5)?,
+                    created_at: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    revoked_at: r.get(8)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    pub fn find_active_token_by_hash(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at
+                 FROM api_tokens WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![token_hash],
+                |r| {
+                    Ok(ApiTokenRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        token_hash: r.get(2)?,
+                        subject: r.get(3)?,
+                        role: r.get(4)?,
+                        created_by: r.get(5)?,
+                        created_at: r.get(6)?,
+                        expires_at: r.get(7)?,
+                        revoked_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sql)?;
+        if let Some(ref rec) = row {
+            if let Some(ref exp) = rec.expires_at {
+                if let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                    if Utc::now() > exp_dt.with_timezone(&Utc) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(row)
+    }
+
+    pub fn revoke_api_token(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE api_tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                params![id, Utc::now().to_rfc3339()],
+            )
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    // ---- Role Bindings ----
+    pub fn list_role_bindings(&self) -> Result<Vec<RoleBindingRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, subject, role, provider, created_at FROM role_bindings ORDER BY subject ASC")
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RoleBindingRecord {
+                    id: r.get(0)?,
+                    subject: r.get(1)?,
+                    role: r.get(2)?,
+                    provider: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    pub fn upsert_role_binding(&self, rb: &RoleBindingRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO role_bindings (id, subject, role, provider, created_at)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(subject, provider) DO UPDATE SET
+                role=excluded.role",
+            params![rb.id, rb.subject, rb.role, rb.provider, rb.created_at],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn delete_role_binding(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM role_bindings WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    pub fn find_role_for_subject(&self, subject: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT role FROM role_bindings WHERE lower(subject) = lower(?1)")
+            .map_err(map_sql)?;
+        let roles: Vec<String> = stmt
+            .query_map(params![subject], |r| r.get(0))
+            .map_err(map_sql)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)?;
+        let best = roles
+            .into_iter()
+            .filter_map(|r| iceage_core::rbac::Role::parse(&r).ok())
+            .max();
+        Ok(best.map(|r| r.as_str().to_string()))
+    }
+
+    // ---- Tamper-Evident Hash-Chained Audit Log ----
+    pub fn append_audit_event(&self, ev: NewAuditEvent) -> Result<AuditEventRecord> {
+        let conn = self.conn.lock().unwrap();
+        let prev_hash: String = conn
+            .query_row(
+                "SELECT event_hash FROM audit_events ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?
+            .unwrap_or_else(|| "GENESIS".to_string());
+
+        let id = Self::new_id();
+        let ts = Utc::now().to_rfc3339();
+        let details_str = serde_json::to_string(&ev.details_json)?;
+        let event_hash = compute_audit_event_hash(
+            &id,
+            &ts,
+            &ev.actor,
+            &ev.actor_role,
+            &ev.auth_method,
+            &ev.action,
+            &ev.resource_type,
+            ev.resource_id.as_deref(),
+            ev.catalog_id.as_deref(),
+            &ev.outcome,
+            ev.status_code,
+            &details_str,
+            &prev_hash,
+        );
+
+        conn.execute(
+            "INSERT INTO audit_events (
+                id, ts, actor, actor_role, auth_method, action, resource_type, resource_id,
+                catalog_id, outcome, status_code, details_json, prev_hash, event_hash
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                id,
+                ts,
+                ev.actor,
+                ev.actor_role,
+                ev.auth_method,
+                ev.action,
+                ev.resource_type,
+                ev.resource_id,
+                ev.catalog_id,
+                ev.outcome,
+                ev.status_code,
+                details_str,
+                prev_hash,
+                event_hash,
+            ],
+        )
+        .map_err(map_sql)?;
+
+        Ok(AuditEventRecord {
+            id,
+            ts,
+            actor: ev.actor,
+            actor_role: ev.actor_role,
+            auth_method: ev.auth_method,
+            action: ev.action,
+            resource_type: ev.resource_type,
+            resource_id: ev.resource_id,
+            catalog_id: ev.catalog_id,
+            outcome: ev.outcome,
+            status_code: ev.status_code,
+            details_json: ev.details_json,
+            prev_hash,
+            event_hash,
+        })
+    }
+
+    pub fn list_audit_events(
+        &self,
+        limit: usize,
+        actor: Option<&str>,
+        action: Option<&str>,
+        resource_type: Option<&str>,
+    ) -> Result<Vec<AuditEventRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 1000) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts, actor, actor_role, auth_method, action, resource_type, resource_id,
+                        catalog_id, outcome, status_code, details_json, prev_hash, event_hash
+                 FROM audit_events
+                 WHERE (?1 IS NULL OR actor = ?1)
+                   AND (?2 IS NULL OR action = ?2)
+                   AND (?3 IS NULL OR resource_type = ?3)
+                 ORDER BY rowid DESC
+                 LIMIT ?4",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![actor, action, resource_type, lim], |r| {
+                let d_str: String = r.get(11)?;
+                Ok(AuditEventRecord {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    actor: r.get(2)?,
+                    actor_role: r.get(3)?,
+                    auth_method: r.get(4)?,
+                    action: r.get(5)?,
+                    resource_type: r.get(6)?,
+                    resource_id: r.get(7)?,
+                    catalog_id: r.get(8)?,
+                    outcome: r.get(9)?,
+                    status_code: r.get(10)?,
+                    details_json: serde_json::from_str(&d_str)
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    prev_hash: r.get(12)?,
+                    event_hash: r.get(13)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    pub fn verify_audit_chain(&self) -> Result<AuditChainVerification> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts, actor, actor_role, auth_method, action, resource_type, resource_id,
+                        catalog_id, outcome, status_code, details_json, prev_hash, event_hash
+                 FROM audit_events ORDER BY rowid ASC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                ))
+            })
+            .map_err(map_sql)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)?;
+
+        let total = rows.len();
+        let mut expected_prev = "GENESIS".to_string();
+        let mut checked = 0usize;
+        let mut head_hash = None;
+
+        for (
+            id,
+            ts,
+            actor,
+            actor_role,
+            auth_method,
+            action,
+            resource_type,
+            resource_id,
+            catalog_id,
+            outcome,
+            status_code,
+            details_str,
+            prev_hash,
+            event_hash,
+        ) in rows
+        {
+            if prev_hash != expected_prev {
+                return Ok(AuditChainVerification {
+                    valid: false,
+                    total_events: total,
+                    checked_events: checked,
+                    broken_event_id: Some(id),
+                    error: Some(format!(
+                        "prev_hash mismatch: expected '{expected_prev}', found '{prev_hash}'"
+                    )),
+                    head_hash,
+                });
+            }
+            let recomputed = compute_audit_event_hash(
+                &id,
+                &ts,
+                &actor,
+                &actor_role,
+                &auth_method,
+                &action,
+                &resource_type,
+                resource_id.as_deref(),
+                catalog_id.as_deref(),
+                &outcome,
+                status_code,
+                &details_str,
+                &prev_hash,
+            );
+            if recomputed != event_hash {
+                return Ok(AuditChainVerification {
+                    valid: false,
+                    total_events: total,
+                    checked_events: checked,
+                    broken_event_id: Some(id),
+                    error: Some("event_hash mismatch: audit row payload was tampered with".into()),
+                    head_hash,
+                });
+            }
+            expected_prev = event_hash.clone();
+            head_hash = Some(event_hash);
+            checked += 1;
+        }
+
+        Ok(AuditChainVerification {
+            valid: true,
+            total_events: total,
+            checked_events: checked,
+            broken_event_id: None,
+            error: None,
+            head_hash,
+        })
+    }
+
+    // ---- HA Scheduler Leases ----
+    pub fn try_acquire_or_renew_lease(
+        &self,
+        lease_name: &str,
+        holder_id: &str,
+        ttl_secs: i64,
+    ) -> Result<Option<SchedulerLeaseRecord>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(map_sql)?;
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let expires_str = (now + Duration::seconds(ttl_secs.max(1))).to_rfc3339();
+
+        let existing: Option<SchedulerLeaseRecord> = tx
+            .query_row(
+                "SELECT lease_name, holder_id, acquired_at, expires_at, fencing_token
+                 FROM scheduler_leases WHERE lease_name = ?1",
+                params![lease_name],
+                |r| {
+                    Ok(SchedulerLeaseRecord {
+                        lease_name: r.get(0)?,
+                        holder_id: r.get(1)?,
+                        acquired_at: r.get(2)?,
+                        expires_at: r.get(3)?,
+                        fencing_token: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sql)?;
+
+        let result = match existing {
+            None => {
+                let rec = SchedulerLeaseRecord {
+                    lease_name: lease_name.to_string(),
+                    holder_id: holder_id.to_string(),
+                    acquired_at: now_str.clone(),
+                    expires_at: expires_str.clone(),
+                    fencing_token: 1,
+                };
+                tx.execute(
+                    "INSERT INTO scheduler_leases (lease_name, holder_id, acquired_at, expires_at, fencing_token)
+                     VALUES (?1,?2,?3,?4,?5)",
+                    params![
+                        rec.lease_name,
+                        rec.holder_id,
+                        rec.acquired_at,
+                        rec.expires_at,
+                        rec.fencing_token
+                    ],
+                )
+                .map_err(map_sql)?;
+                Some(rec)
+            }
+            Some(cur) if cur.holder_id == holder_id => {
+                let rec = SchedulerLeaseRecord {
+                    lease_name: cur.lease_name,
+                    holder_id: cur.holder_id,
+                    acquired_at: cur.acquired_at,
+                    expires_at: expires_str.clone(),
+                    fencing_token: cur.fencing_token,
+                };
+                tx.execute(
+                    "UPDATE scheduler_leases SET expires_at = ?2 WHERE lease_name = ?1",
+                    params![lease_name, expires_str],
+                )
+                .map_err(map_sql)?;
+                Some(rec)
+            }
+            Some(cur) => {
+                let expired = chrono::DateTime::parse_from_rfc3339(&cur.expires_at)
+                    .map(|dt| now >= dt.with_timezone(&Utc))
+                    .unwrap_or(true);
+                if expired {
+                    let next_token = cur.fencing_token + 1;
+                    let rec = SchedulerLeaseRecord {
+                        lease_name: lease_name.to_string(),
+                        holder_id: holder_id.to_string(),
+                        acquired_at: now_str.clone(),
+                        expires_at: expires_str.clone(),
+                        fencing_token: next_token,
+                    };
+                    tx.execute(
+                        "UPDATE scheduler_leases SET holder_id = ?2, acquired_at = ?3, expires_at = ?4, fencing_token = ?5
+                         WHERE lease_name = ?1",
+                        params![lease_name, holder_id, now_str, expires_str, next_token],
+                    )
+                    .map_err(map_sql)?;
+                    Some(rec)
+                } else {
+                    None
+                }
+            }
+        };
+
+        tx.commit().map_err(map_sql)?;
+        Ok(result)
+    }
+
+    pub fn get_lease(&self, lease_name: &str) -> Result<Option<SchedulerLeaseRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT lease_name, holder_id, acquired_at, expires_at, fencing_token
+             FROM scheduler_leases WHERE lease_name = ?1",
+            params![lease_name],
+            |r| {
+                Ok(SchedulerLeaseRecord {
+                    lease_name: r.get(0)?,
+                    holder_id: r.get(1)?,
+                    acquired_at: r.get(2)?,
+                    expires_at: r.get(3)?,
+                    fencing_token: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sql)
+    }
+
+    pub fn release_lease(&self, lease_name: &str, holder_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "DELETE FROM scheduler_leases WHERE lease_name = ?1 AND holder_id = ?2",
+                params![lease_name, holder_id],
+            )
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    // ---- Software-Style LTS & Release Channels ----
+    pub fn list_release_channels(
+        &self,
+        catalog_id: Option<&str>,
+        logical_asset: Option<&str>,
+    ) -> Result<Vec<ReleaseChannelRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, catalog_id, logical_asset, channel_name, channel_tier, backing_mode,
+                        target_fqn, iceberg_ref, schema_version, pinned_bundle_sha256, migration_id,
+                        auto_backport, sunset_at, sunset_policy, last_published_snapshot_id,
+                        last_published_at, created_at, updated_at
+                 FROM release_channels
+                 WHERE (?1 IS NULL OR catalog_id = ?1)
+                   AND (?2 IS NULL OR logical_asset = ?2)
+                 ORDER BY logical_asset ASC, channel_name ASC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![catalog_id, logical_asset], map_channel_row)
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    pub fn get_release_channel(&self, id_or_name: &str) -> Result<Option<ReleaseChannelRecord>> {
+        let all = self.list_release_channels(None, None)?;
+        Ok(all.into_iter().find(|c| {
+            c.id == id_or_name
+                || c.channel_name == id_or_name
+                || format!("{}:{}", c.logical_asset, c.channel_name) == id_or_name
+        }))
+    }
+
+    pub fn upsert_release_channel(&self, ch: &ReleaseChannelRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO release_channels (
+                id, catalog_id, logical_asset, channel_name, channel_tier, backing_mode,
+                target_fqn, iceberg_ref, schema_version, pinned_bundle_sha256, migration_id,
+                auto_backport, sunset_at, sunset_policy, last_published_snapshot_id,
+                last_published_at, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+             ON CONFLICT(catalog_id, logical_asset, channel_name) DO UPDATE SET
+                channel_tier=excluded.channel_tier,
+                backing_mode=excluded.backing_mode,
+                target_fqn=excluded.target_fqn,
+                iceberg_ref=excluded.iceberg_ref,
+                schema_version=excluded.schema_version,
+                pinned_bundle_sha256=excluded.pinned_bundle_sha256,
+                migration_id=excluded.migration_id,
+                auto_backport=excluded.auto_backport,
+                sunset_at=excluded.sunset_at,
+                sunset_policy=excluded.sunset_policy,
+                last_published_snapshot_id=excluded.last_published_snapshot_id,
+                last_published_at=excluded.last_published_at,
+                updated_at=excluded.updated_at",
+            params![
+                ch.id,
+                ch.catalog_id,
+                ch.logical_asset,
+                ch.channel_name,
+                ch.channel_tier,
+                ch.backing_mode,
+                ch.target_fqn,
+                ch.iceberg_ref,
+                ch.schema_version,
+                ch.pinned_bundle_sha256,
+                ch.migration_id,
+                if ch.auto_backport { 1 } else { 0 },
+                ch.sunset_at,
+                ch.sunset_policy,
+                ch.last_published_snapshot_id,
+                ch.last_published_at,
+                ch.created_at,
+                ch.updated_at,
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn delete_release_channel(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM release_channels WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    pub fn list_channel_consumers(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<ReleaseChannelConsumerRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, channel_id, consumer_name, consumer_kind, owner, contact_channel,
+                        migration_status, read_count_total, read_count_24h, first_seen_at,
+                        last_seen_at, migrated_at, metadata_json
+                 FROM release_channel_consumers
+                 WHERE channel_id = ?1
+                 ORDER BY read_count_total DESC, consumer_name ASC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![channel_id], map_consumer_row)
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    pub fn get_channel_consumer(
+        &self,
+        channel_id: &str,
+        id_or_name: &str,
+    ) -> Result<Option<ReleaseChannelConsumerRecord>> {
+        Ok(self
+            .list_channel_consumers(channel_id)?
+            .into_iter()
+            .find(|c| c.id == id_or_name || c.consumer_name == id_or_name))
+    }
+
+    pub fn upsert_channel_consumer(&self, c: &ReleaseChannelConsumerRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO release_channel_consumers (
+                id, channel_id, consumer_name, consumer_kind, owner, contact_channel,
+                migration_status, read_count_total, read_count_24h, first_seen_at,
+                last_seen_at, migrated_at, metadata_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(channel_id, consumer_name) DO UPDATE SET
+                consumer_kind=excluded.consumer_kind,
+                owner=excluded.owner,
+                contact_channel=excluded.contact_channel,
+                migration_status=excluded.migration_status,
+                read_count_total=excluded.read_count_total,
+                read_count_24h=excluded.read_count_24h,
+                last_seen_at=excluded.last_seen_at,
+                migrated_at=excluded.migrated_at,
+                metadata_json=excluded.metadata_json",
+            params![
+                c.id,
+                c.channel_id,
+                c.consumer_name,
+                c.consumer_kind,
+                c.owner,
+                c.contact_channel,
+                c.migration_status,
+                c.read_count_total,
+                c.read_count_24h,
+                c.first_seen_at,
+                c.last_seen_at,
+                c.migrated_at,
+                c.metadata_json.to_string(),
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn insert_channel_read_event(&self, ev: &ChannelReadEventRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO channel_read_events (id, channel_id, consumer_id, query_engine, snapshot_id, rows_scanned, observed_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                ev.id,
+                ev.channel_id,
+                ev.consumer_id,
+                ev.query_engine,
+                ev.snapshot_id,
+                ev.rows_scanned,
+                ev.observed_at,
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn list_channel_backports(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<Vec<ChannelBackportRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source_channel_id, target_channel_id, trigger_kind, source_snapshot_id,
+                        target_snapshot_id, status, error, started_at, finished_at
+                 FROM channel_backports
+                 WHERE (?1 IS NULL OR target_channel_id = ?1 OR source_channel_id = ?1)
+                 ORDER BY started_at DESC
+                 LIMIT 100",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![channel_id], |r| {
+                Ok(ChannelBackportRecord {
+                    id: r.get(0)?,
+                    source_channel_id: r.get(1)?,
+                    target_channel_id: r.get(2)?,
+                    trigger_kind: r.get(3)?,
+                    source_snapshot_id: r.get(4)?,
+                    target_snapshot_id: r.get(5)?,
+                    status: r.get(6)?,
+                    error: r.get(7)?,
+                    started_at: r.get(8)?,
+                    finished_at: r.get(9)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    pub fn upsert_channel_backport(&self, bp: &ChannelBackportRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO channel_backports (
+                id, source_channel_id, target_channel_id, trigger_kind, source_snapshot_id,
+                target_snapshot_id, status, error, started_at, finished_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET
+                source_snapshot_id=excluded.source_snapshot_id,
+                target_snapshot_id=excluded.target_snapshot_id,
+                status=excluded.status,
+                error=excluded.error,
+                finished_at=excluded.finished_at",
+            params![
+                bp.id,
+                bp.source_channel_id,
+                bp.target_channel_id,
+                bp.trigger_kind,
+                bp.source_snapshot_id,
+                bp.target_snapshot_id,
+                bp.status,
+                bp.error,
+                bp.started_at,
+                bp.finished_at,
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(map_sql)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sql)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_sql)?;
+    if !cols.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+            [],
+        )
+        .map_err(map_sql)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_audit_event_hash(
+    id: &str,
+    ts: &str,
+    actor: &str,
+    actor_role: &str,
+    auth_method: &str,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<&str>,
+    catalog_id: Option<&str>,
+    outcome: &str,
+    status_code: i64,
+    details_str: &str,
+    prev_hash: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        id,
+        ts,
+        actor,
+        actor_role,
+        auth_method,
+        action,
+        resource_type,
+        resource_id.unwrap_or(""),
+        catalog_id.unwrap_or(""),
+        outcome,
+        &status_code.to_string(),
+        details_str,
+        prev_hash,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn map_channel_row(r: &rusqlite::Row) -> rusqlite::Result<ReleaseChannelRecord> {
+    Ok(ReleaseChannelRecord {
+        id: r.get(0)?,
+        catalog_id: r.get(1)?,
+        logical_asset: r.get(2)?,
+        channel_name: r.get(3)?,
+        channel_tier: r.get(4)?,
+        backing_mode: r.get(5)?,
+        target_fqn: r.get(6)?,
+        iceberg_ref: r.get(7)?,
+        schema_version: r.get(8)?,
+        pinned_bundle_sha256: r.get(9)?,
+        migration_id: r.get(10)?,
+        auto_backport: r.get::<_, i64>(11)? != 0,
+        sunset_at: r.get(12)?,
+        sunset_policy: r.get(13)?,
+        last_published_snapshot_id: r.get(14)?,
+        last_published_at: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+    })
+}
+
+fn map_consumer_row(r: &rusqlite::Row) -> rusqlite::Result<ReleaseChannelConsumerRecord> {
+    let meta_s: String = r.get(12)?;
+    Ok(ReleaseChannelConsumerRecord {
+        id: r.get(0)?,
+        channel_id: r.get(1)?,
+        consumer_name: r.get(2)?,
+        consumer_kind: r.get(3)?,
+        owner: r.get(4)?,
+        contact_channel: r.get(5)?,
+        migration_status: r.get(6)?,
+        read_count_total: r.get(7)?,
+        read_count_24h: r.get(8)?,
+        first_seen_at: r.get(9)?,
+        last_seen_at: r.get(10)?,
+        migrated_at: r.get(11)?,
+        metadata_json: serde_json::from_str(&meta_s).unwrap_or_else(|_| serde_json::json!({})),
+    })
 }
 
 #[cfg(test)]
@@ -1802,10 +3092,25 @@ mod tests {
 
         // Verify all 19 tables exist
         let expected = [
-            "catalogs", "storage_routes", "trusted_keys", "git_repos", "pull_requests",
-            "workflows", "workflow_runs", "workflow_steps", "guardrails", "hooks",
-            "hook_executions", "alerts", "webhooks", "webhook_deliveries", "integrations",
-            "integration_runs", "asset_health_snapshots", "migrations", "plugins",
+            "catalogs",
+            "storage_routes",
+            "trusted_keys",
+            "git_repos",
+            "pull_requests",
+            "workflows",
+            "workflow_runs",
+            "workflow_steps",
+            "guardrails",
+            "hooks",
+            "hook_executions",
+            "alerts",
+            "webhooks",
+            "webhook_deliveries",
+            "integrations",
+            "integration_runs",
+            "asset_health_snapshots",
+            "migrations",
+            "plugins",
         ];
         {
             let conn = db.conn.lock().unwrap();
@@ -1838,5 +3143,98 @@ mod tests {
         let db2 = StateDb::open(&db_path).unwrap();
         assert_eq!(db2.list_catalogs().unwrap().len(), 2);
         assert_eq!(db2.list_storage_routes().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn v2_audit_hash_chain_detects_tampering_and_leases_fence_correctly() {
+        let db = StateDb::open_in_memory().unwrap();
+
+        // Append 3 chained audit events
+        let e1 = db
+            .append_audit_event(NewAuditEvent {
+                actor: "alice".into(),
+                actor_role: "admin".into(),
+                auth_method: "pat".into(),
+                action: "key.generate".into(),
+                resource_type: "key".into(),
+                resource_id: Some("k1".into()),
+                catalog_id: None,
+                outcome: "SUCCESS".into(),
+                status_code: 200,
+                details_json: serde_json::json!({ "label": "ci" }),
+            })
+            .unwrap();
+        assert_eq!(e1.prev_hash, "GENESIS");
+
+        let e2 = db
+            .append_audit_event(NewAuditEvent {
+                actor: "bob".into(),
+                actor_role: "approver".into(),
+                auth_method: "pat".into(),
+                action: "pr.merge".into(),
+                resource_type: "pr".into(),
+                resource_id: Some("pr-1".into()),
+                catalog_id: Some("site-a".into()),
+                outcome: "SUCCESS".into(),
+                status_code: 200,
+                details_json: serde_json::json!({ "branch": "feat_v2" }),
+            })
+            .unwrap();
+        assert_eq!(e2.prev_hash, e1.event_hash);
+
+        let verify_ok = db.verify_audit_chain().unwrap();
+        assert!(verify_ok.valid);
+        assert_eq!(verify_ok.total_events, 2);
+        assert_eq!(verify_ok.head_hash.as_deref(), Some(e2.event_hash.as_str()));
+
+        // Tamper directly with SQLite row -> verification MUST catch it
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE audit_events SET actor = 'mallory' WHERE id = ?1",
+                params![e1.id],
+            )
+            .unwrap();
+        }
+        let verify_bad = db.verify_audit_chain().unwrap();
+        assert!(!verify_bad.valid);
+        assert_eq!(verify_bad.broken_event_id.as_deref(), Some(e1.id.as_str()));
+
+        // Scheduler lease acquisition, renewal, contention, and failover fencing
+        let l1 = db
+            .try_acquire_or_renew_lease("background-scheduler", "node-1", 45)
+            .unwrap()
+            .unwrap();
+        assert_eq!(l1.holder_id, "node-1");
+        assert_eq!(l1.fencing_token, 1);
+
+        // Second node cannot steal active lease
+        let stolen = db
+            .try_acquire_or_renew_lease("background-scheduler", "node-2", 45)
+            .unwrap();
+        assert!(stolen.is_none());
+
+        // Same holder renews keeping fencing_token
+        let renewed = db
+            .try_acquire_or_renew_lease("background-scheduler", "node-1", 45)
+            .unwrap()
+            .unwrap();
+        assert_eq!(renewed.fencing_token, 1);
+
+        // Expire lease in DB -> node-2 acquires with incremented fencing_token = 2
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE scheduler_leases SET expires_at = '2020-01-01T00:00:00Z' WHERE lease_name = 'background-scheduler'",
+                [],
+            )
+            .unwrap();
+        }
+        let l2 = db
+            .try_acquire_or_renew_lease("background-scheduler", "node-2", 45)
+            .unwrap()
+            .unwrap();
+        assert_eq!(l2.holder_id, "node-2");
+        assert_eq!(l2.fencing_token, 2);
     }
 }

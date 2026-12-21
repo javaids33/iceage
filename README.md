@@ -33,6 +33,42 @@ IceAge unifies **Iceberg Git** (snapshots, branches, Puffin `rustlake-table-code
 
 ---
 
+## Try it in one command
+
+```bash
+docker compose -f docker-compose.quickstart.yml up -d --build
+docker compose -f docker-compose.quickstart.yml exec iceage iceage demo seed-multibranch
+# open http://127.0.0.1:18095
+```
+
+This brings up MinIO, two Iceberg REST catalogs, LakeSail and IceAge, then seeds one table with
+`main`, an LTS branch, a release tag, a READY feature PR and a BLOCKED hotfix PR.
+[docs/QUICKSTART.md](docs/QUICKSTART.md) has the details.
+
+## Branches, LTS releases and enterprise controls
+
+- **Branches and merges you can see.** [docs/BRANCHES_AND_RELEASES.md](docs/BRANCHES_AND_RELEASES.md)
+  walks one table through review, merge, LTS backport and restore, and shows the Iceberg refs and
+  snapshots at every step.
+- **LTS release channels.** Ship `v2-current` while dashboards that cannot migrate keep reading
+  `v1-lts`. That is a view over the latest data, limited to the v1 columns. Consumer heartbeats
+  record who still reads v1, and sunset policies plus `retire` refuse to strand anyone.
+- **Deployment as a git branch.** `iceage gitops export` writes catalogs, routes, guardrails,
+  workflows, channels, role bindings and public keys to a branch, with secrets replaced by
+  placeholders. `iceage gitops import --dry-run` previews a restore.
+- **Access control and audit.** Roles (Viewer, Engineer, Approver, Admin), API tokens, an optional
+  bootstrap admin token, `ICEAGE_AUTH_MODE=enforced`, independent-approver guardrails, and a SHA-256
+  hash-chained audit log with `/api/audit-events/verify`.
+- **HA groundwork, not HA yet.** The scheduler takes a leader lease with a fencing token, so only one
+  process fires cron jobs. `ICEAGE_DATABASE_URL` is parsed and probed (`--profile ha` starts
+  Postgres), but all state, including the lease, is still stored in SQLite. Running more than one
+  replica is not supported yet.
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) separates what has been run from what is still
+design. Real AWS (S3 Tables, Glue) has not been tested.
+
+---
+
 ## Architecture Overview
 
 ```
@@ -165,6 +201,11 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
    - **Polyglot (`python`, `node`, `bash`):** Container-isolated via `docker run --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=64`. When Docker is unavailable and `allow_dev_fallback` is enabled, IceAge runs an explicitly flagged `dev_fallback` mode with cleared host environment and surfaces a warning badge in logs and UI.
 4. **Atomic Post-Merge Safety:**
    - If a `critical: true` `post-merge` hook or manifest `after` rule fails, IceAge automatically rolls back **all** PR targets to their pre-merge snapshots, sets `table-code.hold=true` to pause cron overwrites, and emits a critical alert + webhook.
+
+5. **Access Control & Audit:**
+   - API tokens (`iceage_pat_…`, stored as SHA-256 hashes) carry a role. With `ICEAGE_AUTH_MODE=enforced`, every request needs one.
+   - An approval is recorded under the caller's authenticated identity. With `require_independent_approver`, a PR's author cannot approve it.
+   - State-changing calls append to a SHA-256 hash-chained audit log. `GET /api/audit-events/verify` finds the first altered event.
 
 ---
 

@@ -111,12 +111,7 @@ impl LineageGraph {
 
         // First pass: register all concrete catalog tables/views keyed by (catalog_id, fqn)
         for t in tables {
-            let ns = t
-                .fqn
-                .split('.')
-                .next()
-                .unwrap_or("default")
-                .to_string();
+            let ns = t.fqn.split('.').next().unwrap_or("default").to_string();
             let bucket = extract_bucket(&t.location);
             let kind = if t.is_view {
                 NodeKind::View
@@ -147,32 +142,50 @@ impl LineageGraph {
                 continue;
             };
 
-            let resolve_input_node =
-                |input_ref: &str, nodes_map: &mut BTreeMap<(String, String), LineageNode>| -> String {
-                    if input_ref.contains("://") {
-                        let b = extract_bucket(input_ref);
+            let resolve_input_node = |input_ref: &str,
+                                      nodes_map: &mut BTreeMap<(String, String), LineageNode>|
+             -> String {
+                if input_ref.contains("://") {
+                    let b = extract_bucket(input_ref);
+                    nodes_map
+                        .entry((t.catalog_id.clone(), input_ref.to_string()))
+                        .or_insert_with(|| LineageNode {
+                            id: input_ref.to_string(),
+                            label: input_ref.to_string(),
+                            catalog_id: t.catalog_id.clone(),
+                            namespace: "external".into(),
+                            kind: NodeKind::ExternalBucket,
+                            held: false,
+                            schedule: None,
+                            code_version: None,
+                            bucket: b,
+                        });
+                    input_ref.to_string()
+                } else if let Some((cat, fqn)) = input_ref.split_once(':') {
+                    let normalized = fqn.to_string();
+                    nodes_map
+                        .entry((cat.to_string(), normalized.clone()))
+                        .or_insert_with(|| LineageNode {
+                            id: normalized.clone(),
+                            label: normalized.clone(),
+                            catalog_id: cat.to_string(),
+                            namespace: normalized.split('.').next().unwrap_or("default").into(),
+                            kind: NodeKind::Table,
+                            held: false,
+                            schedule: None,
+                            code_version: None,
+                            bucket: None,
+                        });
+                    normalized
+                } else {
+                    let normalized = input_ref.to_string();
+                    if !nodes_map.keys().any(|(_, f)| f == &normalized) {
                         nodes_map
-                            .entry((t.catalog_id.clone(), input_ref.to_string()))
-                            .or_insert_with(|| LineageNode {
-                                id: input_ref.to_string(),
-                                label: input_ref.to_string(),
-                                catalog_id: t.catalog_id.clone(),
-                                namespace: "external".into(),
-                                kind: NodeKind::ExternalBucket,
-                                held: false,
-                                schedule: None,
-                                code_version: None,
-                                bucket: b,
-                            });
-                        input_ref.to_string()
-                    } else if let Some((cat, fqn)) = input_ref.split_once(':') {
-                        let normalized = fqn.to_string();
-                        nodes_map
-                            .entry((cat.to_string(), normalized.clone()))
+                            .entry((t.catalog_id.clone(), normalized.clone()))
                             .or_insert_with(|| LineageNode {
                                 id: normalized.clone(),
                                 label: normalized.clone(),
-                                catalog_id: cat.to_string(),
+                                catalog_id: t.catalog_id.clone(),
                                 namespace: normalized.split('.').next().unwrap_or("default").into(),
                                 kind: NodeKind::Table,
                                 held: false,
@@ -180,31 +193,10 @@ impl LineageGraph {
                                 code_version: None,
                                 bucket: None,
                             });
-                        normalized
-                    } else {
-                        let normalized = input_ref.to_string();
-                        if !nodes_map.keys().any(|(_, f)| f == &normalized) {
-                            nodes_map
-                                .entry((t.catalog_id.clone(), normalized.clone()))
-                                .or_insert_with(|| LineageNode {
-                                    id: normalized.clone(),
-                                    label: normalized.clone(),
-                                    catalog_id: t.catalog_id.clone(),
-                                    namespace: normalized
-                                        .split('.')
-                                        .next()
-                                        .unwrap_or("default")
-                                        .into(),
-                                    kind: NodeKind::Table,
-                                    held: false,
-                                    schedule: None,
-                                    code_version: None,
-                                    bucket: None,
-                                });
-                        }
-                        normalized
                     }
-                };
+                    normalized
+                }
+            };
 
             if m.outputs.len() > 1 {
                 let output_name_to_target: BTreeMap<String, String> = m
@@ -235,8 +227,7 @@ impl LineageGraph {
                         }
                     }
                     for (dep_name, dep_target) in &output_name_to_target {
-                        if dep_target != &t.fqn && code_references_alias(&code, &m.kind, dep_name)
-                        {
+                        if dep_target != &t.fqn && code_references_alias(&code, &m.kind, dep_name) {
                             edge_set.insert((
                                 dep_target.clone(),
                                 t.fqn.clone(),
@@ -492,7 +483,12 @@ fn extract_bucket(uri: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn manifest_with_inputs(ver: &str, target: &str, inputs: &[(&str, &str)], sched: Option<&str>) -> Manifest {
+    fn manifest_with_inputs(
+        ver: &str,
+        target: &str,
+        inputs: &[(&str, &str)],
+        sched: Option<&str>,
+    ) -> Manifest {
         let mut inp = BTreeMap::new();
         for (k, v) in inputs {
             inp.insert((*k).to_string(), (*v).to_string());
@@ -535,7 +531,12 @@ mod tests {
                 location: "s3://warehouse/mart/clean_orders".into(),
                 held: false,
                 is_view: false,
-                manifest: Some(manifest_with_inputs("1.0", "mart.clean_orders", &[("orders", "raw.orders")], Some("*/15 * * * *"))),
+                manifest: Some(manifest_with_inputs(
+                    "1.0",
+                    "mart.clean_orders",
+                    &[("orders", "raw.orders")],
+                    Some("*/15 * * * *"),
+                )),
             },
             LineageTableInput {
                 catalog_id: "site-b".into(),
@@ -543,7 +544,12 @@ mod tests {
                 location: "s3://othersite/analytics/daily_revenue".into(),
                 held: true,
                 is_view: false,
-                manifest: Some(manifest_with_inputs("2.0", "analytics.daily_revenue", &[("clean", "mart.clean_orders")], None)),
+                manifest: Some(manifest_with_inputs(
+                    "2.0",
+                    "analytics.daily_revenue",
+                    &[("clean", "mart.clean_orders")],
+                    None,
+                )),
             },
         ];
         let migrations = vec![LineageMigrationInput {
@@ -588,8 +594,16 @@ mod tests {
 
         let graph = LineageGraph::build(&tables, &[], &[]);
         assert_eq!(graph.nodes.len(), 2);
-        let site_a = graph.nodes.iter().find(|n| n.catalog_id == "site-a").unwrap();
-        let site_b = graph.nodes.iter().find(|n| n.catalog_id == "site-b").unwrap();
+        let site_a = graph
+            .nodes
+            .iter()
+            .find(|n| n.catalog_id == "site-a")
+            .unwrap();
+        let site_b = graph
+            .nodes
+            .iter()
+            .find(|n| n.catalog_id == "site-b")
+            .unwrap();
         assert_eq!(site_a.id, "iot.anomalies");
         assert!(site_a.held);
         assert_eq!(site_b.id, "iot.anomalies");
@@ -690,8 +704,14 @@ mod tests {
             ),
         ]);
         let bundle_files = BTreeMap::from([
-            (("site-a".into(), "mart.clean_orders".into()), sql_files.clone()),
-            (("site-a".into(), "mart.daily_revenue".into()), sql_files.clone()),
+            (
+                ("site-a".into(), "mart.clean_orders".into()),
+                sql_files.clone(),
+            ),
+            (
+                ("site-a".into(), "mart.daily_revenue".into()),
+                sql_files.clone(),
+            ),
             (("site-a".into(), "mart.order_sizes".into()), sql_files),
         ]);
         let graph = LineageGraph::build_with_sources(&tables, &[], &[], &bundle_files);

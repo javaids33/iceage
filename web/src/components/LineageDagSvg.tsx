@@ -116,7 +116,14 @@ export const LineageDagSvg: React.FC<LineageDagSvgProps> = ({
       <svg
         width="100%"
         viewBox={`0 0 ${layout.width} ${layout.height}`}
-        style={{ minWidth: 620, display: 'block' }}
+        preserveAspectRatio="xMinYMin meet"
+        style={{
+          minWidth: Math.min(620, layout.width),
+          maxWidth: layout.width,
+          height: 'auto',
+          display: 'block',
+          margin: '0 auto',
+        }}
       >
         <defs>
           <marker

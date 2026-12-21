@@ -280,7 +280,8 @@ async fn evaluate_table_asset(
                 contract_score = 95;
             } else {
                 contract_score = 55;
-                let msg = format!("Snapshot {sid} on {fqn} was written without attached table code");
+                let msg =
+                    format!("Snapshot {sid} on {fqn} was written without attached table code");
                 issues.push(HealthIssue {
                     severity: "warning".into(),
                     category: "unsigned_write".into(),
@@ -388,7 +389,10 @@ async fn evaluate_table_asset(
     let anomaly_deduction = evaluate_volume_anomaly(
         fqn,
         metadata,
-        manifest_opt.as_ref().map(|m| m.after.as_slice()).unwrap_or(&[]),
+        manifest_opt
+            .as_ref()
+            .map(|m| m.after.as_slice())
+            .unwrap_or(&[]),
         ctx.catalog_id,
         &mut issues,
         &mut alerts_to_emit,
@@ -406,7 +410,9 @@ async fn evaluate_table_asset(
             let arrow_only_gates = filter_health_gates(&m.gates, ctx.sail.is_some());
             if !arrow_only_gates.is_empty() {
                 let batches_opt = if ctx.sail.is_none() {
-                    scan_table(ctx.router, metadata, None, Some(10_000)).await.ok()
+                    scan_table(ctx.router, metadata, None, Some(10_000))
+                        .await
+                        .ok()
                 } else {
                     None
                 };
@@ -1033,7 +1039,9 @@ mod tests {
     use iceage_core::bundle::SchemaContractColumn;
     use iceage_core::keyring::{sign_bundle, signing_key_from_hex};
     use iceage_core::puffin::{self, build_statistics_file_metadata, Blob};
-    use iceage_storage::iceberg::{IcebergField, IcebergSchema, Snapshot, SnapshotRef, SnapshotSummary};
+    use iceage_storage::iceberg::{
+        IcebergField, IcebergSchema, Snapshot, SnapshotRef, SnapshotSummary,
+    };
     use object_store::memory::InMemory;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1041,9 +1049,7 @@ mod tests {
     use tokio::net::TcpListener;
     use uuid::Uuid;
 
-    async fn spawn_health_mock_rest(
-        tables: HashMap<String, TableMetadata>,
-    ) -> String {
+    async fn spawn_health_mock_rest(tables: HashMap<String, TableMetadata>) -> String {
         let state = Arc::new(Mutex::new(tables));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1091,7 +1097,9 @@ mod tests {
                                 .filter_map(|fqn| {
                                     let (tns, tname) = fqn.rsplit_once('.')?;
                                     if tns == ns {
-                                        Some(serde_json::json!({ "namespace": [ns], "name": tname }))
+                                        Some(
+                                            serde_json::json!({ "namespace": [ns], "name": tname }),
+                                        )
                                     } else {
                                         None
                                     }
@@ -1111,7 +1119,9 @@ mod tests {
                                         "config": {}
                                     }),
                                 ),
-                                None => ("404 Not Found", serde_json::json!({"error": "not found"})),
+                                None => {
+                                    ("404 Not Found", serde_json::json!({"error": "not found"}))
+                                }
                             }
                         } else {
                             ("404 Not Found", serde_json::json!({"error": "unhandled"}))
@@ -1155,7 +1165,10 @@ mod tests {
             "schedule": schedule,
             "schema_contract": contract,
         });
-        files.insert("manifest.json".into(), serde_json::to_vec(&manifest_val).unwrap());
+        files.insert(
+            "manifest.json".into(),
+            serde_json::to_vec(&manifest_val).unwrap(),
+        );
         files.insert("q.sql".into(), b"SELECT 1 AS id".to_vec());
         let bundle = Bundle::new(files).unwrap();
         let signed = sign_bundle(&bundle, &sk).unwrap();
@@ -1164,7 +1177,11 @@ mod tests {
         let mut snapshots = Vec::new();
         let mut statistics = Vec::new();
         let mut parent = None;
-        for (idx, (&cnt, &ts)) in record_counts.iter().zip(snap_timestamps_ms.iter()).enumerate() {
+        for (idx, (&cnt, &ts)) in record_counts
+            .iter()
+            .zip(snap_timestamps_ms.iter())
+            .enumerate()
+        {
             let sid = (idx + 1) as i64 * 100;
             let seq = (idx + 1) as i64;
             snapshots.push(Snapshot {
@@ -1188,7 +1205,10 @@ mod tests {
         let main_sid = snapshots.last().unwrap().snapshot_id;
         let blob = Blob::new_table_code(main_sid, snapshots.len() as i64, packed, signed);
         let (pbytes, footer) = puffin::write(std::slice::from_ref(&blob), "iceage 0.1").unwrap();
-        let spath = format!("s3://warehouse/{}/metadata/{main_sid}.stats", fqn.replace('.', "/"));
+        let spath = format!(
+            "s3://warehouse/{}/metadata/{main_sid}.stats",
+            fqn.replace('.', "/")
+        );
         router.put_bytes(&spath, pbytes.clone()).await.unwrap();
         statistics.push(build_statistics_file_metadata(
             main_sid,
@@ -1203,6 +1223,7 @@ mod tests {
             SnapshotRef {
                 snapshot_id: main_sid,
                 ref_type: "branch".into(),
+                max_ref_age_ms: None,
             },
         )]);
         if let Some((bname, b_ts)) = stale_branch {
@@ -1221,6 +1242,7 @@ mod tests {
                 SnapshotRef {
                     snapshot_id: b_sid,
                     ref_type: "branch".into(),
+                    max_ref_age_ms: None,
                 },
             );
         }
@@ -1314,7 +1336,12 @@ mod tests {
                 None,
                 None,
                 &[1000, 1010, 990, 100],
-                &[recent_ms - 3000, recent_ms - 2000, recent_ms - 1000, recent_ms],
+                &[
+                    recent_ms - 3000,
+                    recent_ms - 2000,
+                    recent_ms - 1000,
+                    recent_ms,
+                ],
                 None,
             )
             .await,
@@ -1372,7 +1399,10 @@ mod tests {
                     manifest_list: String::new(),
                     summary: SnapshotSummary {
                         operation: Some("append".into()),
-                        additional_properties: BTreeMap::from([("total-records".into(), "42".into())]),
+                        additional_properties: BTreeMap::from([(
+                            "total-records".into(),
+                            "42".into(),
+                        )]),
                     },
                     schema_id: Some(0),
                 }],
@@ -1382,6 +1412,7 @@ mod tests {
                     SnapshotRef {
                         snapshot_id: 500,
                         ref_type: "branch".into(),
+                        max_ref_age_ms: None,
                     },
                 )]),
                 statistics: vec![],
@@ -1438,7 +1469,8 @@ mod tests {
 
         // Alerts emitted for SLA breach, stale branch, volume anomaly, revoked signer, drift, unmanaged write
         let emitted_alerts = db.list_alerts(None).unwrap();
-        let categories: HashSet<&str> = emitted_alerts.iter().map(|a| a.category.as_str()).collect();
+        let categories: HashSet<&str> =
+            emitted_alerts.iter().map(|a| a.category.as_str()).collect();
         assert!(categories.contains("freshness"), "cats={categories:?}");
         assert!(categories.contains("branch_age"), "cats={categories:?}");
         assert!(categories.contains("quality"), "cats={categories:?}");

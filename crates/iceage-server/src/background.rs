@@ -9,7 +9,7 @@ use iceage_core::cron;
 use iceage_ops::health::{evaluate_catalog_health, HealthEvalContext};
 use iceage_ops::integrations::{run_integration, IntegrationExecContext};
 
-use crate::state::AppState;
+use crate::state::{AppState, SCHEDULER_LEASE_NAME, SCHEDULER_LEASE_TTL_SECS};
 
 pub struct BackgroundHandle {
     shutdown_tx: watch::Sender<bool>,
@@ -32,13 +32,14 @@ pub fn spawn_background_loop(state: AppState, interval: Duration) -> BackgroundH
     let task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume initial immediate tick so server startup is never delayed.
         ticker.tick().await;
 
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
+                        let _ = state.db.release_lease(SCHEDULER_LEASE_NAME, &state.scheduler.holder_id);
+                        state.scheduler.set_leader(false, 0);
                         break;
                     }
                 }
@@ -52,6 +53,37 @@ pub fn spawn_background_loop(state: AppState, interval: Duration) -> BackgroundH
 }
 
 pub async fn run_background_tick(state: &AppState) {
+    if state.scheduler.is_paused() {
+        tracing::debug!(
+            holder_id = %state.scheduler.holder_id,
+            "background scheduler is paused; skipping tick"
+        );
+        return;
+    }
+
+    match state.db.try_acquire_or_renew_lease(
+        SCHEDULER_LEASE_NAME,
+        &state.scheduler.holder_id,
+        SCHEDULER_LEASE_TTL_SECS,
+    ) {
+        Ok(Some(lease)) => {
+            state.scheduler.set_leader(true, lease.fencing_token);
+        }
+        Ok(None) => {
+            state.scheduler.set_leader(false, 0);
+            tracing::debug!(
+                holder_id = %state.scheduler.holder_id,
+                "another IceAge instance holds scheduler lease; skipping tick"
+            );
+            return;
+        }
+        Err(e) => {
+            state.scheduler.set_leader(false, 0);
+            tracing::warn!("failed acquiring scheduler lease: {e}");
+            return;
+        }
+    }
+
     let Ok(catalogs) = state.db.list_catalogs() else {
         return;
     };
@@ -99,7 +131,6 @@ pub async fn run_background_tick(state: &AppState) {
         }
     }
 
-    // Check due scheduled integrations
     if let Ok(integrations) = state.db.list_integrations() {
         let now = Utc::now();
         for integ in integrations {
@@ -140,7 +171,13 @@ pub async fn run_background_tick(state: &AppState) {
         }
     }
 
-    if let Err(e) = state.migrations.check_sunsets(&state.alerts, None, 14).await {
+    if let Err(e) = state
+        .migrations
+        .check_sunsets(&state.alerts, None, 14)
+        .await
+    {
         tracing::debug!("background migration sunset check error: {e}");
     }
+
+    state.scheduler.record_tick();
 }

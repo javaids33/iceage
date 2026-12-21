@@ -1,0 +1,264 @@
+# IceAge Standalone 1-Command Quickstart Stack
+#
+# Completely self-contained developer & evaluator environment — NO external
+# `exectable_default` network or parent repository required.
+#
+# Usage (default single-node SQLite control plane):
+#   docker compose -f docker-compose.quickstart.yml up -d --build
+#
+# Optional HA control-plane stack with PostgreSQL:
+#   docker compose -f docker-compose.quickstart.yml --profile ha up -d --build
+#
+# Seed the multi-branch Iceberg demo workspace:
+#   docker compose -f docker-compose.quickstart.yml exec iceage iceage demo seed-multibranch
+#
+# Endpoints (bound to localhost):
+#   IceAge Web UI & REST API:  http://127.0.0.1:18095
+#   MinIO S3 API / Console:    http://127.0.0.1:19000 / http://127.0.0.1:19001 (admin / password)
+#   Iceberg REST (site-a):     http://127.0.0.1:18181 -> s3://warehouse/
+#   Iceberg REST (site-b):     http://127.0.0.1:18182 -> s3://othersite/
+#   LakeSail Spark Connect:    sc://127.0.0.1:15051
+#   PostgreSQL (--profile ha): postgres://iceage:iceage@127.0.0.1:15432/iceage
+
+name: iceage-quickstart
+
+x-s3-env: &s3-env
+  AWS_ACCESS_KEY_ID: admin
+  AWS_SECRET_ACCESS_KEY: password
+  AWS_REGION: us-east-1
+
+services:
+  # MinIO no longer publishes to Docker Hub or Quay; Chainguard's build is public.
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    ports:
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    volumes:
+      - minio-data:/data
+
+  # Waits for MinIO and creates `warehouse`, `othersite`, and `jobs` buckets via SigV4 PUT.
+  minio-init:
+    image: python:3.12-slim
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      <<: *s3-env
+      S3_ENDPOINT: http://minio:9000
+    command:
+      - python
+      - -c
+      - |
+        import datetime, hashlib, hmac, os, time, urllib.error, urllib.request
+        endpoint = os.environ.get("S3_ENDPOINT", "http://minio:9000").rstrip("/")
+        access = os.environ.get("AWS_ACCESS_KEY_ID", "admin")
+        secret = os.environ.get("AWS_SECRET_ACCESS_KEY", "password")
+        region = os.environ.get("AWS_REGION", "us-east-1")
+        buckets = ("warehouse", "othersite", "jobs")
+        host = endpoint.split("://", 1)[1]
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        def sign(k, m):
+            return hmac.new(k, m.encode("utf-8"), hashlib.sha256).digest()
+        def put_bucket(bucket):
+            now = datetime.datetime.now(datetime.timezone.utc)
+            amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+            date_stamp = now.strftime("%Y%m%d")
+            canonical = (
+                f"PUT\n/{bucket}\n\n"
+                f"host:{host}\nx-amz-content-sha256:{empty_sha}\nx-amz-date:{amz_date}\n\n"
+                f"host;x-amz-content-sha256;x-amz-date\n{empty_sha}"
+            )
+            scope = f"{date_stamp}/{region}/s3/aws4_request"
+            sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+            k_date = sign(("AWS4" + secret).encode(), date_stamp)
+            k_region = sign(k_date, region)
+            k_service = sign(k_region, "s3")
+            k_signing = sign(k_service, "aws4_request")
+            sig = hmac.new(k_signing, sts.encode(), hashlib.sha256).hexdigest()
+            auth = f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}"
+            req = urllib.request.Request(
+                f"{endpoint}/{bucket}",
+                data=b"",
+                method="PUT",
+                headers={
+                    "Host": host,
+                    "x-amz-date": amz_date,
+                    "x-amz-content-sha256": empty_sha,
+                    "Authorization": auth,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as e:
+                if e.code == 409:
+                    return 409
+                raise
+        for attempt in range(30):
+            try:
+                for b in buckets:
+                    code = put_bucket(b)
+                    print(f"bucket {b}: HTTP {code}")
+                print("buckets ready:", ", ".join(buckets))
+                break
+            except Exception as exc:
+                if attempt == 29:
+                    raise
+                print(f"waiting for minio ({attempt + 1}/30): {exc}")
+                time.sleep(1)
+
+  # Primary Iceberg REST catalog (site-a -> s3://warehouse/)
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    user: root
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *s3-env
+      CATALOG_URI: jdbc:sqlite:file:/catalog/catalog.db
+      CATALOG_JDBC_USER: user
+      CATALOG_JDBC_PASSWORD: password
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    volumes:
+      - catalog-a:/catalog
+    ports:
+      - "127.0.0.1:18181:8181"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8181' || exit 1"]
+      interval: 2s
+      retries: 40
+
+  # Second independent Iceberg REST catalog (site-b -> s3://othersite/)
+  iceberg-rest-b:
+    image: apache/iceberg-rest-fixture:1.10.1
+    user: root
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *s3-env
+      CATALOG_URI: jdbc:sqlite:file:/catalog/catalog.db
+      CATALOG_JDBC_USER: user
+      CATALOG_JDBC_PASSWORD: password
+      CATALOG_WAREHOUSE: s3://othersite/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    volumes:
+      - catalog-b:/catalog
+    ports:
+      - "127.0.0.1:18182:8181"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8181' || exit 1"]
+      interval: 2s
+      retries: 40
+
+  # LakeSail Spark Connect server (`SAIL_MODE=local-cluster` enables system.execution tables;
+  # catalog `lake` points to `iceberg-rest:8181` — do not create a namespace named `lake`).
+  sail:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.12-slim
+        RUN pip install --no-cache-dir pysail==0.8.0 pyspark-client==4.1.4
+        ENTRYPOINT ["sail", "spark", "server", "--ip", "0.0.0.0", "--port", "50051"]
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+    environment:
+      <<: *s3-env
+      AWS_ENDPOINT: http://minio:9000
+      AWS_ALLOW_HTTP: "true"
+      AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+      SAIL_MODE: local-cluster
+      SAIL_CATALOG__LIST: '[{type="iceberg-rest", name="lake", uri="http://iceberg-rest:8181"}]'
+      SAIL_CATALOG__DEFAULT_CATALOG: lake
+    ports:
+      - "127.0.0.1:15051:50051"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 50051), 2)"]
+      interval: 2s
+      retries: 40
+
+  # Optional PostgreSQL control-plane store for HA leader-lease testing (`--profile ha`).
+  postgres:
+    profiles: ["ha"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${ICEAGE_PG_USER:-iceage}
+      POSTGRES_PASSWORD: ${ICEAGE_PG_PASSWORD:-iceage}
+      POSTGRES_DB: ${ICEAGE_PG_DB:-iceage}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ICEAGE_PG_USER:-iceage} -d ${ICEAGE_PG_DB:-iceage}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # IceAge single-binary Rust server + embedded React/TS Web UI + starter plugins.
+  iceage:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: iceage:local
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+      iceberg-rest-b:
+        condition: service_healthy
+      sail:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18095:18095"
+    volumes:
+      - iceage-data:/var/lib/iceage
+      # Optional: mount Docker socket + shared tmp dir to run Python/Node/Bash
+      # polyglot transforms inside isolated `--network=none --read-only` containers:
+      # - /var/run/docker.sock:/var/run/docker.sock
+      # - /tmp/iceage-shared:/tmp/iceage-shared
+    environment:
+      <<: *s3-env
+      ICEAGE_BIND: "0.0.0.0:18095"
+      ICEAGE_DATA_DIR: "/var/lib/iceage"
+      ICEAGE_PLUGINS_DIR: "/app/plugins"
+      ICEAGE_CATALOG_A_URI: "http://iceberg-rest:8181"
+      ICEAGE_CATALOG_B_URI: "http://iceberg-rest-b:8181"
+      ICEAGE_S3_ENDPOINT: "http://minio:9000"
+      ICEAGE_SAIL_REMOTE: "sc://sail:50051"
+      ICEAGE_POLYGLOT_SANDBOX: "${ICEAGE_POLYGLOT_SANDBOX:-dev_fallback}"
+      # Optional HA / Postgres control-plane settings (used with `--profile ha`):
+      ICEAGE_DATABASE_URL: "${ICEAGE_DATABASE_URL:-}"
+      ICEAGE_HA_ENABLED: "${ICEAGE_HA_ENABLED:-false}"
+      ICEAGE_NODE_ID: "${ICEAGE_NODE_ID:-iceage-node-1}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:18095/api/healthz', timeout=3); assert r.status == 200",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  minio-data:
+  catalog-a:
+  catalog-b:
+  postgres-data:
+  iceage-data:

@@ -18,8 +18,8 @@ fn json_stdout_is_pure_json_without_tracing_pollution() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(&stdout)
-        .expect("stdout must be pure valid JSON with no log lines");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be pure valid JSON with no log lines");
     assert!(parsed.is_array());
 
     // Also verify `guardrails list --json` emits pure JSON

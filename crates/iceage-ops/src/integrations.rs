@@ -33,7 +33,7 @@ use iceage_exec::runner::{execute_bundle_on_branch, BuildBranchOptions, ExecCont
 use iceage_exec::sail::{CatalogBridge, SailClient};
 use iceage_storage::db::{IntegrationRecord, IntegrationRunRecord, StateDb};
 use iceage_storage::iceberg::{
-    find_code, scan_table, write_arrow_snapshot, IcebergRestClient, align_batches_to_schema,
+    align_batches_to_schema, find_code, scan_table, write_arrow_snapshot, IcebergRestClient,
 };
 use iceage_storage::lineage::{LineageGraph, LineageIntegrationInput, LineageTableInput, NodeKind};
 use iceage_storage::routes::{mask_json_secrets, StorageRouter};
@@ -139,10 +139,7 @@ pub fn get_integration(db: &StateDb, id_or_name: &str) -> Result<Option<Integrat
         .map(IntegrationView::from))
 }
 
-pub fn upsert_integration(
-    db: &StateDb,
-    req: UpsertIntegrationRequest,
-) -> Result<IntegrationView> {
+pub fn upsert_integration(db: &StateDb, req: UpsertIntegrationRequest) -> Result<IntegrationView> {
     if req.name.trim().is_empty() {
         return Err(IceAgeError::InvalidInput(
             "integration name cannot be empty".into(),
@@ -218,7 +215,10 @@ pub fn delete_integration(db: &StateDb, id: &str) -> Result<bool> {
     db.delete_integration(id)
 }
 
-pub fn list_integration_runs(db: &StateDb, integration_id: &str) -> Result<Vec<IntegrationRunRecord>> {
+pub fn list_integration_runs(
+    db: &StateDb,
+    integration_id: &str,
+) -> Result<Vec<IntegrationRunRecord>> {
     db.list_integration_runs(integration_id)
 }
 
@@ -307,7 +307,9 @@ fn merge_masked_secrets(
                     {
                         out.insert(
                             k.clone(),
-                            serde_json::Value::String(restore_masked_url_credentials(prev_s, new_s)),
+                            serde_json::Value::String(restore_masked_url_credentials(
+                                prev_s, new_s,
+                            )),
                         );
                         continue;
                     }
@@ -485,21 +487,13 @@ async fn write_integration_batches(
                 let merged = if aligned.len() > 1 {
                     let schema = aligned[0].schema();
                     let aligned_same = align_batches_to_schema(&aligned, schema.clone())?;
-                    vec![concat_batches(&schema, &aligned_same).map_err(|e| {
-                        IceAgeError::Iceberg(format!("concat_batches failed: {e}"))
-                    })?]
+                    vec![concat_batches(&schema, &aligned_same)
+                        .map_err(|e| IceAgeError::Iceberg(format!("concat_batches failed: {e}")))?]
                 } else {
                     aligned
                 };
-                return write_arrow_snapshot(
-                    rest,
-                    router,
-                    target_table,
-                    None,
-                    &merged,
-                    snap_props,
-                )
-                .await;
+                return write_arrow_snapshot(rest, router, target_table, None, &merged, snap_props)
+                    .await;
             }
         }
     }
@@ -511,7 +505,8 @@ async fn trigger_downstream_pipeline(
     ctx: &IntegrationExecContext<'_>,
     integ: &IntegrationRecord,
 ) -> Result<Vec<String>> {
-    let lineage = build_lineage_for_catalog(ctx.db.as_ref(), ctx.rest, ctx.router, ctx.catalog_id).await;
+    let lineage =
+        build_lineage_for_catalog(ctx.db.as_ref(), ctx.rest, ctx.router, ctx.catalog_id).await;
     let br = lineage.blast_radius(&integ.target_table);
 
     let mut triggered = Vec::new();
@@ -530,7 +525,13 @@ async fn trigger_downstream_pipeline(
         let Ok(Ok(code)) = find_code(ctx.router, &loaded.metadata, None).await else {
             continue;
         };
-        let Ok(verified) = verify_bundle(&code.payload, &code.properties, ctx.keyring, Some(&dep.id), false) else {
+        let Ok(verified) = verify_bundle(
+            &code.payload,
+            &code.properties,
+            ctx.keyring,
+            Some(&dep.id),
+            false,
+        ) else {
             continue;
         };
         let Ok(manifest) = verified.bundle.manifest() else {
@@ -642,7 +643,9 @@ async fn trigger_downstream_pipeline(
         }
         for t in &targets {
             let expected_base = base_snapshots.get(t).copied();
-            bridge.fast_forward_branch(t, &branch, expected_base).await?;
+            bridge
+                .fast_forward_branch(t, &branch, expected_base)
+                .await?;
             let _ = bridge.drop_branch(t, &branch).await;
             triggered.push(t.clone());
         }
@@ -752,7 +755,9 @@ async fn fetch_object_store_connector(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            IceAgeError::InvalidInput("object_store integration missing config_json.uri_prefix".into())
+            IceAgeError::InvalidInput(
+                "object_store integration missing config_json.uri_prefix".into(),
+            )
         })?;
 
     let glob_pattern = integ
@@ -865,12 +870,11 @@ pub fn parse_object_bytes(
 ) -> Result<Vec<RecordBatch>> {
     match format {
         "parquet" => {
-            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).map_err(|e| {
-                IceAgeError::Storage(format!("Parquet decode failed: {e}"))
-            })?;
-            let reader = builder.build().map_err(|e| {
-                IceAgeError::Storage(format!("Parquet reader build failed: {e}"))
-            })?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+                .map_err(|e| IceAgeError::Storage(format!("Parquet decode failed: {e}")))?;
+            let reader = builder
+                .build()
+                .map_err(|e| IceAgeError::Storage(format!("Parquet reader build failed: {e}")))?;
             let mut out = Vec::new();
             for b in reader {
                 out.push(b.map_err(|e| IceAgeError::Storage(format!("Parquet batch error: {e}")))?);
@@ -912,11 +916,11 @@ pub fn parse_object_bytes(
             }
 
             let mut cursor = Cursor::new(bytes.as_ref());
-            let (schema, _) = arrow::json::reader::infer_json_schema_from_seekable(
-                &mut cursor,
-                Some(1000),
-            )
-            .map_err(|e| IceAgeError::Storage(format!("JSONL schema inference failed: {e}")))?;
+            let (schema, _) =
+                arrow::json::reader::infer_json_schema_from_seekable(&mut cursor, Some(1000))
+                    .map_err(|e| {
+                        IceAgeError::Storage(format!("JSONL schema inference failed: {e}"))
+                    })?;
             cursor.set_position(0);
             let reader = arrow::json::ReaderBuilder::new(Arc::new(schema))
                 .build(cursor)
@@ -953,7 +957,9 @@ pub fn build_readonly_sql(config: &serde_json::Value) -> Result<(String, String)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            IceAgeError::InvalidInput("DB integration requires config_json.table or config_json.query".into())
+            IceAgeError::InvalidInput(
+                "DB integration requires config_json.table or config_json.query".into(),
+            )
         })?;
 
     let stripped = query.trim_end_matches(';').trim();
@@ -968,7 +974,10 @@ pub fn build_readonly_sql(config: &serde_json::Value) -> Result<(String, String)
             "DB connector query must be a read-only SELECT or WITH statement".into(),
         ));
     }
-    Ok((format!("SELECT * FROM ({stripped}) AS iceage_src"), "query".to_string()))
+    Ok((
+        format!("SELECT * FROM ({stripped}) AS iceage_src"),
+        "query".to_string(),
+    ))
 }
 
 pub fn build_postgres_conn_str(
@@ -988,7 +997,9 @@ pub fn build_postgres_conn_str(
         .get("host")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| IceAgeError::InvalidInput("postgres integration missing host or connection_url".into()))?;
+        .ok_or_else(|| {
+            IceAgeError::InvalidInput("postgres integration missing host or connection_url".into())
+        })?;
     let port = config.get("port").and_then(|v| v.as_u64()).unwrap_or(5432);
     let db = config
         .get("database")
@@ -1042,26 +1053,28 @@ pub fn utc_datetime_to_arrow_micros(dt: DateTime<Utc>) -> i64 {
     dt.timestamp_micros()
 }
 
-async fn fetch_postgres_connector(
-    integ: &IntegrationRecord,
-) -> Result<(Vec<RecordBatch>, String)> {
+async fn fetch_postgres_connector(integ: &IntegrationRecord) -> Result<(Vec<RecordBatch>, String)> {
     let conn_str = build_postgres_conn_str(&integ.config_json, &integ.credentials_json)?;
     let (sql, label) = build_readonly_sql(&integ.config_json)?;
 
     let (client, connection) = tokio_postgres::connect(&conn_str, NoTls)
         .await
-        .map_err(|e| IceAgeError::Storage(redact_secrets(&format!("Postgres connect failed: {e}"))))?;
+        .map_err(|e| {
+            IceAgeError::Storage(redact_secrets(&format!("Postgres connect failed: {e}")))
+        })?;
 
     tokio::spawn(async move {
         if let Err(e) = connection.await {
-            tracing::warn!("postgres connection error: {}", redact_secrets(&e.to_string()));
+            tracing::warn!(
+                "postgres connection error: {}",
+                redact_secrets(&e.to_string())
+            );
         }
     });
 
-    let rows = client
-        .query(&sql, &[])
-        .await
-        .map_err(|e| IceAgeError::Storage(redact_secrets(&format!("Postgres query failed: {e}"))))?;
+    let rows = client.query(&sql, &[]).await.map_err(|e| {
+        IceAgeError::Storage(redact_secrets(&format!("Postgres query failed: {e}")))
+    })?;
 
     if rows.is_empty() {
         return Ok((Vec::new(), format!("postgres://{label}")));
@@ -1200,10 +1213,7 @@ async fn fetch_postgres_connector(
 // 3. MySQL Connector (`mysql_async`)
 // ---------------------------------------------------------------------------
 
-pub fn build_mysql_url(
-    config: &serde_json::Value,
-    creds: &serde_json::Value,
-) -> Result<String> {
+pub fn build_mysql_url(config: &serde_json::Value, creds: &serde_json::Value) -> Result<String> {
     if let Some(url) = config
         .get("connection_url")
         .or_else(|| creds.get("connection_url"))
@@ -1217,7 +1227,9 @@ pub fn build_mysql_url(
         .get("host")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| IceAgeError::InvalidInput("mysql integration missing host or connection_url".into()))?;
+        .ok_or_else(|| {
+            IceAgeError::InvalidInput("mysql integration missing host or connection_url".into())
+        })?;
     let port = config.get("port").and_then(|v| v.as_u64()).unwrap_or(3306);
     let db = config
         .get("database")
@@ -1364,7 +1376,9 @@ pub fn mysql_rows_to_record_batch(
                 for row in rows {
                     match row.get(idx) {
                         Some(mysql_async::Value::Date(y, m, d, _, _, _, _)) => {
-                            if let Some(nd) = NaiveDate::from_ymd_opt(*y as i32, *m as u32, *d as u32) {
+                            if let Some(nd) =
+                                NaiveDate::from_ymd_opt(*y as i32, *m as u32, *d as u32)
+                            {
                                 b.append_value((nd - epoch).num_days() as i32);
                             } else {
                                 b.append_null();
@@ -1380,8 +1394,12 @@ pub fn mysql_rows_to_record_batch(
                 for row in rows {
                     match row.get(idx) {
                         Some(mysql_async::Value::Date(y, m, d, h, min, s, us)) => {
-                            if let Some(nd) = NaiveDate::from_ymd_opt(*y as i32, *m as u32, *d as u32) {
-                                if let Some(ndt) = nd.and_hms_micro_opt(*h as u32, *min as u32, *s as u32, *us) {
+                            if let Some(nd) =
+                                NaiveDate::from_ymd_opt(*y as i32, *m as u32, *d as u32)
+                            {
+                                if let Some(ndt) =
+                                    nd.and_hms_micro_opt(*h as u32, *min as u32, *s as u32, *us)
+                                {
                                     b.append_value(ndt.and_utc().timestamp_micros());
                                     continue;
                                 }
@@ -1434,9 +1452,7 @@ pub fn mysql_rows_to_record_batch(
         .map_err(|e| IceAgeError::Storage(format!("MySQL RecordBatch build failed: {e}")))
 }
 
-async fn fetch_mysql_connector(
-    integ: &IntegrationRecord,
-) -> Result<(Vec<RecordBatch>, String)> {
+async fn fetch_mysql_connector(integ: &IntegrationRecord) -> Result<(Vec<RecordBatch>, String)> {
     let url = build_mysql_url(&integ.config_json, &integ.credentials_json)?;
     let (sql, label) = build_readonly_sql(&integ.config_json)?;
 
@@ -1481,9 +1497,7 @@ async fn fetch_mysql_connector(
 // 4. HTTP / REST API Connector (`reqwest`)
 // ---------------------------------------------------------------------------
 
-async fn fetch_http_api_connector(
-    integ: &IntegrationRecord,
-) -> Result<(Vec<RecordBatch>, String)> {
+async fn fetch_http_api_connector(integ: &IntegrationRecord) -> Result<(Vec<RecordBatch>, String)> {
     let base_url = integ
         .config_json
         .get("url")
@@ -1491,7 +1505,9 @@ async fn fetch_http_api_connector(
         .map(str::trim)
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
         .ok_or_else(|| {
-            IceAgeError::InvalidInput("http_api integration missing valid http(s) config_json.url".into())
+            IceAgeError::InvalidInput(
+                "http_api integration missing valid http(s) config_json.url".into(),
+            )
         })?;
 
     let method = match integ
@@ -1592,9 +1608,8 @@ async fn fetch_http_api_connector(
             ))));
         }
 
-        let payload: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
-            IceAgeError::Http(format!("http_api response is not valid JSON: {e}"))
-        })?;
+        let payload: serde_json::Value = serde_json::from_str(&body_text)
+            .map_err(|e| IceAgeError::Http(format!("http_api response is not valid JSON: {e}")))?;
         let page_rows = extract_json_object_rows(&payload, json_pointer)?;
         let fetched_count = page_rows.len();
         all_rows.extend(page_rows);
@@ -1609,15 +1624,17 @@ async fn fetch_http_api_connector(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 {
-                    let resolved = if next_u.starts_with("http://") || next_u.starts_with("https://")
-                    {
-                        next_u.to_string()
-                    } else {
-                        Url::parse(base_url)
-                            .and_then(|b| b.join(next_u))
-                            .map(|u| u.to_string())
-                            .map_err(|e| IceAgeError::Http(format!("invalid next url {next_u:?}: {e}")))?
-                    };
+                    let resolved =
+                        if next_u.starts_with("http://") || next_u.starts_with("https://") {
+                            next_u.to_string()
+                        } else {
+                            Url::parse(base_url)
+                                .and_then(|b| b.join(next_u))
+                                .map(|u| u.to_string())
+                                .map_err(|e| {
+                                    IceAgeError::Http(format!("invalid next url {next_u:?}: {e}"))
+                                })?
+                        };
                     current_url = Some(resolved);
                     page_num += 1;
                 }
@@ -1655,7 +1672,9 @@ fn apply_http_auth(
                 .or_else(|| creds.get("bearer_token"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| IceAgeError::InvalidInput("bearer auth missing credentials_json.token".into()))?;
+                .ok_or_else(|| {
+                    IceAgeError::InvalidInput("bearer auth missing credentials_json.token".into())
+                })?;
             req = req.bearer_auth(token);
             Ok(req)
         }
@@ -1669,7 +1688,11 @@ fn apply_http_auth(
                 .or_else(|| creds.get("token"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| IceAgeError::InvalidInput("api_key auth missing credentials_json.api_key".into()))?;
+                .ok_or_else(|| {
+                    IceAgeError::InvalidInput(
+                        "api_key auth missing credentials_json.api_key".into(),
+                    )
+                })?;
             req = req.header(header_name, key);
             Ok(req)
         }
@@ -1679,9 +1702,7 @@ fn apply_http_auth(
                 .or_else(|| config.get("username"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let pass = creds
-                .get("password")
-                .and_then(|v| v.as_str());
+            let pass = creds.get("password").and_then(|v| v.as_str());
             req = req.basic_auth(user, pass);
             Ok(req)
         }
@@ -1938,9 +1959,17 @@ mod tests {
             return ("200 OK", serde_json::json!({ "namespaces": list }));
         }
         if method == "POST" && segs == ["v1", "namespaces"] {
-            return ("200 OK", serde_json::json!({ "namespace": ["ns"], "properties": {} }));
+            return (
+                "200 OK",
+                serde_json::json!({ "namespace": ["ns"], "properties": {} }),
+            );
         }
-        if method == "GET" && segs.len() == 4 && segs[0] == "v1" && segs[1] == "namespaces" && segs[3] == "tables" {
+        if method == "GET"
+            && segs.len() == 4
+            && segs[0] == "v1"
+            && segs[1] == "namespaces"
+            && segs[3] == "tables"
+        {
             let ns = segs[2];
             let idents: Vec<serde_json::Value> = guard
                 .keys()
@@ -1955,7 +1984,12 @@ mod tests {
                 .collect();
             return ("200 OK", serde_json::json!({ "identifiers": idents }));
         }
-        if method == "POST" && segs.len() == 4 && segs[0] == "v1" && segs[1] == "namespaces" && segs[3] == "tables" {
+        if method == "POST"
+            && segs.len() == 4
+            && segs[0] == "v1"
+            && segs[1] == "namespaces"
+            && segs[3] == "tables"
+        {
             let ns = segs[2];
             let req: CreateTableRequest = serde_json::from_slice(body).unwrap();
             let fqn = format!("{ns}.{}", req.name);
@@ -1993,7 +2027,10 @@ mod tests {
                     Some(meta) => (
                         "200 OK",
                         serde_json::to_value(LoadTableResponse {
-                            metadata_location: Some(format!("{}/metadata/cur.metadata.json", meta.location)),
+                            metadata_location: Some(format!(
+                                "{}/metadata/cur.metadata.json",
+                                meta.location
+                            )),
                             metadata: meta.clone(),
                             config: BTreeMap::new(),
                         })
@@ -2010,7 +2047,8 @@ mod tests {
                 for upd in req.updates {
                     match upd.get("action").and_then(|v| v.as_str()).unwrap_or("") {
                         "add-schema" => {
-                            let schema: IcebergSchema = serde_json::from_value(upd["schema"].clone()).unwrap();
+                            let schema: IcebergSchema =
+                                serde_json::from_value(upd["schema"].clone()).unwrap();
                             if let Some(lcid) = upd.get("last-column-id").and_then(|v| v.as_i64()) {
                                 meta.last_column_id = lcid as i32;
                             }
@@ -2027,14 +2065,22 @@ mod tests {
                         "add-snapshot" => {
                             let snap: iceage_storage::iceberg::Snapshot =
                                 serde_json::from_value(upd["snapshot"].clone()).unwrap();
-                            meta.last_sequence_number = meta.last_sequence_number.max(snap.sequence_number);
+                            meta.last_sequence_number =
+                                meta.last_sequence_number.max(snap.sequence_number);
                             meta.snapshots.push(snap);
                         }
                         "set-snapshot-ref" => {
                             let rname = upd["ref-name"].as_str().unwrap().to_string();
                             let sid = upd["snapshot-id"].as_i64().unwrap();
                             let rtype = upd["type"].as_str().unwrap_or("branch").to_string();
-                            meta.refs.insert(rname.clone(), SnapshotRef { snapshot_id: sid, ref_type: rtype });
+                            meta.refs.insert(
+                                rname.clone(),
+                                SnapshotRef {
+                                    snapshot_id: sid,
+                                    ref_type: rtype,
+                                    max_ref_age_ms: upd["max-ref-age-ms"].as_i64(),
+                                },
+                            );
                             if rname == "main" {
                                 meta.current_snapshot_id = Some(sid);
                             }
@@ -2055,7 +2101,8 @@ mod tests {
                         "set-statistics" => {
                             let stats: iceage_core::puffin::StatisticsFileMetadata =
                                 serde_json::from_value(upd["statistics"].clone()).unwrap();
-                            meta.statistics.retain(|s| s.snapshot_id != stats.snapshot_id);
+                            meta.statistics
+                                .retain(|s| s.snapshot_id != stats.snapshot_id);
                             meta.statistics.push(stats);
                         }
                         _ => {}
@@ -2165,11 +2212,19 @@ mod tests {
         let tbl_pq = rest.load_table_fqn("raw.orders_pq").await.unwrap();
         let snap_pq = tbl_pq.metadata.current_snapshot().unwrap();
         assert_eq!(
-            snap_pq.summary.additional_properties.get("iceage.integration_id").map(String::as_str),
+            snap_pq
+                .summary
+                .additional_properties
+                .get("iceage.integration_id")
+                .map(String::as_str),
             Some(pq_integ.id.as_str())
         );
         assert_eq!(
-            snap_pq.summary.additional_properties.get("iceage.run_id").map(String::as_str),
+            snap_pq
+                .summary
+                .additional_properties
+                .get("iceage.run_id")
+                .map(String::as_str),
             Some(run_pq.id.as_str())
         );
 
@@ -2196,7 +2251,9 @@ mod tests {
         let r_csv2 = run_integration(&ctx, &csv_integ.id).await.unwrap();
         assert_eq!(r_csv2.rows_ingested, 2);
         let tbl_csv = rest.load_table_fqn("raw.users").await.unwrap();
-        let scanned_csv = scan_table(&router, &tbl_csv.metadata, None, None).await.unwrap();
+        let scanned_csv = scan_table(&router, &tbl_csv.metadata, None, None)
+            .await
+            .unwrap();
         assert_eq!(scanned_csv.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
 
         // JSONL integration
@@ -2284,9 +2341,16 @@ mod tests {
             ],
         )
         .unwrap();
-        write_arrow_snapshot(&rest, &router, "raw.api_orders", Some("main"), std::slice::from_ref(&init_batch), BTreeMap::new())
-            .await
-            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.api_orders",
+            Some("main"),
+            std::slice::from_ref(&init_batch),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
 
         let make_mv = |name: &str, target: &str| {
             let mut files = BTreeMap::new();
@@ -2311,31 +2375,49 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
     for line in f:
         r = json.loads(line)
         sys.stdout.write(json.dumps({"id": r["id"], "amount": r["amount"] * 2}) + "\n")
-"#.to_vec(),
+"#
+                .to_vec(),
             );
             Bundle::new(files).unwrap()
         };
 
         let mv1 = make_mv("doubled", "mart.doubled");
         let p1 = sign_bundle(&mv1, &sk).unwrap();
-        let s1 = write_arrow_snapshot(&rest, &router, "mart.doubled", Some("main"), std::slice::from_ref(&init_batch), p1.clone())
-            .await
-            .unwrap();
+        let s1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.doubled",
+            Some("main"),
+            std::slice::from_ref(&init_batch),
+            p1.clone(),
+        )
+        .await
+        .unwrap();
         attach_code(&rest, &router, "mart.doubled", s1, mv1.pack().unwrap(), p1)
             .await
             .unwrap();
 
         let mv2 = make_mv("held_mv", "mart.held");
         let p2 = sign_bundle(&mv2, &sk).unwrap();
-        let s2 = write_arrow_snapshot(&rest, &router, "mart.held", Some("main"), &[init_batch], p2.clone())
-            .await
-            .unwrap();
+        let s2 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.held",
+            Some("main"),
+            &[init_batch],
+            p2.clone(),
+        )
+        .await
+        .unwrap();
         attach_code(&rest, &router, "mart.held", s2, mv2.pack().unwrap(), p2)
             .await
             .unwrap();
-        rest.set_properties("mart.held", BTreeMap::from([(HOLD_PROPERTY.into(), "true".into())]))
-            .await
-            .unwrap();
+        rest.set_properties(
+            "mart.held",
+            BTreeMap::from([(HOLD_PROPERTY.into(), "true".into())]),
+        )
+        .await
+        .unwrap();
 
         let integ = upsert_integration(
             &db,
@@ -2379,8 +2461,7 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         let run = run_integration(&ctx, &integ.id).await.unwrap();
         assert_eq!(run.status, "SUCCEEDED");
         assert_eq!(run.rows_ingested, 3);
-        let triggered: Vec<String> =
-            serde_json::from_value(run.downstream_triggered_json).unwrap();
+        let triggered: Vec<String> = serde_json::from_value(run.downstream_triggered_json).unwrap();
         assert_eq!(triggered, vec!["mart.doubled"]);
 
         // Verify mart.doubled now has all 3 rows doubled (20, 40, 60)
@@ -2421,9 +2502,15 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         use mysql_async::consts::ColumnType as CT;
         assert_eq!(mysql_type_to_arrow(CT::MYSQL_TYPE_BIT), DataType::Boolean);
         assert_eq!(mysql_type_to_arrow(CT::MYSQL_TYPE_LONG), DataType::Int64);
-        assert_eq!(mysql_type_to_arrow(CT::MYSQL_TYPE_DOUBLE), DataType::Float64);
+        assert_eq!(
+            mysql_type_to_arrow(CT::MYSQL_TYPE_DOUBLE),
+            DataType::Float64
+        );
         assert_eq!(mysql_type_to_arrow(CT::MYSQL_TYPE_DATE), DataType::Date32);
-        assert_eq!(mysql_type_to_arrow(CT::MYSQL_TYPE_VAR_STRING), DataType::Utf8);
+        assert_eq!(
+            mysql_type_to_arrow(CT::MYSQL_TYPE_VAR_STRING),
+            DataType::Utf8
+        );
 
         let batch = mysql_rows_to_record_batch(
             &[
@@ -2440,15 +2527,30 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         .unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(
-            batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0),
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
             42
         );
         assert_eq!(
-            batch.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0),
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
             "alice"
         );
         assert_eq!(
-            batch.column(2).as_any().downcast_ref::<Float64Array>().unwrap().value(0),
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0),
             9.5
         );
 
@@ -2458,7 +2560,9 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
             build_readonly_sql(&serde_json::json!({ "query": "SELECT id FROM t;" })).unwrap();
         assert_eq!(q2, "SELECT * FROM (SELECT id FROM t) AS iceage_src");
         assert!(build_readonly_sql(&serde_json::json!({ "query": "DELETE FROM t" })).is_err());
-        assert!(build_readonly_sql(&serde_json::json!({ "query": "SELECT 1; DROP TABLE t" })).is_err());
+        assert!(
+            build_readonly_sql(&serde_json::json!({ "query": "SELECT 1; DROP TABLE t" })).is_err()
+        );
     }
 
     #[test]
@@ -2478,8 +2582,7 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         // Postgres wire epoch is 2000-01-01.
         // DATE: 2026-12-21 is 9851 days after 2000-01-01, and 20808 days after Unix epoch 1970-01-01.
         let pg_date_days: i32 = 9851;
-        let decoded_date =
-            NaiveDate::from_sql(&PgType::DATE, &pg_date_days.to_be_bytes()).unwrap();
+        let decoded_date = NaiveDate::from_sql(&PgType::DATE, &pg_date_days.to_be_bytes()).unwrap();
         assert_eq!(decoded_date, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap());
         assert_eq!(naive_date_to_arrow_days(decoded_date), 20808);
 
@@ -2503,7 +2606,10 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         let pg_tstz_us: i64 = 2_500_000;
         let decoded_dt =
             DateTime::<Utc>::from_sql(&PgType::TIMESTAMPTZ, &pg_tstz_us.to_be_bytes()).unwrap();
-        assert_eq!(utc_datetime_to_arrow_micros(decoded_dt), 946_684_802_500_000);
+        assert_eq!(
+            utc_datetime_to_arrow_micros(decoded_dt),
+            946_684_802_500_000
+        );
     }
 
     #[test]

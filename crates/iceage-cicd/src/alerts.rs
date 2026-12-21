@@ -237,7 +237,9 @@ impl AlertEngine {
     pub fn upsert_webhook(&self, req: UpsertWebhookRequest) -> Result<WebhookRecord> {
         validate_webhook_url(&req.url)?;
         if req.name.trim().is_empty() {
-            return Err(IceAgeError::InvalidInput("webhook name cannot be empty".into()));
+            return Err(IceAgeError::InvalidInput(
+                "webhook name cannot be empty".into(),
+            ));
         }
         let id = req.id.unwrap_or_else(StateDb::new_id);
         let existing = self.db.list_webhooks()?.into_iter().find(|w| w.id == id);
@@ -247,7 +249,10 @@ impl AlertEngine {
             url: req.url.trim().to_string(),
             secret: req.secret.filter(|s| !s.is_empty()),
             events_json: serde_json::Value::Array(
-                req.events.into_iter().map(serde_json::Value::String).collect(),
+                req.events
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
             ),
             enabled: req.enabled,
             last_status: existing.as_ref().and_then(|w| w.last_status),

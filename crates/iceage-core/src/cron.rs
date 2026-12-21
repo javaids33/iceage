@@ -149,7 +149,11 @@ fn parse_field(
                 .parse()
                 .map_err(|_| IceAgeError::Cron(format!("invalid cron value: {part:?}")))?;
             let e = if part.contains('/') {
-                if aws_dow { hi + 1 } else { hi }
+                if aws_dow {
+                    hi + 1
+                } else {
+                    hi
+                }
             } else {
                 s
             };
@@ -255,7 +259,9 @@ pub fn parse(expr: &str) -> Result<Schedule> {
             .parse()
             .map_err(|_| IceAgeError::Cron(format!("invalid rate count: {expr:?}")))?;
         if n <= 0 {
-            return Err(IceAgeError::Cron(format!("rate must be positive: {expr:?}")));
+            return Err(IceAgeError::Cron(format!(
+                "rate must be positive: {expr:?}"
+            )));
         }
         let unit = caps[2].to_lowercase();
         let secs = n * unit_seconds(&unit).unwrap();
@@ -365,10 +371,7 @@ pub fn parse(expr: &str) -> Result<Schedule> {
             let eb = if dom_star && dow_star {
                 format!("cron({m} {h} * {mon} ? *)")
             } else if dom_star {
-                format!(
-                    "cron({m} {h} ? {mon} {} *)",
-                    unix_dow_to_eventbridge(dow)?
-                )
+                format!("cron({m} {h} ? {mon} {} *)", unix_dow_to_eventbridge(dow)?)
             } else if dow_star {
                 format!("cron({m} {h} {dom} {mon} ? *)")
             } else {
