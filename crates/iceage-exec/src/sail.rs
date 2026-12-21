@@ -1269,39 +1269,37 @@ impl<'a> CatalogBridge<'a> {
             // to check before the schema is aligned.
             iceage_storage::iceberg::check_native_format_version(&l.metadata, "writer")?;
         }
-        // Align schema & create table if missing via Iceberg REST, then write through Sail.
-        let prior_schema = existing.as_ref().map(|l| l.metadata.current_schema_id);
-        let (loaded, aligned) = self.rest.align_arrow_to_table(fqn, batches).await?;
+        // Align schema & create table if missing via Iceberg REST, then write through Sail. LakeSail
+        // writes with the table's current schema, so the alignment makes the written shape current;
+        // a write to a branch other than `main`, or a failed write, sets it back afterwards. The
+        // per-table lock keeps two IceAge builds in this process from interleaving those steps.
+        let lock = iceage_storage::iceberg::table_write_lock(fqn);
+        let _guard = lock.lock().await;
+        let a = self.rest.align_arrow_to_schema(fqn, batches, true).await?;
         let written = async {
             if let Some(b) = branch {
-                if !loaded.metadata.refs.contains_key(b) {
+                if !a.loaded.metadata.refs.contains_key(b) {
                     sail.create_branch(fqn, b).await?;
-                    // `CREATE BRANCH` branches from the table's current snapshot.
-                    trace.created_from = loaded.metadata.current_snapshot_id;
+                    // Record where the new branch points, as the catalog has it now (main may
+                    // have moved since the alignment read it).
+                    match self.rest.load_table_fqn(fqn).await {
+                        Ok(l) => trace.created_from = l.metadata.refs.get(b).map(|r| r.snapshot_id),
+                        Err(e) => tracing::warn!(
+                            "{fqn}: could not read branch {b} after creating it; if this write fails it is not dropped: {e}"
+                        ),
+                    }
                 }
             }
-            sail.write_arrow_to_branch(fqn, branch, &aligned, snapshot_props, false)
+            sail.write_arrow_to_branch(fqn, branch, &a.aligned, snapshot_props, false)
                 .await
         }
         .await;
-        // The schema was aligned to the written shape. A branch other than `main`, and any failed
-        // write, put the table's current schema back to what it was, so `main`'s readers and a
-        // schema change made since `main`'s last snapshot are unaffected.
-        if let Some(prior) = prior_schema {
-            if let Err(e) = written {
-                if let Err(re) = self.rest.restore_current_schema(fqn, prior).await {
-                    tracing::warn!(
-                        "{fqn}: LakeSail write failed and the current schema could not be restored: {re}"
-                    );
-                }
-                return Err(e);
-            }
-            if branch.is_some_and(|b| b != "main") {
-                self.rest.restore_current_schema(fqn, prior).await?;
-            }
-        } else {
-            written?;
+        if written.is_err() || branch.is_some_and(|b| b != "main") {
+            // Only undoes a change this alignment made, and only if nothing changed it since;
+            // never turns a successful write into an error.
+            self.rest.undo_current_schema_change(fqn, &a).await;
         }
+        written?;
         let refreshed = self.rest.load_table_fqn(fqn).await?;
         let snap_id = if let Some(b) = branch {
             refreshed

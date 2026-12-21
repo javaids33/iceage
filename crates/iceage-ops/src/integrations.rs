@@ -589,8 +589,10 @@ async fn trigger_downstream_pipeline(
                             base_rows.insert(t.clone(), cnt);
                         }
                         Err(e) => {
-                            uncountable = Some((t.clone(), e));
-                            break;
+                            // Keep looping: a later target may be on hold, which wins.
+                            if uncountable.is_none() {
+                                uncountable = Some((t.clone(), e));
+                            }
                         }
                     }
                 }

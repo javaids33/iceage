@@ -1008,31 +1008,46 @@ impl IcebergRestClient {
     /// Ensure the table exists and make its current schema match exactly the columns of
     /// `batches` (by name), reusing an existing schema when one matches and otherwise adding a
     /// new one (field ids are reused by name, new columns get fresh ids). Batches are then cast
-    /// and ordered to that schema.
-    ///
-    /// Iceberg keeps one current schema per table, and writers record it as the snapshot's
-    /// `schema-id`. Pointing it at the written shape means a branch snapshot records the columns
-    /// it really has, instead of inheriting columns another branch added. Callers writing to a
-    /// branch other than `main` must call [`Self::sync_current_schema_to_main`] afterwards so
-    /// readers of `main` keep seeing `main`'s shape.
+    /// and ordered to that schema. See [`Self::align_arrow_to_schema`].
     pub async fn align_arrow_to_table(
         &self,
         fqn: &str,
         batches: &[RecordBatch],
     ) -> Result<(LoadTableResponse, Vec<RecordBatch>)> {
+        let a = self.align_arrow_to_schema(fqn, batches, true).await?;
+        Ok((a.loaded, a.aligned))
+    }
+
+    /// Find or add the schema matching the columns of `batches` (by name) and cast the batches
+    /// to it. With `make_current`, the table's current schema is pointed at it (writers that go
+    /// through an engine, and writes to `main`, need that); without, the schema is only added, so
+    /// a write to another branch can record it as its snapshot's `schema-id` without touching the
+    /// current schema that `main`'s readers and concurrent writers see.
+    ///
+    /// The commit asserts the last assigned field id (when it adds a schema) and the current
+    /// schema id (when it changes the current schema), so a concurrent schema change makes it
+    /// fail instead of being overwritten.
+    pub async fn align_arrow_to_schema(
+        &self,
+        fqn: &str,
+        batches: &[RecordBatch],
+        make_current: bool,
+    ) -> Result<AlignedWrite> {
         let input_schema = batches
             .first()
             .map(|b| b.schema())
             .unwrap_or_else(|| Arc::new(ArrowSchema::empty()));
 
-        let mut loaded = match self.load_table_fqn(fqn).await {
-            Ok(tbl) => tbl,
-            Err(IceAgeError::NotFound(_)) => {
+        let (mut loaded, created) = match self.load_table_fqn(fqn).await {
+            Ok(tbl) => (tbl, false),
+            Err(IceAgeError::NotFound(_)) => (
                 self.create_table_from_arrow(fqn, &input_schema, BTreeMap::new())
-                    .await?
-            }
+                    .await?,
+                true,
+            ),
             Err(e) => return Err(e),
         };
+        let prior_current = (!created).then_some(loaded.metadata.current_schema_id);
 
         let wanted: Vec<String> = input_schema
             .fields()
@@ -1062,6 +1077,8 @@ impl IcebergRestClient {
         };
 
         let mut updates = Vec::new();
+        let mut requirements = Vec::new();
+        let mut added_fields: Option<Vec<IcebergField>> = None;
         let target_schema_id = match existing_id {
             Some(id) => id,
             None => {
@@ -1098,84 +1115,137 @@ impl IcebergRestClient {
                     }
                 }
                 let new_id = meta.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1;
+                requirements.push(serde_json::json!({
+                    "type": "assert-last-assigned-field-id",
+                    "last-assigned-field-id": meta.last_column_id,
+                }));
                 updates.push(serde_json::json!({
                     "action": "add-schema",
                     "schema": IcebergSchema {
                         schema_type: "struct".into(),
                         schema_id: new_id,
-                        fields,
+                        fields: fields.clone(),
                     },
                     "last-column-id": next_id - 1,
                 }));
+                added_fields = Some(fields);
                 new_id
             }
         };
-        if target_schema_id != meta.current_schema_id || !updates.is_empty() {
+        let set_current = make_current && target_schema_id != meta.current_schema_id
+            || make_current && added_fields.is_some();
+        if set_current {
+            requirements.push(serde_json::json!({
+                "type": "assert-current-schema-id",
+                "current-schema-id": meta.current_schema_id,
+            }));
             updates.push(serde_json::json!({
                 "action": "set-current-schema",
                 "schema-id": if existing_id.is_some() { target_schema_id } else { -1 },
             }));
+        }
+        let mut schema_id = target_schema_id;
+        if !updates.is_empty() {
             let (ns, table) = TableIdent::parse(fqn)?;
             let commit = self
                 .commit_table(
                     &ns,
                     &table,
                     &CommitTableRequest {
-                        requirements: vec![],
+                        requirements,
                         updates,
                     },
                 )
                 .await?;
             loaded.metadata = commit.metadata;
+            if let Some(fields) = &added_fields {
+                // The catalog may give the added schema another id (or reuse an equal one).
+                schema_id = if set_current {
+                    loaded.metadata.current_schema_id
+                } else {
+                    loaded
+                        .metadata
+                        .schemas
+                        .iter()
+                        .filter(|s| {
+                            s.fields.len() == fields.len()
+                                && s.fields
+                                    .iter()
+                                    .zip(fields)
+                                    .all(|(a, b)| a.id == b.id && a.name == b.name)
+                        })
+                        .map(|s| s.schema_id)
+                        .max()
+                        .ok_or_else(|| {
+                            IceAgeError::Iceberg(format!(
+                                "table {fqn}: the schema just added is missing from the catalog's reply"
+                            ))
+                        })?
+                };
+            }
         }
 
         let target_iceberg_schema = loaded
             .metadata
-            .current_schema()
-            .ok_or_else(|| IceAgeError::Iceberg(format!("table {fqn} missing current schema")))?;
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == schema_id)
+            .ok_or_else(|| {
+                IceAgeError::Iceberg(format!("table {fqn} missing schema {schema_id}"))
+            })?;
         let target_arrow = Arc::new(iceberg_schema_to_arrow(target_iceberg_schema)?);
         let aligned = align_batches_to_schema(batches, target_arrow)?;
-        Ok((loaded, aligned))
+        let changed_current = set_current
+            .then_some(())
+            .and(prior_current)
+            .is_some_and(|p| p != loaded.metadata.current_schema_id);
+        Ok(AlignedWrite {
+            loaded,
+            aligned,
+            schema_id,
+            prior_current,
+            changed_current,
+        })
+    }
+
+    /// Undo the current-schema change an [`AlignedWrite`] made, if it made one: set the current
+    /// schema back to `prior_current`, asserting it is still the one the alignment set. If
+    /// anything changed the schema since (another writer, a user), the catalog refuses and the
+    /// newer schema is kept (logged, not an error).
+    pub async fn undo_current_schema_change(&self, fqn: &str, a: &AlignedWrite) {
+        let (Some(prior), true) = (a.prior_current, a.changed_current) else {
+            return;
+        };
+        let res = match TableIdent::parse(fqn) {
+            Ok((ns, table)) => {
+                self.commit_table(
+                    &ns,
+                    &table,
+                    &CommitTableRequest {
+                        requirements: vec![serde_json::json!({
+                            "type": "assert-current-schema-id",
+                            "current-schema-id": a.loaded.metadata.current_schema_id,
+                        })],
+                        updates: vec![serde_json::json!({
+                            "action": "set-current-schema",
+                            "schema-id": prior,
+                        })],
+                    },
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
+            tracing::warn!(
+                "{fqn}: the current schema was not set back to {prior} after this write (it changed since, or the commit failed); left as it is: {e}"
+            );
+        }
     }
 
     /// Point the table's current schema at the schema of the snapshot `main` references, so
     /// readers of `main` see `main`'s columns after a branch write or a ref move. No-op when they
     /// already match or the snapshot records no schema id.
-    /// Make `schema_id` the table's current schema again (after a write aligned it to another
-    /// shape). The commit asserts the current schema has not changed since it was read, so a
-    /// concurrent schema change is not undone. No-op when it is already current or no longer
-    /// exists.
-    pub async fn restore_current_schema(&self, fqn: &str, schema_id: i32) -> Result<()> {
-        let loaded = self.load_table_fqn(fqn).await?;
-        let cur = loaded.metadata.current_schema_id;
-        if cur == schema_id
-            || !loaded
-                .metadata
-                .schemas
-                .iter()
-                .any(|s| s.schema_id == schema_id)
-        {
-            return Ok(());
-        }
-        let (ns, table) = TableIdent::parse(fqn)?;
-        self.commit_table(
-            &ns,
-            &table,
-            &CommitTableRequest {
-                requirements: vec![serde_json::json!({
-                    "type": "assert-current-schema-id",
-                    "current-schema-id": cur,
-                })],
-                updates: vec![serde_json::json!({
-                    "action": "set-current-schema",
-                    "schema-id": schema_id,
-                })],
-            },
-        )
-        .await?;
-        Ok(())
-    }
-
     pub async fn sync_current_schema_to_main(&self, fqn: &str) -> Result<()> {
         let loaded = self.load_table_fqn(fqn).await?;
         let Some(sid) = loaded.metadata.current_snapshot().and_then(|s| s.schema_id) else {
@@ -1201,6 +1271,34 @@ impl IcebergRestClient {
         .await?;
         Ok(())
     }
+}
+
+/// Result of [`IcebergRestClient::align_arrow_to_schema`].
+pub struct AlignedWrite {
+    pub loaded: LoadTableResponse,
+    /// The batches, cast and ordered to the schema `schema_id`.
+    pub aligned: Vec<RecordBatch>,
+    /// The schema the batches match: the one a snapshot of them records as its `schema-id`.
+    pub schema_id: i32,
+    /// The table's current schema before the alignment (`None` when it created the table).
+    pub prior_current: Option<i32>,
+    /// Whether the alignment changed the table's current schema.
+    pub changed_current: bool,
+}
+
+/// A per-table lock that serializes IceAge's own writes to one table within this process, so two
+/// builds cannot interleave their schema alignment and restore (and capture each other's
+/// aligned schema as the one to restore). Writers in other processes are covered by the commit
+/// requirements instead.
+pub fn table_write_lock(fqn: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    locks.entry(fqn.to_string()).or_default().clone()
 }
 
 pub async fn read_blobs_for_snapshot(
@@ -1924,10 +2022,13 @@ fn iceberg_read_type(ty: &serde_json::Value) -> Option<DataType> {
 /// Whether a primitive read from a file is the type the schema expects (time zones of
 /// `timestamptz` compared only for presence).
 fn same_primitive(expected: &DataType, file: &DataType) -> bool {
+    use DataType::*;
     match (expected, file) {
-        (DataType::Timestamp(u1, z1), DataType::Timestamp(u2, z2)) => {
-            u1 == u2 && z1.is_some() == z2.is_some()
-        }
+        (Timestamp(u1, z1), Timestamp(u2, z2)) => u1 == u2 && z1.is_some() == z2.is_some(),
+        // The same Iceberg type in another Arrow width: PyIceberg's files carry an Arrow schema
+        // hint with large strings, binaries and lists, which the Parquet reader honours.
+        (Utf8, Utf8 | LargeUtf8 | Utf8View) => true,
+        (Binary, Binary | LargeBinary | BinaryView) => true,
         _ => expected == file,
     }
 }
@@ -1956,7 +2057,7 @@ fn nested_matches(file: &DataType, ty: &serde_json::Value, has_ids: bool) -> boo
                 })
         }
         Some("list") => match file {
-            DataType::List(e) => {
+            DataType::List(e) | DataType::LargeList(e) => {
                 id_ok(e, id_of(ty.get("element-id")))
                     && ty
                         .get("element")
@@ -1990,11 +2091,25 @@ fn nested_matches(file: &DataType, ty: &serde_json::Value, has_ids: bool) -> boo
 }
 
 /// Give `data` the type `dt` (same physical layout: only child names, nullability, metadata and
-/// time zone labels change), recursively.
+/// time zone labels change), recursively. Errors when the layouts differ (for example a large
+/// string or list where `dt` has a regular one); the caller casts instead.
 fn retype(
     data: arrow::array::ArrayData,
     dt: &DataType,
 ) -> std::result::Result<arrow::array::ArrayData, arrow::error::ArrowError> {
+    use DataType::*;
+    let same_layout = match (data.data_type(), dt) {
+        (Struct(a), Struct(b)) => a.len() == b.len(),
+        (List(_), List(_)) | (Map(_, _), Map(_, _)) => true,
+        (Timestamp(u1, _), Timestamp(u2, _)) => u1 == u2,
+        (a, b) => a == b,
+    };
+    if !same_layout {
+        return Err(arrow::error::ArrowError::CastError(format!(
+            "{} and {dt} have different layouts",
+            data.data_type()
+        )));
+    }
     let children = match dt {
         DataType::Struct(fs) => data
             .child_data()
@@ -2095,15 +2210,21 @@ impl ReadProjection {
                         )));
                     }
                     match &self.types[i] {
-                        Some(dt) => arrow::array::make_array(
-                            retype(file_col.to_data(), dt).map_err(|e| {
-                                IceAgeError::UnsupportedTable(format!(
-                                    "data file {path}: nested column {:?} cannot be read as the \
-                                     table's type: {e}",
-                                    f.name
-                                ))
-                            })?,
-                        ),
+                        // Same layout (names, nullability, metadata differ): relabel in place.
+                        // Different widths (large strings or lists): cast, refusing lossy values.
+                        Some(dt) => match retype(file_col.to_data(), dt) {
+                            Ok(data) => arrow::array::make_array(data),
+                            Err(_) => {
+                                arrow::compute::cast_with_options(file_col.as_ref(), dt, &cast_opts)
+                                    .map_err(|e| {
+                                        IceAgeError::UnsupportedTable(format!(
+                                            "data file {path}: nested column {:?} cannot be read \
+                                             as the table's type: {e}",
+                                            f.name
+                                        ))
+                                    })?
+                            }
+                        },
                         None => file_col.clone(),
                     }
                 }
@@ -2316,24 +2437,21 @@ pub async fn write_arrow_snapshot(
 
     // Fail closed: check format version and partition spec before the schema update or any file
     // is written.
-    let prior_schema = check_native_write(rest, fqn, batches)
-        .await?
-        .map(|l| l.metadata.current_schema_id);
+    check_native_write(rest, fqn, batches).await?;
 
-    let res = write_aligned_snapshot(rest, router, fqn, branch_name, batches, summary_props).await;
-    // The schema was aligned to the written shape. A branch other than `main` (and any failed
-    // write) puts the table's current schema back to what it was before this write, so readers
-    // of `main` and a schema change made since `main`'s last snapshot are unaffected.
-    if let Some(prior) = prior_schema {
-        if res.is_err() {
-            if let Err(e) = rest.restore_current_schema(fqn, prior).await {
-                tracing::warn!(
-                    "{fqn}: write failed and the current schema could not be restored: {e}"
-                );
-            }
-        } else if branch_name != "main" {
-            rest.restore_current_schema(fqn, prior).await?;
-        }
+    // One IceAge write to this table at a time in this process (see `table_write_lock`).
+    let lock = table_write_lock(fqn);
+    let _guard = lock.lock().await;
+
+    // A write to `main` makes the written shape the current schema. A write to another branch
+    // only adds the schema and records it as the snapshot's `schema-id`: the current schema, which
+    // `main`'s readers and concurrent writers see, is left alone, so nothing needs restoring.
+    let a = rest
+        .align_arrow_to_schema(fqn, batches, branch_name == "main")
+        .await?;
+    let res = write_aligned_snapshot(rest, router, fqn, branch_name, &a, summary_props).await;
+    if res.is_err() {
+        rest.undo_current_schema_change(fqn, &a).await;
     }
     res
 }
@@ -2343,13 +2461,13 @@ async fn write_aligned_snapshot(
     router: &StorageRouter,
     fqn: &str,
     branch_name: &str,
-    batches: &[RecordBatch],
+    a: &AlignedWrite,
     mut summary_props: BTreeMap<String, String>,
 ) -> Result<i64> {
-    let (loaded, aligned) = rest.align_arrow_to_table(fqn, batches).await?;
-    let meta = loaded.metadata;
-    check_native_format_version(&meta, "writer")?;
-    check_native_write_format_v2(&meta)?;
+    let aligned = &a.aligned;
+    let meta = &a.loaded.metadata;
+    check_native_format_version(meta, "writer")?;
+    check_native_write_format_v2(meta)?;
     // The branch this snapshot replaces, as read now: the commit asserts it has not moved.
     let branch_head = meta.refs.get(branch_name).map(|r| r.snapshot_id);
     let location = meta.location.trim_end_matches('/');
@@ -2367,10 +2485,15 @@ async fn write_aligned_snapshot(
 
     let total_rows: i64 = aligned.iter().map(|b| b.num_rows() as i64).sum();
 
+    // The schema the batches were aligned to (not necessarily the current one).
     let current_schema = meta
-        .current_schema()
+        .schemas
+        .iter()
+        .find(|s| s.schema_id == a.schema_id)
         .cloned()
-        .ok_or_else(|| IceAgeError::Iceberg(format!("table {fqn} missing current schema")))?;
+        .ok_or_else(|| {
+            IceAgeError::Iceberg(format!("table {fqn} missing schema {}", a.schema_id))
+        })?;
     let aligned_cols: Vec<String> = aligned
         .first()
         .map(|b| {
@@ -2415,7 +2538,7 @@ async fn write_aligned_snapshot(
         let pq_schema = Arc::new(ArrowSchema::new(pq_fields));
 
         let groups: Vec<(PartitionKey, Vec<RecordBatch>)> = if spec.is_partitioned() {
-            let merged = arrow::compute::concat_batches(&base_schema, &aligned)
+            let merged = arrow::compute::concat_batches(&base_schema, aligned)
                 .map_err(|e| IceAgeError::Iceberg(format!("batch concat failed: {e}")))?;
             partition::split_by_partition(&spec, &merged)?
                 .into_iter()
@@ -2494,10 +2617,7 @@ async fn write_aligned_snapshot(
     snap_obj.insert("timestamp-ms".into(), serde_json::json!(timestamp_ms));
     snap_obj.insert("manifest-list".into(), serde_json::json!(ml_path));
     snap_obj.insert("summary".into(), serde_json::json!(summary_props));
-    snap_obj.insert(
-        "schema-id".into(),
-        serde_json::json!(meta.current_schema_id),
-    );
+    snap_obj.insert("schema-id".into(), serde_json::json!(a.schema_id));
 
     let (ns, table) = TableIdent::parse(fqn)?;
     // Refuse, instead of overwrite, if another writer moved (or created) the branch meanwhile.
@@ -3769,6 +3889,75 @@ mod tests {
         let rows = scan_table(&router, &meta, None, None).await.unwrap();
         assert!(matches!(rows[0].column(1).data_type(), DataType::Struct(_)));
         assert_eq!(rows[0].column(1).null_count(), 3);
+    }
+
+    /// A data file PyIceberg 0.12.0 wrote (pyarrow 27, `SqlCatalog` append of
+    /// `id long, s struct<x string>, l list<long>`; rows (1, {x: "a"}, [10, 11]),
+    /// (2, {x: null}, []), (3, null, null)). It carries an `ARROW:schema` hint with
+    /// `struct<x: large_string>` and `large_list<int64>`, which the Parquet reader honours.
+    const PYICEBERG_NESTED: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pyiceberg_nested.parquet"
+    ));
+
+    #[tokio::test]
+    async fn pyiceberg_nested_columns_with_large_arrow_types_are_read() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        let schema = schema_of(
+            0,
+            vec![
+                long_field(1, "id"),
+                IcebergField {
+                    id: 2,
+                    name: "s".into(),
+                    required: false,
+                    field_type: serde_json::json!({"type": "struct", "fields": [
+                        {"id": 4, "name": "x", "required": false, "type": "string"}
+                    ]}),
+                    doc: None,
+                },
+                IcebergField {
+                    id: 3,
+                    name: "l".into(),
+                    required: false,
+                    field_type: serde_json::json!({"type": "list", "element-id": 5,
+                        "element": "long", "element-required": false}),
+                    doc: None,
+                },
+            ],
+        );
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            PYICEBERG_NESTED.to_vec(),
+            vec![schema],
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        let b = arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+        assert_eq!(ids_of(std::slice::from_ref(&b)), vec![1, 2, 3]);
+
+        let s_col = b.column(1).as_struct();
+        assert_eq!(s_col.column(0).data_type(), &DataType::Utf8);
+        let x = s_col.column(0).as_string::<i32>();
+        assert_eq!(x.value(0), "a");
+        assert!(x.is_null(1));
+        assert!(s_col.is_null(2));
+
+        let l_col = b.column(2).as_list::<i32>();
+        assert_eq!(
+            l_col
+                .value(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec(),
+            vec![10, 11]
+        );
+        assert_eq!(l_col.value(1).len(), 0);
+        assert!(l_col.is_null(2));
     }
 
     #[tokio::test]

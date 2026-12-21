@@ -882,6 +882,18 @@ mod tests {
                     return ("404 Not Found", serde_json::json!({"error": "not found"}));
                 };
                 let req: CommitTableRequest = serde_json::from_slice(body).unwrap();
+                // Test hook: another writer changes the schema (and makes it current) just
+                // before a commit that adds a snapshot lands.
+                if req.updates.iter().any(|u| u["action"] == "add-snapshot") {
+                    if let Some(js) = meta.properties.remove("test.on-add-snapshot-schema") {
+                        let schema: IcebergSchema = serde_json::from_str(&js).unwrap();
+                        meta.last_column_id = meta
+                            .last_column_id
+                            .max(schema.fields.iter().map(|f| f.id).max().unwrap_or(0));
+                        meta.current_schema_id = schema.schema_id;
+                        meta.schemas.push(schema);
+                    }
+                }
                 for r in &req.requirements {
                     match r.get("type").and_then(|v| v.as_str()) {
                         Some("assert-ref-snapshot-id") => {
@@ -908,6 +920,15 @@ mod tests {
                             if actual != r["snapshot-id"].as_i64() {
                                 return ("409 Conflict", serde_json::json!({"error": "ref moved"}));
                             }
+                        }
+                        Some("assert-last-assigned-field-id")
+                            if r["last-assigned-field-id"].as_i64()
+                                != Some(meta.last_column_id as i64) =>
+                        {
+                            return (
+                                "409 Conflict",
+                                serde_json::json!({"error": "field ids assigned since"}),
+                            );
                         }
                         Some("assert-current-schema-id")
                             if r["current-schema-id"].as_i64()
@@ -1787,8 +1808,108 @@ with open(os.path.join(os.environ["IN_DIR"], "src.jsonl")) as f:
         );
     }
 
-    /// A branch write puts the current schema back to what it was, so a rename made after
-    /// `main`'s last snapshot survives; a failed LakeSail write does the same.
+    /// Another writer changes the table's schema while IceAge writes a PR branch (the change
+    /// lands just before IceAge's snapshot commit). The branch write must leave the newer current
+    /// schema alone: a same-shape write does not touch the schema at all, and a wider one only
+    /// adds its schema for its own snapshot.
+    #[tokio::test]
+    async fn concurrent_schema_changes_survive_a_branch_write() {
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = events_batch();
+        let wider = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("day", DataType::Date32, true),
+                Field::new("note", DataType::Utf8, true),
+            ])),
+            vec![
+                batch.column(0).clone(),
+                batch.column(1).clone(),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .unwrap();
+        // (input, the schema the other writer makes current meanwhile)
+        let cases = [
+            (
+                batch.clone(),
+                serde_json::json!({"type": "struct", "schema-id": 7, "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "day_renamed", "required": false, "type": "date"}]}),
+            ),
+            (
+                wider,
+                serde_json::json!({"type": "struct", "schema-id": 7, "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "day", "required": false, "type": "date"},
+                    {"id": 9, "name": "extra", "required": false, "type": "string"}]}),
+            ),
+        ];
+        for (i, (input, theirs)) in cases.into_iter().enumerate() {
+            let fqn = format!("mart.t{i}");
+            rest.create_table_from_arrow(&fqn, &batch.schema(), BTreeMap::new())
+                .await
+                .unwrap();
+            write_arrow_snapshot(
+                &rest,
+                &router,
+                &fqn,
+                Some("main"),
+                std::slice::from_ref(&batch),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            state
+                .lock()
+                .unwrap()
+                .get_mut(&fqn)
+                .unwrap()
+                .properties
+                .insert("test.on-add-snapshot-schema".into(), theirs.to_string());
+
+            let snap = write_arrow_snapshot(
+                &rest,
+                &router,
+                &fqn,
+                Some("pr_1"),
+                std::slice::from_ref(&input),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            let guard = state.lock().unwrap();
+            let meta = &guard[&fqn];
+            assert_eq!(
+                meta.current_schema_id, 7,
+                "{fqn}: the other writer's schema is kept"
+            );
+            let written = meta
+                .snapshot_schema(snap)
+                .unwrap()
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                written,
+                input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect::<Vec<_>>(),
+                "{fqn}: the branch snapshot records the shape it wrote"
+            );
+        }
+    }
+
+    /// A branch write leaves the current schema as it was (the native path never changes it), so a
+    /// rename made after `main`'s last snapshot survives; a failed LakeSail write undoes the
+    /// schema change it made.
     #[tokio::test]
     async fn branch_writes_and_failed_writes_restore_the_current_schema() {
         let (rest_url, state) = spawn_mock_iceberg_rest().await;
