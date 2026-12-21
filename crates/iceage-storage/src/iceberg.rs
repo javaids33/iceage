@@ -271,12 +271,63 @@ impl NoCodeReason {
     }
 }
 
+/// Catalog settings resolved from the Iceberg REST config handshake (`GET /v1/config`).
+///
+/// The REST spec (`open-api/rest-catalog-open-api.yaml`, path `/v1/config`) says clients
+/// "should first call this route", and that the final configuration is built by taking the
+/// server `defaults`, then the client's own properties, then the server `overrides`. The
+/// reference Java client then reads `uri` and `prefix` from that merged map
+/// (`RESTSessionCatalog.initialize`, `ResourcePaths.forCatalogProperties`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedCatalogConfig {
+    /// Base URI after merging (an `overrides.uri` replaces the configured one).
+    pub base_url: String,
+    /// Path prefix inserted after `/v1/` on every catalog route, when the server sets one.
+    pub prefix: Option<String>,
+    /// Merged property map: defaults < client properties < overrides.
+    pub properties: BTreeMap<String, String>,
+    /// `false` when the server did not answer `/v1/config` and IceAge fell back to no prefix.
+    pub from_server: bool,
+}
+
+/// Merge the server's `defaults` and `overrides` around the client properties, in the order the
+/// REST spec gives for `GET /v1/config`.
+pub fn merge_catalog_config(
+    config: &serde_json::Value,
+    client_props: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    fn string_map(v: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if let Some(obj) = v.and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                match v {
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(s) => {
+                        out.insert(k.clone(), s.clone());
+                    }
+                    other => {
+                        out.insert(k.clone(), other.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+    let mut merged = string_map(config.get("defaults"));
+    merged.extend(client_props.iter().map(|(k, v)| (k.clone(), v.clone())));
+    merged.extend(string_map(config.get("overrides")));
+    merged
+}
+
 #[derive(Debug, Clone)]
 pub struct IcebergRestClient {
     base_url: String,
+    warehouse: Option<String>,
     auth_type: String,
     auth_config: serde_json::Value,
     http: Client,
+    /// Shared by clones, so the config handshake runs once per logical client.
+    resolved: Arc<tokio::sync::OnceCell<ResolvedCatalogConfig>>,
 }
 
 impl IcebergRestClient {
@@ -288,17 +339,35 @@ impl IcebergRestClient {
         let base = base_url.into().trim_end_matches('/').to_string();
         Self {
             base_url: base,
+            warehouse: None,
             auth_type: auth_type.into(),
             auth_config,
             http: Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
+            resolved: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 
+    /// Set the warehouse sent to `GET /v1/config?warehouse=...`. Hosted catalogs (Cloudflare
+    /// Basin Catalog, Polaris, Glue, Unity) use it to pick the catalog and answer with a prefix.
+    /// An empty string means "no warehouse".
+    pub fn with_warehouse(mut self, warehouse: impl Into<String>) -> Self {
+        let w = warehouse.into();
+        let w = w.trim();
+        self.warehouse = (!w.is_empty()).then(|| w.to_string());
+        self.resolved = Arc::new(tokio::sync::OnceCell::new());
+        self
+    }
+
+    /// The URI IceAge was configured with (before any `overrides.uri` from the server).
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn warehouse(&self) -> Option<&str> {
+        self.warehouse.as_deref()
     }
 
     async fn auth_header(&self) -> Result<Option<String>> {
@@ -367,10 +436,10 @@ impl IcebergRestClient {
         }
     }
 
-    async fn send_json<T: for<'de> Deserialize<'de>>(
+    async fn send_text(
         &self,
         req: reqwest::RequestBuilder,
-    ) -> Result<T> {
+    ) -> Result<(reqwest::StatusCode, String)> {
         let mut req = req;
         if let Some(auth) = self.auth_header().await? {
             req = req.header("Authorization", auth);
@@ -384,6 +453,14 @@ impl IcebergRestClient {
             .text()
             .await
             .map_err(|e| IceAgeError::Iceberg(format!("REST response read failed: {e}")))?;
+        Ok((status, text))
+    }
+
+    async fn send_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T> {
+        let (status, text) = self.send_text(req).await?;
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(IceAgeError::NotFound(text));
         }
@@ -426,9 +503,107 @@ impl IcebergRestClient {
         Ok(())
     }
 
-    pub async fn get_config(&self) -> Result<serde_json::Value> {
+    fn config_request(&self) -> reqwest::RequestBuilder {
         let url = format!("{}/v1/config", self.base_url);
-        self.send_json(self.http.get(url)).await
+        let mut req = self.http.get(url);
+        if let Some(w) = &self.warehouse {
+            req = req.query(&[("warehouse", w.as_str())]);
+        }
+        req
+    }
+
+    /// Raw `GET /v1/config` response (sends `warehouse` when one is set).
+    pub async fn get_config(&self) -> Result<serde_json::Value> {
+        self.send_json(self.config_request()).await
+    }
+
+    /// The catalog configuration from the config handshake, fetched once per client (clones
+    /// share it). A failed fetch is not cached, so the next call retries.
+    pub async fn resolved_config(&self) -> Result<&ResolvedCatalogConfig> {
+        self.resolved
+            .get_or_try_init(|| self.fetch_resolved_config())
+            .await
+    }
+
+    async fn fetch_resolved_config(&self) -> Result<ResolvedCatalogConfig> {
+        let mut client_props = BTreeMap::new();
+        client_props.insert("uri".to_string(), self.base_url.clone());
+        if let Some(w) = &self.warehouse {
+            client_props.insert("warehouse".to_string(), w.clone());
+        }
+
+        let (status, text) = self.send_text(self.config_request()).await?;
+        let code = status.as_u16();
+        if !status.is_success() {
+            // Old fixtures and some proxies do not serve /v1/config. Keep working without a
+            // prefix, as IceAge did before the handshake existed. Auth failures (401/403) and
+            // server errors still fail loudly.
+            if matches!(code, 400 | 404 | 405 | 501) {
+                tracing::warn!(
+                    uri = %self.base_url,
+                    status = code,
+                    "Iceberg REST GET /v1/config is not available; continuing without a catalog prefix"
+                );
+                return Ok(ResolvedCatalogConfig {
+                    base_url: self.base_url.clone(),
+                    prefix: None,
+                    properties: client_props,
+                    from_server: false,
+                });
+            }
+            return Err(IceAgeError::Iceberg(format!(
+                "Iceberg REST HTTP {code} on GET /v1/config: {text}"
+            )));
+        }
+        let config: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| IceAgeError::Iceberg(format!("invalid /v1/config JSON ({e}): {text}")))?;
+
+        let properties = merge_catalog_config(&config, &client_props);
+        let base_url = properties
+            .get("uri")
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| self.base_url.clone());
+        if base_url != self.base_url {
+            let parsed = url::Url::parse(&base_url).map_err(|e| {
+                IceAgeError::Iceberg(format!(
+                    "catalog /v1/config returned an invalid uri override {base_url:?}: {e}"
+                ))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(IceAgeError::Iceberg(format!(
+                    "catalog /v1/config returned a non-HTTP uri override {base_url:?}"
+                )));
+            }
+        }
+        let prefix = properties
+            .get("prefix")
+            .map(|p| p.trim().trim_matches('/').to_string())
+            .filter(|p| !p.is_empty());
+        if let Some(p) = &prefix {
+            if p.split('/').any(|seg| seg == ".." || seg == ".") {
+                return Err(IceAgeError::Iceberg(format!(
+                    "catalog /v1/config returned an invalid prefix {p:?}"
+                )));
+            }
+        }
+        Ok(ResolvedCatalogConfig {
+            base_url,
+            prefix,
+            properties,
+            from_server: true,
+        })
+    }
+
+    /// Build `{uri}/v1/{prefix}/{path}` (or `{uri}/v1/{path}` when the server set no prefix),
+    /// the route shape every catalog endpoint uses in the REST spec. `path` has no leading `/`.
+    pub async fn route_url(&self, path: &str) -> Result<String> {
+        let cfg = self.resolved_config().await?;
+        let path = path.trim_start_matches('/');
+        Ok(match &cfg.prefix {
+            Some(prefix) => format!("{}/v1/{prefix}/{path}", cfg.base_url),
+            None => format!("{}/v1/{path}", cfg.base_url),
+        })
     }
 
     pub async fn list_namespaces(&self) -> Result<Vec<Vec<String>>> {
@@ -437,7 +612,7 @@ impl IcebergRestClient {
             #[serde(default)]
             namespaces: Vec<Vec<String>>,
         }
-        let url = format!("{}/v1/namespaces", self.base_url);
+        let url = self.route_url("namespaces").await?;
         let r: Resp = self.send_json(self.http.get(url)).await?;
         Ok(r.namespaces)
     }
@@ -447,7 +622,7 @@ impl IcebergRestClient {
         ns: &str,
         properties: BTreeMap<String, String>,
     ) -> Result<()> {
-        let url = format!("{}/v1/namespaces", self.base_url);
+        let url = self.route_url("namespaces").await?;
         let parts: Vec<&str> = ns.split('.').collect();
         let body = serde_json::json!({
             "namespace": parts,
@@ -458,7 +633,7 @@ impl IcebergRestClient {
     }
 
     pub async fn drop_namespace(&self, ns: &str) -> Result<()> {
-        let url = format!("{}/v1/namespaces/{ns}", self.base_url);
+        let url = self.route_url(&format!("namespaces/{ns}")).await?;
         self.send_empty(self.http.delete(url)).await
     }
 
@@ -468,13 +643,15 @@ impl IcebergRestClient {
             #[serde(default)]
             identifiers: Vec<TableIdent>,
         }
-        let url = format!("{}/v1/namespaces/{ns}/tables", self.base_url);
+        let url = self.route_url(&format!("namespaces/{ns}/tables")).await?;
         let r: Resp = self.send_json(self.http.get(url)).await?;
         Ok(r.identifiers)
     }
 
     pub async fn load_table(&self, ns: &str, table: &str) -> Result<LoadTableResponse> {
-        let url = format!("{}/v1/namespaces/{ns}/tables/{table}", self.base_url);
+        let url = self
+            .route_url(&format!("namespaces/{ns}/tables/{table}"))
+            .await?;
         self.send_json(self.http.get(url)).await
     }
 
@@ -488,15 +665,16 @@ impl IcebergRestClient {
         ns: &str,
         req: &CreateTableRequest,
     ) -> Result<LoadTableResponse> {
-        let url = format!("{}/v1/namespaces/{ns}/tables", self.base_url);
+        let url = self.route_url(&format!("namespaces/{ns}/tables")).await?;
         self.send_json(self.http.post(url).json(req)).await
     }
 
     pub async fn drop_table(&self, ns: &str, table: &str, purge: bool) -> Result<()> {
-        let url = format!(
-            "{}/v1/namespaces/{ns}/tables/{table}?purgeRequested={purge}",
-            self.base_url
-        );
+        let url = self
+            .route_url(&format!(
+                "namespaces/{ns}/tables/{table}?purgeRequested={purge}"
+            ))
+            .await?;
         self.send_empty(self.http.delete(url)).await
     }
 
@@ -506,7 +684,7 @@ impl IcebergRestClient {
         name: &str,
         metadata_location: &str,
     ) -> Result<LoadTableResponse> {
-        let url = format!("{}/v1/namespaces/{ns}/register", self.base_url);
+        let url = self.route_url(&format!("namespaces/{ns}/register")).await?;
         let body = serde_json::json!({
             "name": name,
             "metadata-location": metadata_location,
@@ -520,7 +698,9 @@ impl IcebergRestClient {
         table: &str,
         req: &CommitTableRequest,
     ) -> Result<CommitTableResponse> {
-        let url = format!("{}/v1/namespaces/{ns}/tables/{table}", self.base_url);
+        let url = self
+            .route_url(&format!("namespaces/{ns}/tables/{table}"))
+            .await?;
         self.send_json(self.http.post(url).json(req)).await
     }
 
@@ -530,7 +710,7 @@ impl IcebergRestClient {
             #[serde(default)]
             identifiers: Vec<TableIdent>,
         }
-        let url = format!("{}/v1/namespaces/{ns}/views", self.base_url);
+        let url = self.route_url(&format!("namespaces/{ns}/views")).await?;
         match self.send_json::<Resp>(self.http.get(url)).await {
             Ok(r) => Ok(r.identifiers),
             Err(IceAgeError::NotFound(_)) => Ok(Vec::new()),
@@ -539,7 +719,9 @@ impl IcebergRestClient {
     }
 
     pub async fn load_view(&self, ns: &str, view: &str) -> Result<serde_json::Value> {
-        let url = format!("{}/v1/namespaces/{ns}/views/{view}", self.base_url);
+        let url = self
+            .route_url(&format!("namespaces/{ns}/views/{view}"))
+            .await?;
         self.send_json(self.http.get(url)).await
     }
 
@@ -548,12 +730,14 @@ impl IcebergRestClient {
         ns: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let url = format!("{}/v1/namespaces/{ns}/views", self.base_url);
+        let url = self.route_url(&format!("namespaces/{ns}/views")).await?;
         self.send_json(self.http.post(url).json(body)).await
     }
 
     pub async fn drop_view(&self, ns: &str, view: &str) -> Result<()> {
-        let url = format!("{}/v1/namespaces/{ns}/views/{view}", self.base_url);
+        let url = self
+            .route_url(&format!("namespaces/{ns}/views/{view}"))
+            .await?;
         self.send_empty(self.http.delete(url)).await
     }
 
@@ -2017,5 +2201,318 @@ mod tests {
             .unwrap();
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert!(rows > 0, "expected rows from story.anomalies");
+    }
+}
+
+/// Config handshake tests against an in-process axum server that records every request.
+#[cfg(test)]
+mod rest_config_tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::extract::{OriginalUri, State};
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::Router;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        query: Option<String>,
+        auth: Option<String>,
+    }
+
+    #[derive(Clone)]
+    enum ConfigReply {
+        Json(serde_json::Value),
+        Status(u16),
+    }
+
+    #[derive(Clone)]
+    struct MockState {
+        config: ConfigReply,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    async fn handler(
+        State(st): State<MockState>,
+        method: Method,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        _body: Bytes,
+    ) -> Response {
+        let path = uri.path().to_string();
+        st.seen.lock().unwrap().push(Seen {
+            method: method.to_string(),
+            path: path.clone(),
+            query: uri.query().map(str::to_string),
+            auth: headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        });
+        let json = |v: serde_json::Value| axum::Json(v).into_response();
+        if path.ends_with("/v1/config") {
+            return match &st.config {
+                ConfigReply::Json(v) => json(v.clone()),
+                ConfigReply::Status(code) => (
+                    StatusCode::from_u16(*code).unwrap(),
+                    r#"{"error":{"message":"no config route","code":404}}"#,
+                )
+                    .into_response(),
+            };
+        }
+        let table = serde_json::json!({
+            "metadata-location": "s3://bucket/ns/t/metadata/1.metadata.json",
+            "metadata": {}
+        });
+        match (method.as_str(), path.as_str()) {
+            ("DELETE", _) => StatusCode::NO_CONTENT.into_response(),
+            ("GET", p) if p.ends_with("/namespaces") => {
+                json(serde_json::json!({"namespaces": [["ns"]]}))
+            }
+            ("POST", p) if p.ends_with("/namespaces") => {
+                json(serde_json::json!({"namespace": ["ns"], "properties": {}}))
+            }
+            ("GET", p) if p.ends_with("/tables") || p.ends_with("/views") => {
+                json(serde_json::json!({"identifiers": [{"namespace": ["ns"], "name": "t"}]}))
+            }
+            (_, p) if p.contains("/views") => json(serde_json::json!({})),
+            _ => json(table),
+        }
+    }
+
+    async fn start_mock(config: ConfigReply) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().fallback(handler).with_state(MockState {
+            config,
+            seen: seen.clone(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// Call every catalog endpoint the client has.
+    async fn exercise_all_routes(rest: &IcebergRestClient) {
+        rest.list_namespaces().await.unwrap();
+        rest.create_namespace("ns", BTreeMap::new()).await.unwrap();
+        rest.list_tables("ns").await.unwrap();
+        rest.load_table("ns", "t").await.unwrap();
+        rest.load_table_fqn("ns.t").await.unwrap();
+        let req = CreateTableRequest {
+            name: "t".into(),
+            location: None,
+            schema: IcebergSchema {
+                schema_type: "struct".into(),
+                schema_id: 0,
+                fields: vec![],
+            },
+            properties: BTreeMap::new(),
+        };
+        rest.create_table("ns", &req).await.unwrap();
+        rest.register_table("ns", "t", "s3://bucket/m.json")
+            .await
+            .unwrap();
+        let commit = CommitTableRequest {
+            requirements: vec![],
+            updates: vec![],
+        };
+        rest.commit_table("ns", "t", &commit).await.unwrap();
+        rest.set_properties("ns.t", BTreeMap::new()).await.unwrap();
+        rest.list_views("ns").await.unwrap();
+        rest.load_view("ns", "v").await.unwrap();
+        rest.create_view("ns", &serde_json::json!({"name": "v"}))
+            .await
+            .unwrap();
+        rest.drop_view("ns", "v").await.unwrap();
+        rest.drop_table("ns", "t", false).await.unwrap();
+        rest.drop_namespace("ns").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_prefix_is_applied_to_every_route() {
+        let (url, seen) = start_mock(ConfigReply::Json(serde_json::json!({
+            "defaults": {},
+            "overrides": {"prefix": "acct_bucket"}
+        })))
+        .await;
+        let rest = IcebergRestClient::new(
+            format!("{url}/"),
+            "bearer",
+            serde_json::json!({"token": "tok"}),
+        )
+        .with_warehouse("acct_bucket");
+        // A clone shares the resolved config, so the handshake still runs once.
+        let clone = rest.clone();
+        exercise_all_routes(&rest).await;
+        exercise_all_routes(&clone).await;
+
+        let seen = seen.lock().unwrap().clone();
+        let config_calls: Vec<_> = seen.iter().filter(|s| s.path == "/v1/config").collect();
+        assert_eq!(config_calls.len(), 1, "config fetched once: {seen:#?}");
+        assert_eq!(config_calls[0].method, "GET");
+        assert_eq!(config_calls[0].auth.as_deref(), Some("Bearer tok"));
+        let others: Vec<_> = seen.iter().filter(|s| s.path != "/v1/config").collect();
+        assert!(others.len() >= 30, "{others:#?}");
+        for s in &others {
+            assert!(
+                s.path.starts_with("/v1/acct_bucket/namespaces"),
+                "{} {} did not use the prefix",
+                s.method,
+                s.path
+            );
+            assert_eq!(s.auth.as_deref(), Some("Bearer tok"));
+        }
+        assert!(others
+            .iter()
+            .any(|s| s.path == "/v1/acct_bucket/namespaces/ns/register"));
+        assert!(others.iter().any(|s| s.method == "DELETE"
+            && s.path == "/v1/acct_bucket/namespaces/ns/tables/t"
+            && s.query.as_deref() == Some("purgeRequested=false")));
+
+        let cfg = rest.resolved_config().await.unwrap();
+        assert!(cfg.from_server);
+        assert_eq!(cfg.prefix.as_deref(), Some("acct_bucket"));
+        assert_eq!(cfg.base_url, url);
+    }
+
+    #[tokio::test]
+    async fn warehouse_is_sent_as_config_query_parameter() {
+        let (url, seen) = start_mock(ConfigReply::Json(
+            serde_json::json!({"defaults": {}, "overrides": {}}),
+        ))
+        .await;
+        let rest = IcebergRestClient::new(&url, "none", serde_json::json!({}))
+            .with_warehouse("s3://warehouse/ a&b");
+        rest.list_namespaces().await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].path, "/v1/config");
+        let query = seen[0].query.clone().expect("warehouse query parameter");
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("warehouse".to_string(), "s3://warehouse/ a&b".to_string())]
+        );
+        // No prefix from the server: routes keep the plain /v1/ shape.
+        assert_eq!(seen[1].path, "/v1/namespaces");
+
+        // Without a warehouse no query string is sent at all.
+        let (url2, seen2) = start_mock(ConfigReply::Json(
+            serde_json::json!({"defaults": {}, "overrides": {}}),
+        ))
+        .await;
+        let rest2 = IcebergRestClient::new(&url2, "none", serde_json::json!({})).with_warehouse("");
+        rest2.list_namespaces().await.unwrap();
+        assert_eq!(seen2.lock().unwrap()[0].query, None);
+    }
+
+    #[tokio::test]
+    async fn missing_config_route_falls_back_to_no_prefix() {
+        for code in [404u16, 400] {
+            let (url, seen) = start_mock(ConfigReply::Status(code)).await;
+            let rest = IcebergRestClient::new(&url, "none", serde_json::json!({}))
+                .with_warehouse("s3://warehouse/");
+            exercise_all_routes(&rest).await;
+            let cfg = rest.resolved_config().await.unwrap();
+            assert!(!cfg.from_server);
+            assert_eq!(cfg.prefix, None);
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(
+                seen.iter().filter(|s| s.path == "/v1/config").count(),
+                1,
+                "fallback is cached ({code})"
+            );
+            for s in seen.iter().filter(|s| s.path != "/v1/config") {
+                assert!(s.path.starts_with("/v1/namespaces"), "{code}: {}", s.path);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_failure_on_config_is_an_error_not_a_fallback() {
+        let (url, seen) = start_mock(ConfigReply::Status(401)).await;
+        let rest = IcebergRestClient::new(&url, "bearer", serde_json::json!({"token": "bad"}));
+        let err = rest.list_namespaces().await.unwrap_err();
+        assert!(err.to_string().contains("401"), "{err}");
+        // Errors are not cached: the next call tries the handshake again.
+        let _ = rest.list_namespaces().await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|s| s.path == "/v1/config"));
+    }
+
+    #[tokio::test]
+    async fn uri_override_moves_all_routes() {
+        // The server tells the client to use another base URI (here: same host, a base path).
+        let (url, seen) = start_mock(ConfigReply::Status(404)).await;
+        let (cfg_url, cfg_seen) = start_mock(ConfigReply::Json(serde_json::json!({
+            "defaults": {"prefix": "from-defaults"},
+            "overrides": {"uri": format!("{url}/api/catalog/")}
+        })))
+        .await;
+        let rest = IcebergRestClient::new(&cfg_url, "none", serde_json::json!({}));
+        rest.list_tables("ns").await.unwrap();
+        assert_eq!(
+            cfg_seen.lock().unwrap().len(),
+            1,
+            "only config on the first host"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].path,
+            "/api/catalog/v1/from-defaults/namespaces/ns/tables"
+        );
+        assert_eq!(rest.base_url(), cfg_url);
+    }
+
+    #[tokio::test]
+    async fn invalid_overrides_are_rejected() {
+        let (url, _) = start_mock(ConfigReply::Json(serde_json::json!({
+            "defaults": {}, "overrides": {"prefix": "../escape"}
+        })))
+        .await;
+        let rest = IcebergRestClient::new(&url, "none", serde_json::json!({}));
+        assert!(rest.list_namespaces().await.is_err());
+
+        let (url, _) = start_mock(ConfigReply::Json(serde_json::json!({
+            "defaults": {}, "overrides": {"uri": "file:///etc"}
+        })))
+        .await;
+        let rest = IcebergRestClient::new(&url, "none", serde_json::json!({}));
+        assert!(rest.list_namespaces().await.is_err());
+    }
+
+    #[test]
+    fn merge_order_is_defaults_then_client_then_overrides() {
+        let mut client = BTreeMap::new();
+        client.insert("uri".to_string(), "http://client".to_string());
+        client.insert("warehouse".to_string(), "client-wh".to_string());
+        client.insert("clients".to_string(), "2".to_string());
+        let merged = merge_catalog_config(
+            &serde_json::json!({
+                "defaults": {"uri": "http://default", "clients": "4", "prefix": "d", "n": 7},
+                "overrides": {"warehouse": "s3://server-wh/", "ignored": null}
+            }),
+            &client,
+        );
+        assert_eq!(merged["uri"], "http://client");
+        assert_eq!(merged["clients"], "2");
+        assert_eq!(merged["prefix"], "d");
+        assert_eq!(merged["warehouse"], "s3://server-wh/");
+        assert_eq!(merged["n"], "7");
+        assert!(!merged.contains_key("ignored"));
+        // Missing defaults/overrides objects are tolerated.
+        assert_eq!(
+            merge_catalog_config(&serde_json::json!({}), &client),
+            client
+        );
     }
 }

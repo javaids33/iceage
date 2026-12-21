@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
@@ -181,6 +181,9 @@ pub struct AppState {
     pub polyglot: PolyglotConfig,
     pub auth_config: AuthConfig,
     pub scheduler: SchedulerRuntimeState,
+    /// REST clients keyed by catalog connection settings, so the `/v1/config` handshake runs
+    /// once per catalog instead of once per API request.
+    rest_clients: Arc<Mutex<HashMap<String, IcebergRestClient>>>,
 }
 
 impl AppState {
@@ -224,6 +227,7 @@ impl AppState {
             polyglot,
             auth_config,
             scheduler,
+            rest_clients: Arc::new(Mutex::new(HashMap::new())),
         };
 
         state.ensure_default_workflow()?;
@@ -281,7 +285,23 @@ impl AppState {
     }
 
     pub fn rest_client(&self, cat: &CatalogRecord) -> IcebergRestClient {
-        IcebergRestClient::new(&cat.uri, &cat.auth_type, cat.auth_config_json.clone())
+        // Any change to the connection settings gives a new key, so an edited catalog is
+        // re-resolved. Clones share the resolved config.
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            cat.uri, cat.warehouse, cat.auth_type, cat.auth_config_json
+        );
+        let mut cache = self
+            .rest_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry(key)
+            .or_insert_with(|| {
+                IcebergRestClient::new(&cat.uri, &cat.auth_type, cat.auth_config_json.clone())
+                    .with_warehouse(&cat.warehouse)
+            })
+            .clone()
     }
 
     pub fn sail_client(&self, cat: &CatalogRecord) -> Result<Option<SailClient>> {

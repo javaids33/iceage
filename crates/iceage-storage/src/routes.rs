@@ -645,4 +645,99 @@ mod tests {
             Bytes::from_static(b"pq-bytes")
         );
     }
+
+    /// Serve one S3 GET and record (path, host, authorization) for each request.
+    async fn start_s3_mock() -> (String, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
+        use axum::extract::{OriginalUri, State};
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        type Seen = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+        async fn handler(
+            State(seen): State<Seen>,
+            OriginalUri(uri): OriginalUri,
+            headers: HeaderMap,
+        ) -> axum::response::Response {
+            let h = |k: &str| {
+                headers
+                    .get(k)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            seen.lock()
+                .unwrap()
+                .push((uri.path().to_string(), h("host"), h("authorization")));
+            (
+                [
+                    ("etag", "\"abc\""),
+                    ("last-modified", "Mon, 21 Dec 2026 00:00:00 GMT"),
+                ],
+                "r2-bytes",
+            )
+                .into_response()
+        }
+        let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .fallback(handler)
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A Cloudflare R2 route is an S3 route with a custom endpoint, region `auto` and
+    /// path-style addressing (the settings Cloudflare's Trino example for Basin Catalog uses).
+    #[tokio::test]
+    async fn r2_style_route_signs_for_region_auto_and_uses_path_style() {
+        let (endpoint, seen) = start_s3_mock().await;
+        let router = StorageRouter::new(vec![route(
+            "r2",
+            "s3://my-bucket/",
+            StorageProvider::AwsS3,
+            json!({"endpoint": endpoint, "region": "auto", "path_style": true, "allow_http": true}),
+            json!({"access_key_id": "tokenid123", "secret_access_key": "sha256hex"}),
+        )]);
+        let uri = "s3://my-bucket/__r2_data_catalog/ns/t/data/part-0.parquet";
+        assert_eq!(
+            router.get_bytes(uri).await.unwrap(),
+            Bytes::from_static(b"r2-bytes")
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let (path, host, auth) = &seen[0];
+        assert_eq!(
+            path,
+            "/my-bucket/__r2_data_catalog/ns/t/data/part-0.parquet"
+        );
+        assert_eq!(host, endpoint.trim_start_matches("http://"));
+        assert!(
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=tokenid123/"),
+            "{auth}"
+        );
+        assert!(auth.contains("/auto/s3/aws4_request"), "{auth}");
+    }
+
+    /// With `path_style: false` the endpoint is used as given and the bucket is not added to the
+    /// path, so a virtual-hosted R2 endpoint must already contain the bucket
+    /// (`https://<bucket>.<account_id>.r2.cloudflarestorage.com`).
+    #[tokio::test]
+    async fn virtual_hosted_route_uses_endpoint_as_given() {
+        let (endpoint, seen) = start_s3_mock().await;
+        let router = StorageRouter::new(vec![route(
+            "r2-vh",
+            "s3://my-bucket/",
+            StorageProvider::AwsS3,
+            json!({"endpoint": endpoint, "region": "auto", "path_style": false, "allow_http": true}),
+            json!({"access_key_id": "tokenid123", "secret_access_key": "sha256hex"}),
+        )]);
+        router
+            .get_bytes("s3://my-bucket/ns/t/data/part-0.parquet")
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].0, "/ns/t/data/part-0.parquet");
+    }
 }
