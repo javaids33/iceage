@@ -63,11 +63,11 @@ jobs:
             archive: tar.gz
             bin_name: iceage
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
             bin_name: iceage
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
             bin_name: iceage
           - target: x86_64-pc-windows-msvc
