@@ -139,7 +139,9 @@ IceAge decouples **table evolution** from **consumer upgrade schedules** using n
      ```
      Without `--snapshot`, IceAge restores `main` as it was just before the newest merged IceAge PR in
      `main`'s history (the PR's recorded base), which also undoes scheduled runs of that PR's code on top.
-     With no merged PR in the history, it goes back one IceAge-written snapshot.
+     With no merged PR in the history, it goes back one IceAge-written snapshot. If that would discard
+     snapshots another engine committed, it lists them and refuses; name a `--snapshot` or pass
+     `--force`. `--dry-run` changes nothing (with `--api-url` it calls the read-only `revert-plan` route).
    - **A revert pauses the table's schedule.** By default it sets `table-code.hold=true`, so cron and
      input-triggered runs stop (the scheduler lists the table under `skipped_held`) until you clear it:
      `POST /api/catalogs/<catalog>/tables/<table>/hold` with `{"hold": false}`, or the Hold toggle on the

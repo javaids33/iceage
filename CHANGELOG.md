@@ -10,11 +10,18 @@
   in between, the catalog refuses, nothing changes, the error says so (HTTP 409), and an audit event
   with outcome `REFUSED` is written (`table.auto_rollback` or `table.revert`). A refused
   auto-rollback still puts the table on hold and its alert says "rollback refused, main moved".
-- **Concurrent writers on one table retry instead of failing (B8).** A snapshot write that loses a
-  race (`Cannot add snapshot with sequence number … older than last sequence number …`, or a REST
-  409) re-reads the table and re-applies the snapshot with a fresh sequence number and parent, at
-  most 3 times with jitter. Snapshot writes now assert the ref they move, so a write computed from
-  an old position of a ref is refused rather than silently replacing a newer one.
+- **Snapshot writes never replace a commit they did not see (B8).** Every snapshot write asserts
+  the ref it moves (`assert-ref-snapshot-id`) against the position it read before computing its
+  rows; for a ref that does not exist yet it asserts `snapshot-id: null`. If another writer moved
+  the ref, the write is refused with HTTP 409 and nothing is committed; the caller rebuilds from the
+  new position (scheduled jobs on the next tick). The write is retried (at most 3 times, with
+  jitter) only when the ref is still where it was read and the catalog rejected the snapshot's
+  sequence number because another branch of the table committed first (HTTP 400
+  `ValidationException` "Cannot add snapshot with sequence number …"). Conflicts are classified by
+  HTTP status and error type, not by message text, and a 5xx (for example a commit whose state is
+  unknown) is never retried. An earlier version of this entry said a lost race "re-applies the
+  snapshot"; with `RefExpectation::Latest` that re-asserted the new head and could commit stale
+  rows over a foreign commit. That is fixed.
 - **A sync whose downstream rebuild fails records what it really did (B3).** Once the ingest has
   committed, the run is `SUCCEEDED` with its rows and snapshot and `last_run_at` moves, so a
   scheduled sync no longer re-ingests on every tick. Downstream rebuilds have their own result:
@@ -39,10 +46,18 @@
   merges and downstream rebuilds take an in-process lock per table; the scheduler skips a busy
   table until the next tick (`skipped_busy` in the tick report). Connector appends recompute from
   the new `main` when another writer commits first, instead of replacing that commit.
-- **`auto_backport` on LTS channels now does something.** After a merge to `main` (PR merge,
-  scheduled build or downstream rebuild), each LTS channel with `auto_backport: true` whose CURRENT
-  channel publishes that table is backported (`channel_backports` row with trigger
-  `auto:pr|scheduled|integration`). A failing auto-backport raises one alert per failure streak.
+- **`auto_backport` on LTS channels (experimental, off by default).** The flag was stored and never
+  read. It now defaults to `false` (API, CLI, SQLite and Postgres), `iceage channel create` takes
+  `--auto-backport <true|false>`, and the backport runs only when the server is started with
+  `ICEAGE_AUTO_BACKPORT=1`. Then, after a merge to `main` (PR merge, scheduled build or downstream
+  rebuild), each LTS channel with `auto_backport: true` whose CURRENT channel publishes that table
+  is backported (`channel_backports` row with trigger `auto:pr|scheduled|integration`). It skips a
+  channel whose LTS or source table is on hold, backs off after a failure like a scheduled build
+  (one alert per failure streak), and writes an audit event `channel.auto_backport` for every
+  attempt (`SUCCESS`, `FAILED` or `SKIPPED`; actor `scheduler` or `pr-merge:#N`). A `dual_table`
+  backport projects the rows to the LTS table's own columns and commits with an assertion on the
+  LTS table's `main`; it is refused if that table has no columns. Without the switch, nothing runs
+  automatically and manual `iceage channel backport` is unchanged.
 - **A bundle can no longer read the table it writes.** Such a manifest rebuilt itself on every
   tick after a merge (each run moved its own input). Manifest validation, PR open and the
   scheduler now refuse it: "a bundle cannot read its own target".
@@ -51,9 +66,40 @@
   now looks for the newest merged IceAge PR in `main`'s history and restores `main` as it was just
   before that merge (the PR's recorded base), undoing the PR and the runs on top of it; with no
   such PR it falls back to the previous IceAge-written snapshot. The CLI prints which snapshot it
-  will restore and why before reverting (`--dry-run` prints only, also with `--api-url`), and the
-  API returns it as `explanation` (`"dry_run": true` in the request body changes nothing). Both say
-  that the revert set `table-code.hold=true` and how to clear it.
+  will restore and why before reverting, and the API returns it as `explanation`. Both say that the
+  revert set `table-code.hold=true` and how to clear it. If the PR's base snapshot, or part of
+  `main`'s history, has been expired, the error says so and asks for `--snapshot`.
+- **A default revert no longer silently drops commits from other engines.** When `iceage revert`
+  is run without `--snapshot` and the snapshots it would remove from `main` include ones IceAge did
+  not write (no `table-code.sha256` or `iceage.*` summary key), it lists them and refuses. Pass
+  `--snapshot <id>` or `--force` (API: `"force": true`) to go ahead.
+- **New read-only preview: `GET /api/catalogs/{catalog}/tables/{fqn}/revert-plan[?snapshot_id=]`**
+  (Approver). It returns the snapshot a revert would restore, why, the snapshots it would discard
+  and which of those IceAge did not write. `iceage revert --dry-run` uses it with `--api-url`; a
+  server without the route answers "too old for --dry-run" and nothing is changed. `POST …/revert`
+  refuses a body with `"dry_run": true` (HTTP 400) instead of reverting. Not combinable with `--run`.
+- **Reverts wait for, and hold off, other writers on the table.** `iceage revert` and
+  `POST …/revert` take the same per-table lock as builds and merges. A `--run` revert that fails
+  partway names the tables it already reverted ("revert stopped partway") and its audit outcome is
+  `PARTIAL`; every refused or failed revert is now audited.
+- **The scheduler re-checks a table after taking its lock.** A table put on hold, or whose `main`
+  moved, between the scan and the lock is skipped (`skipped_changed`), so a revert made during a
+  scan is not undone by a build computed before it.
+- **Merges only fast-forward what was reviewed.** PR merges, scheduled runs and downstream rebuilds
+  assert that the source branch is still at the snapshot that was checked, as well as `main`. Two
+  concurrent merges of one PR: exactly one wins, the other answers "because it is merged" and the
+  PR stays `MERGED` (it was left `OUT_OF_DATE`).
+- **Partial fast-forward of a multi-table bundle is reported per table (B7).** The run is recorded
+  as `PARTIAL_MAIN_MOVED` with the tables that merged, and the alert lists what merged and what was
+  discarded. After 3 consecutive "main moved" results for a table the scheduler backs off.
+- **Backoff survives a clock jump.** A retry time more than an hour in the future counts as expired.
+- **`GET /api/scheduler/runs` redacts secrets** in run and streak errors. `scheduled_runs` keeps 30
+  days and at most 10,000 rows, and is indexed by catalog and finish time.
+- **A connector append that cannot re-read `main` now fails** instead of being treated as the end
+  of history; only "table not found" ends the reload loop.
+- **Self-loop check compares table names exactly.** `ns.t` and `NS.T` are different tables.
+- **Postgres schema matches SQLite:** `scheduled_runs`, and `integration_runs.downstream_status` /
+  `downstream_errors_json`.
 - **Health no longer reports a false freshness breach for a table whose scheduled runs found
   nothing to change (B5).** Freshness now uses the later of `main`'s snapshot time and the last
   scheduled run that compared equal to that same `main`.

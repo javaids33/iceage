@@ -135,7 +135,10 @@ iceage revert mart.orders_revenue --snapshot <id of 4014>
 
 Without `--snapshot`, `iceage revert mart.orders_revenue` restores `main` as it was just before the
 newest merged PR in its history (here 4014), and prints that choice and the reason first
-(`--dry-run` prints only). The revert sets `table-code.hold=true`, which pauses scheduled runs of the
+(`--dry-run` prints only and changes nothing; with `--api-url` it uses the read-only
+`GET /api/catalogs/<catalog>/tables/<fqn>/revert-plan`). If that would discard snapshots IceAge did
+not write (another engine's commits), it lists them and refuses: name a `--snapshot`, or pass
+`--force` to drop them. The revert sets `table-code.hold=true`, which pauses scheduled runs of the
 table; clear it with `POST /api/catalogs/<catalog>/tables/mart.orders_revenue/hold` and
 `{"hold": false}`, or revert with `--no-hold`.
 
