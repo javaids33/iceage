@@ -1,5 +1,8 @@
 # Security model: roles and audit
 
+> To report a vulnerability, see [the security policy](../.github/SECURITY.md): use GitHub's private
+> reporting, not a public issue.
+
 This page says what the IceAge server enforces and records, route by route. It describes the code
 on this branch, and the tables are checked by tests (see [Tests](#tests)).
 

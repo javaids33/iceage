@@ -284,6 +284,10 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
 
 ## Security Model
 
+To report a vulnerability, use GitHub's private reporting (**Security** tab, **Report a
+vulnerability**), not a public issue. See [.github/SECURITY.md](.github/SECURITY.md) for supported
+versions and what to expect.
+
 1. **Ed25519 Signed Bundles & Keyring Lifecycle:**
    - Bundles are deterministic USTAR tars hashed with SHA-256 and signed with Ed25519.
    - Keys transition through `ACTIVE` -> `HISTORICAL_VERIFY_ONLY` -> `REVOKED`.
