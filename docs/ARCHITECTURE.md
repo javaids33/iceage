@@ -143,11 +143,17 @@ For regulated enterprises where signing keys must never touch container disks, I
 
 ### 5.3 Role-Based Access Control (RBAC) & Auditability
 
-Enterprise deployments layer least-privilege RBAC over the Axum REST API and CLI (`--api-url`):
-- **`viewer`**: Read-only access to catalogs, commit DAGs, diffs, lineage, asset health, and alerts.
-- **`engineer`**: Open, update and close data PRs, run workflows, create release channels, export redacted GitOps snapshots.
-- **`approver`**: Approve/merge data PRs, revert tables, toggle holds, advance/retire migrations and channels.
-- **`admin`**: Mutate guardrails, lifecycle hooks, Ed25519 keyring trust/revocation, storage routes, RBAC bindings, and GitOps imports.
+Every state-changing route of the REST API (also used by the CLI with `--api-url`) has a minimum
+role in one table, `ROUTE_POLICIES` in `crates/iceage-server/src/guard.rs`, enforced by one
+middleware that refuses unlisted routes. Refusals and changes are written to the audit log.
+[SECURITY.md](SECURITY.md) lists every route with its role and who audits it.
+- **`viewer`**: Read-only access to catalogs, commit DAGs, diffs, lineage, asset health, and alerts; read-only SQL preview.
+- **`engineer`**: Open, update and close data PRs (including from a git repo), trigger workflows, run integrations, create release channels, ack alerts, export redacted GitOps snapshots.
+- **`approver`**: Approve/merge data PRs, revert tables, toggle holds, drop branches, promote/retire channels, retire migrations.
+- **`admin`**: Catalogs, storage routes, webhooks, plugins, workflow definitions, git repos, integrations, guardrails, lifecycle hooks, Ed25519 keyring trust/revocation, tokens, RBAC bindings, and GitOps imports.
+
+The local CLI without `--api-url` writes the state database directly and is an admin/local-only
+path; the HTTP API with `ICEAGE_AUTH_MODE=enforced` is the enforced boundary.
 
 Identity comes from API tokens (`iceage_pat_…`) or, in the default `dev_header` mode, from
 `X-IceAge-Actor`/`X-IceAge-Role` headers that anyone can set. There is no SSO/OIDC integration in

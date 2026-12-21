@@ -240,7 +240,8 @@ async fn live_single_and_multi_table_pr_workflow_guardrails_merge_revert_and_clo
         )
         .await
         .map_err(|e| format!("open PR #2: {e}"))?;
-        assert_eq!(pr2.pr.status, "BLOCKED");
+        // Checks pass; the PR waits for the review the guardrail requires.
+        assert_eq!(pr2.pr.status, iceage_cicd::pr::PR_AWAITING_REVIEW);
         assert_eq!(
             pr2.diff_summary.schema_diffs[&clean_fqn].classification,
             "additive_nullable"

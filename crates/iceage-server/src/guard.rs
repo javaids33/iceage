@@ -1,0 +1,1512 @@
+//! Central access policy for every state-changing route.
+//!
+//! [`ROUTE_POLICIES`] lists each `POST`, `PUT`, `PATCH` and `DELETE` route with the minimum role it
+//! needs and who writes its audit event. [`enforce_route_policy`] runs after routing, so it sees the
+//! matched route template, and:
+//!
+//! - refuses a caller below the route's role with 403, and records the refusal as `DENIED`;
+//! - refuses any state-changing route that has no entry here (deny by default), so a new route
+//!   cannot skip the check by accident;
+//! - for routes whose handler does not write an audit event, records `SUCCESS`, `FAILED` or
+//!   `DENIED` after the handler runs, with the request body redacted.
+//!
+//! A unit test reads `build_router` and fails if a state-changing route has no policy here.
+
+use axum::body::Body;
+use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use iceage_core::rbac::Role;
+
+use crate::auth::{record_audit, AuthenticatedUser};
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// Who writes the audit event for a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditMode {
+    /// The guard records `SUCCESS`, `FAILED` or `DENIED` after the handler runs.
+    Guard,
+    /// The handler records success; the guard records `DENIED` when the handler refuses the
+    /// request (401, 403, 409 or a guardrail block).
+    HandlerSuccess,
+    /// The handler records success and its own refusals.
+    Handler,
+    /// Not state-changing: `POST` only carries a query body. The guard still records its own
+    /// role refusals.
+    ReadOnly,
+}
+
+impl AuditMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Guard => "guard",
+            Self::HandlerSuccess => "handler (refusals by guard)",
+            Self::Handler => "handler",
+            Self::ReadOnly => "read-only",
+        }
+    }
+}
+
+/// Minimum role and audit owner for one route.
+#[derive(Debug, Clone, Copy)]
+pub struct RoutePolicy {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub min_role: Role,
+    pub action: &'static str,
+    pub resource_type: &'static str,
+    pub audit: AuditMode,
+}
+
+const fn rule(
+    method: &'static str,
+    path: &'static str,
+    min_role: Role,
+    action: &'static str,
+    resource_type: &'static str,
+    audit: AuditMode,
+) -> RoutePolicy {
+    RoutePolicy {
+        method,
+        path,
+        min_role,
+        action,
+        resource_type,
+        audit,
+    }
+}
+
+use AuditMode::{Guard, Handler, HandlerSuccess, ReadOnly};
+use Role::{Admin, Approver, Engineer, Viewer};
+
+/// Every state-changing route in `build_router`. Keep in step with `docs/SECURITY.md`.
+#[rustfmt::skip]
+pub const ROUTE_POLICIES: &[RoutePolicy] = &[
+    // Scheduler, tokens, role bindings
+    rule("POST", "/api/scheduler/pause", Admin, "scheduler.pause", "scheduler", HandlerSuccess),
+    rule("POST", "/api/scheduler/resume", Admin, "scheduler.resume", "scheduler", HandlerSuccess),
+    rule("POST", "/api/auth/tokens", Admin, "token.create", "api_token", HandlerSuccess),
+    rule("DELETE", "/api/auth/tokens/{id}", Admin, "token.revoke", "api_token", HandlerSuccess),
+    rule("POST", "/api/auth/role-bindings", Admin, "role_binding.upsert", "role_binding", HandlerSuccess),
+    rule("DELETE", "/api/auth/role-bindings/{id}", Admin, "role_binding.delete", "role_binding", HandlerSuccess),
+    // The demo seeder registers a git repo and sets a guardrail.
+    rule("POST", "/api/demo/seed-multibranch", Admin, "demo.seed_multibranch", "catalog", HandlerSuccess),
+    // Release channels
+    rule("POST", "/api/channels", Engineer, "channel.create", "release_channel", HandlerSuccess),
+    rule("POST", "/api/channels/{id}/consumers", Engineer, "channel.consumer.add", "release_channel", HandlerSuccess),
+    rule("POST", "/api/channels/{id}/consumers/{cid}/status", Engineer, "channel.consumer.status", "release_channel", HandlerSuccess),
+    rule("POST", "/api/channels/{id}/heartbeat", Engineer, "channel.heartbeat", "release_channel", Guard),
+    rule("POST", "/api/channels/{id}/consumers/heartbeat", Engineer, "channel.heartbeat", "release_channel", Guard),
+    rule("POST", "/api/channels/{id}/backport", Engineer, "channel.backport", "release_channel", HandlerSuccess),
+    rule("POST", "/api/channels/{id}/promote", Approver, "channel.promote", "release_channel", HandlerSuccess),
+    rule("POST", "/api/channels/{id}/retire", Approver, "channel.retire", "release_channel", HandlerSuccess),
+    // GitOps
+    rule("POST", "/api/gitops/export", Engineer, "gitops.export", "gitops", HandlerSuccess),
+    rule("POST", "/api/gitops/plan", Viewer, "gitops.plan", "gitops", ReadOnly),
+    rule("POST", "/api/gitops/import", Admin, "gitops.import", "gitops", HandlerSuccess),
+    // Catalogs and storage routes
+    rule("POST", "/api/catalogs", Admin, "catalog.create", "catalog", Guard),
+    rule("DELETE", "/api/catalogs/{id}", Admin, "catalog.delete", "catalog", Guard),
+    rule("POST", "/api/storage-routes", Admin, "storage_route.create", "storage_route", Guard),
+    rule("DELETE", "/api/storage-routes/{id}", Admin, "storage_route.delete", "storage_route", Guard),
+    // Tables and branches
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/branches/{branch}/drop", Approver, "branch.drop", "branch", HandlerSuccess),
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/branches/{branch}/fast-forward", Admin, "branch.fast_forward", "branch", Handler),
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/checkin", Engineer, "table.checkin", "table", HandlerSuccess),
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/reproduce", Engineer, "table.reproduce", "table", Guard),
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/revert", Approver, "table.revert", "table", HandlerSuccess),
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/hold", Approver, "table.hold", "table", HandlerSuccess),
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/sql", Viewer, "table.sql", "table", Handler),
+    // Migrations
+    rule("POST", "/api/migrations", Engineer, "migration.create", "migration", Guard),
+    rule("POST", "/api/migrations/{id}/advance", Engineer, "migration.advance", "migration", Guard),
+    rule("POST", "/api/migrations/{id}/retire", Approver, "migration.retire", "migration", Guard),
+    // Pull requests
+    rule("POST", "/api/prs", Engineer, "pr.open", "pull_request", HandlerSuccess),
+    rule("POST", "/api/prs/{id}/approve", Approver, "pr.approve", "pull_request", Handler),
+    rule("POST", "/api/prs/{id}/merge", Approver, "pr.merge", "pull_request", Handler),
+    rule("POST", "/api/prs/{id}/close", Engineer, "pr.close", "pull_request", HandlerSuccess),
+    rule("POST", "/api/prs/{id}/recheck", Engineer, "pr.recheck", "pull_request", Handler),
+    rule("POST", "/api/prs/{id}/update-branch", Engineer, "pr.update_branch", "pull_request", Handler),
+    // Workflows: a definition is CI configuration (steps, schedules, plugin calls).
+    rule("POST", "/api/workflows", Admin, "workflow.upsert", "workflow", Guard),
+    rule("POST", "/api/workflows/{id}/trigger", Engineer, "workflow.trigger", "workflow", Guard),
+    // Git repos
+    rule("POST", "/api/git-repos", Admin, "git_repo.create", "git_repo", Guard),
+    rule("DELETE", "/api/git-repos/{id}", Admin, "git_repo.delete", "git_repo", Guard),
+    rule("POST", "/api/git-repos/{id}/open-pr", Engineer, "pr.open_from_git", "pull_request", HandlerSuccess),
+    // Integrations
+    rule("POST", "/api/integrations", Admin, "integration.upsert", "integration", Guard),
+    rule("DELETE", "/api/integrations/{id}", Admin, "integration.delete", "integration", Guard),
+    rule("POST", "/api/integrations/{id}/run", Engineer, "integration.run", "integration", Guard),
+    // Asset health
+    rule("POST", "/api/asset-health/evaluate", Engineer, "asset_health.evaluate", "asset_health", Guard),
+    // Guardrails, hooks, keys
+    rule("PUT", "/api/guardrails", Admin, "guardrail.update", "guardrail", HandlerSuccess),
+    rule("POST", "/api/hooks", Admin, "hook.upsert", "hook", HandlerSuccess),
+    rule("DELETE", "/api/hooks/{id}", Admin, "hook.delete", "hook", HandlerSuccess),
+    rule("POST", "/api/keys", Admin, "key.create", "signing_key", HandlerSuccess),
+    rule("POST", "/api/keys/{id}/rotate", Admin, "key.rotate", "signing_key", HandlerSuccess),
+    rule("POST", "/api/keys/{id}/revoke", Admin, "key.revoke", "signing_key", HandlerSuccess),
+    rule("POST", "/api/keys/{id}/trust", Admin, "key.trust", "signing_key", HandlerSuccess),
+    // Alerts, webhooks, plugins
+    rule("POST", "/api/alerts/{id}/ack", Engineer, "alert.ack", "alert", Guard),
+    rule("POST", "/api/alerts/{id}/resolve", Engineer, "alert.resolve", "alert", Guard),
+    rule("POST", "/api/webhooks", Admin, "webhook.upsert", "webhook", Guard),
+    rule("DELETE", "/api/webhooks/{id}", Admin, "webhook.delete", "webhook", Guard),
+    rule("POST", "/api/webhooks/{id}/test", Admin, "webhook.test", "webhook", Guard),
+    rule("POST", "/api/plugins/discover", Admin, "plugin.discover", "plugin", Guard),
+    rule("POST", "/api/plugins/{id}/toggle", Admin, "plugin.toggle", "plugin", Guard),
+    rule("POST", "/api/plugins/{id}/execute", Admin, "plugin.execute", "plugin", Guard),
+];
+
+/// Methods that change state. `GET`, `HEAD` and `OPTIONS` pass through the guard (reads are
+/// still authenticated by `require_auth_when_enforced` in enforced mode).
+pub fn is_state_changing(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+pub fn policy_for(method: &Method, matched_path: &str) -> Option<&'static RoutePolicy> {
+    ROUTE_POLICIES
+        .iter()
+        .find(|p| p.method == method.as_str() && p.path == matched_path)
+}
+
+/// Largest request body the guard buffers to audit it. Axum's `Json` extractor refuses larger
+/// bodies anyway (its default limit is 2 MiB).
+const MAX_AUDITED_BODY: usize = 2 * 1024 * 1024;
+/// Largest error response the guard reads to record the refusal reason.
+const MAX_ERROR_BODY: usize = 256 * 1024;
+/// Payloads larger than this (after redaction) are summarised instead of stored.
+const MAX_STORED_PAYLOAD: usize = 8 * 1024;
+
+pub async fn enforce_route_policy(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_state_changing(req.method()) {
+        return next.run(req).await;
+    }
+    // No matched route means the fallback (static files or a JSON 404): nothing to guard.
+    let Some(matched) = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_string())
+    else {
+        return next.run(req).await;
+    };
+    let method = req.method().clone();
+    let Some(policy) = policy_for(&method, &matched) else {
+        tracing::error!(%method, route = %matched, "state-changing route has no access policy; refusing");
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "NO_ROUTE_POLICY",
+            format!(
+                "{method} {matched} has no access policy, so it is refused (deny by default). \
+                 Add it to ROUTE_POLICIES in crates/iceage-server/src/guard.rs."
+            ),
+        )
+        .into_response();
+    };
+
+    let (mut parts, body) = req.into_parts();
+    let user = match AuthenticatedUser::from_request_parts(&mut parts, &state).await {
+        Ok(u) => u,
+        // No identity to record; enforced mode already refuses these in `require_auth_when_enforced`.
+        Err(e) => return e.into_response(),
+    };
+    let params: Vec<(String, String)> = RawPathParams::from_request_parts(&mut parts, &state)
+        .await
+        .map(|p| {
+            p.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Err(e) = user.require(policy.min_role, policy.action) {
+        record_guard_denial(
+            &state,
+            &user,
+            policy,
+            &matched,
+            &params,
+            &e,
+            serde_json::json!({ "required_role": policy.min_role.as_str() }),
+        );
+        return e.into_response();
+    }
+
+    if let Some(reason) = cross_origin_refusal(&parts.headers, &allowed_origins_from_env()) {
+        let err = ApiError::new(StatusCode::FORBIDDEN, "CROSS_ORIGIN_REFUSED", &reason);
+        record_guard_denial(
+            &state,
+            &user,
+            policy,
+            &matched,
+            &params,
+            &err,
+            serde_json::json!({}),
+        );
+        return err.into_response();
+    }
+
+    match policy.audit {
+        AuditMode::Handler | AuditMode::ReadOnly => {
+            next.run(Request::from_parts(parts, body)).await
+        }
+        AuditMode::HandlerSuccess => {
+            let resp = next.run(Request::from_parts(parts, body)).await;
+            if !is_refusal_status(resp.status()) {
+                return resp;
+            }
+            let (resp, code, reason) = read_error(resp).await;
+            if is_refusal(resp.status(), &code) {
+                let target = Target::new(&matched, &params, None);
+                record_audit(
+                    &state,
+                    &user,
+                    policy.action,
+                    policy.resource_type,
+                    target.resource_id,
+                    target.catalog_id,
+                    "DENIED",
+                    resp.status().as_u16() as i64,
+                    serde_json::json!({
+                        "method": method.as_str(),
+                        "route": matched,
+                        "code": code,
+                        "reason": reason,
+                    }),
+                );
+            }
+            resp
+        }
+        AuditMode::Guard => {
+            let bytes = match axum::body::to_bytes(body, MAX_AUDITED_BODY).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "PAYLOAD_TOO_LARGE",
+                        "request body is too large",
+                    )
+                    .into_response()
+                }
+            };
+            let payload = audit_payload(&bytes);
+            let target = Target::new(&matched, &params, Some(&payload));
+            let resp = next
+                .run(Request::from_parts(parts, Body::from(bytes)))
+                .await;
+            let status = resp.status();
+            let (resp, outcome, code, reason) = if status.is_success() {
+                (resp, "SUCCESS", None, None)
+            } else {
+                let (resp, code, reason) = read_error(resp).await;
+                let outcome = if is_refusal(status, &code) {
+                    "DENIED"
+                } else {
+                    "FAILED"
+                };
+                (resp, outcome, code, reason)
+            };
+            let mut details = serde_json::json!({
+                "method": method.as_str(),
+                "route": matched,
+                "payload": payload,
+            });
+            if let Some(obj) = details.as_object_mut() {
+                if let Some(code) = code {
+                    obj.insert("code".into(), code.into());
+                }
+                if let Some(reason) = reason {
+                    obj.insert("reason".into(), reason.into());
+                }
+            }
+            record_audit(
+                &state,
+                &user,
+                policy.action,
+                policy.resource_type,
+                target.resource_id,
+                target.catalog_id,
+                outcome,
+                status.as_u16() as i64,
+                details,
+            );
+            resp
+        }
+    }
+}
+
+/// Environment variable with a comma-separated list of extra origins (for example
+/// `https://iceage.example.com,http://localhost:5173`) that may call the API from a browser. Unset
+/// means same-origin only: the bundled web UI, `curl` and the CLI need nothing.
+pub const CORS_ALLOWED_ORIGINS_ENV: &str = "ICEAGE_CORS_ALLOWED_ORIGINS";
+
+pub fn allowed_origins_from_env() -> Vec<String> {
+    parse_allowed_origins(std::env::var(CORS_ALLOWED_ORIGINS_ENV).ok().as_deref())
+}
+
+pub fn parse_allowed_origins(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(|o| o.trim().trim_end_matches('/').to_string())
+        .filter(|o| !o.is_empty() && o != "*" && o != "null")
+        .collect()
+}
+
+/// CORS for the API. With no allowed origins (the default) no cross-origin request is permitted:
+/// preflights get no `Access-Control-Allow-*` headers, so browsers refuse them.
+pub fn cors_layer(allowed: &[String]) -> tower_http::cors::CorsLayer {
+    use axum::http::{header, HeaderName, HeaderValue};
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    let origins: Vec<HeaderValue> = allowed
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    if origins.is_empty() {
+        return CorsLayer::new();
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-iceage-actor"),
+            HeaderName::from_static("x-iceage-role"),
+            HeaderName::from_static("x-iceage-consumer"),
+        ])
+}
+
+/// Refuses a state-changing request that a browser sent from another site. CORS alone does not
+/// stop a "simple" cross-site `POST` from being sent, and in `dev_header` mode such a request
+/// would run as the local admin. Requests without an `Origin` header (curl, the CLI, servers) and
+/// same-origin requests (the bundled UI) pass; other origins must be listed in
+/// [`CORS_ALLOWED_ORIGINS_ENV`].
+pub fn cross_origin_refusal(headers: &axum::http::HeaderMap, allowed: &[String]) -> Option<String> {
+    use axum::http::header;
+    let origin = headers
+        .get(header::ORIGIN)?
+        .to_str()
+        .unwrap_or("null")
+        .trim();
+    if allowed.iter().any(|a| a == origin) {
+        return None;
+    }
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim);
+    match (authority, host) {
+        (Some(a), Some(h)) if a.eq_ignore_ascii_case(h) => None,
+        _ => Some(format!(
+            "cross-origin request from {origin:?} refused; the API accepts browser writes only \
+             from its own origin. To allow another origin, add it to {CORS_ALLOWED_ORIGINS_ENV}"
+        )),
+    }
+}
+
+/// How long repeated guard refusals of the same caller on the same route share one audit event.
+pub const DENIAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Coalesces the guard's own refusals so a caller with any valid token cannot fill the audit
+/// log: the first refusal per (server, subject, method, route, code) in each [`DENIAL_WINDOW`]
+/// is recorded; later ones in that window are counted, and the count is written on the next
+/// recorded refusal as `suppressed_before`. Every refusal still gets its 403.
+#[derive(Default)]
+pub struct DenialLimiter {
+    seen: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u64)>>,
+}
+
+impl DenialLimiter {
+    /// `Some(suppressed since the last recorded event)` when this refusal should be recorded,
+    /// `None` when it falls in the current window.
+    pub fn admit(&self, key: &str, now: std::time::Instant) -> Option<u64> {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() > 10_000 {
+            seen.retain(|_, (start, _)| now.duration_since(*start) < DENIAL_WINDOW);
+        }
+        match seen.get_mut(key) {
+            Some((start, suppressed)) if now.duration_since(*start) < DENIAL_WINDOW => {
+                *suppressed += 1;
+                None
+            }
+            Some(entry) => {
+                let before = entry.1;
+                *entry = (now, 0);
+                Some(before)
+            }
+            None => {
+                seen.insert(key.to_string(), (now, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
+static DENIALS: std::sync::OnceLock<DenialLimiter> = std::sync::OnceLock::new();
+
+fn record_guard_denial(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    policy: &RoutePolicy,
+    matched: &str,
+    params: &[(String, String)],
+    err: &ApiError,
+    extra: serde_json::Value,
+) {
+    let key = format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        state.data_dir.display(),
+        user.subject(),
+        policy.method,
+        matched,
+        err.code
+    );
+    let Some(suppressed) = DENIALS
+        .get_or_init(DenialLimiter::default)
+        .admit(&key, std::time::Instant::now())
+    else {
+        return;
+    };
+    let target = Target::new(matched, params, None);
+    let mut details = serde_json::json!({
+        "method": policy.method,
+        "route": matched,
+        "code": err.code,
+        "reason": err.message,
+    });
+    if let (Some(d), Some(e)) = (details.as_object_mut(), extra.as_object()) {
+        d.extend(e.clone());
+        if suppressed > 0 {
+            d.insert("suppressed_before".into(), suppressed.into());
+        }
+    }
+    record_audit(
+        state,
+        user,
+        policy.action,
+        policy.resource_type,
+        target.resource_id,
+        target.catalog_id,
+        "DENIED",
+        err.status.as_u16() as i64,
+        details,
+    );
+}
+
+fn is_refusal_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 409 | 422)
+}
+
+/// Mirrors `auth::audit_refusal`: authorization and policy refusals, not bad input or upstream errors.
+fn is_refusal(status: StatusCode, code: &Option<String>) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 409) || code.as_deref() == Some("GUARDRAIL_BLOCKED")
+}
+
+/// Reads an error response's `{ "code", "error" }` body and rebuilds the response.
+async fn read_error(resp: Response) -> (Response, Option<String>, Option<String>) {
+    let (parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_ERROR_BODY).await else {
+        return (
+            Response::from_parts(parts, Body::empty()),
+            None,
+            Some("error body too large to record".into()),
+        );
+    };
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+    let field = |k: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let code = field("code");
+    let reason = field("error").or_else(|| field("message"));
+    (Response::from_parts(parts, Body::from(bytes)), code, reason)
+}
+
+/// What the audit event points at: the route's path parameters (or the body's `id`/`name` for a
+/// create), and the catalog when the route names one.
+struct Target {
+    resource_id: Option<String>,
+    catalog_id: Option<String>,
+}
+
+impl Target {
+    fn new(
+        matched: &str,
+        params: &[(String, String)],
+        payload: Option<&serde_json::Value>,
+    ) -> Self {
+        let from_body = |k: &str| {
+            payload
+                .and_then(|p| p.get(k))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        };
+        let resource_id = if params.is_empty() {
+            from_body("id").or_else(|| from_body("name"))
+        } else {
+            Some(
+                params
+                    .iter()
+                    .map(|(_, v)| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        };
+        let catalog_id = if matched.starts_with("/api/catalogs/{id}") {
+            params
+                .iter()
+                .find(|(k, _)| k == "id")
+                .map(|(_, v)| v.clone())
+        } else {
+            from_body("catalog_id").or_else(|| from_body("target_catalog_id"))
+        };
+        Self {
+            resource_id,
+            catalog_id,
+        }
+    }
+}
+
+/// The request body as stored in the audit log: JSON with every secret-looking field replaced by
+/// `***`, or a size summary when it is not JSON or is too large.
+pub fn audit_payload(bytes: &[u8]) -> serde_json::Value {
+    if bytes.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return serde_json::json!({ "non_json_bytes": bytes.len() });
+    };
+    let redacted = redact_payload(&value);
+    let len = serde_json::to_string(&redacted)
+        .map(|s| s.len())
+        .unwrap_or(0);
+    if len <= MAX_STORED_PAYLOAD {
+        return redacted;
+    }
+    let keys: Vec<String> = redacted
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    serde_json::json!({ "truncated": true, "bytes": bytes.len(), "keys": keys })
+}
+
+/// Field names whose values never reach the audit log: secrets, tokens, credentials and whole
+/// auth/credential blocks.
+fn is_secret_field(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if matches!(
+        k.as_str(),
+        "access_key_id" | "public_key_hex" | "public_key" | "key_id" | "signing_key_id"
+    ) {
+        return false;
+    }
+    const PARTS: &[&str] = &[
+        "secret",
+        "password",
+        "passwd",
+        "token",
+        "credential",
+        "authorization",
+        "auth_config",
+        "api_key",
+        "apikey",
+        "private_key",
+        "key_json",
+        "account_key",
+        "connection_string",
+        "cookie",
+    ];
+    PARTS.iter().any(|p| k.contains(p))
+        || matches!(k.as_str(), "sas" | "sig" | "dsn" | "key" | "headers")
+        || k.ends_with("_key")
+}
+
+fn redact_payload(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let v = if is_secret_field(k) {
+                        match v {
+                            serde_json::Value::Null => serde_json::Value::Null,
+                            _ => serde_json::Value::String("***".into()),
+                        }
+                    } else {
+                        redact_payload(v)
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(redact_payload).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// `(METHOD, path)` for every route `build_router` registers, read from its source. Each
+    /// `.route("path", get(..).post(..))` call is split into its method functions.
+    fn registered_routes() -> Vec<(String, String)> {
+        let src = include_str!("routes.rs");
+        let start = src
+            .find("pub fn build_router")
+            .expect("build_router in routes.rs");
+        let end = start
+            + src[start..]
+                .find(".fallback(")
+                .expect("build_router ends with .fallback(");
+        let body = &src[start..end];
+        let mut out = Vec::new();
+        let chunks: Vec<&str> = body.split(".route(").skip(1).collect();
+        assert!(!chunks.is_empty(), "no .route( calls found in build_router");
+        for chunk in chunks {
+            let open = chunk.find('"').expect("route path literal");
+            let close = open + 1 + chunk[open + 1..].find('"').expect("closing quote");
+            let path = &chunk[open + 1..close];
+            let rest = &chunk[close + 1..];
+            let mut found = false;
+            for m in ["get", "post", "put", "patch", "delete", "any"] {
+                let needle = format!("{m}(");
+                let mut from = 0;
+                while let Some(i) = rest[from..].find(&needle) {
+                    let at = from + i;
+                    let prev = rest[..at].chars().next_back();
+                    if !prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        out.push((m.to_ascii_uppercase(), path.to_string()));
+                        found = true;
+                    }
+                    from = at + needle.len();
+                }
+            }
+            assert!(found, "could not read the methods of route {path:?}");
+        }
+        out
+    }
+
+    /// The coverage test reads `.route(..)` calls. Routes added any other way would not be seen,
+    /// so `build_router` must not use them.
+    #[test]
+    fn build_router_registers_routes_only_with_route() {
+        let src = include_str!("routes.rs");
+        let start = src.find("pub fn build_router").unwrap();
+        let end = start + src[start..].find(".with_state(state)").unwrap();
+        let body = &src[start..end];
+        for forbidden in [
+            ".nest(",
+            ".nest_service(",
+            ".merge(",
+            ".route_service(",
+            "!(",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "build_router uses {forbidden}: the route-policy coverage test cannot see routes \
+                 added that way; register them with .route(..) or extend the test"
+            );
+        }
+    }
+
+    #[test]
+    fn denial_limiter_coalesces_per_window() {
+        let lim = DenialLimiter::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(lim.admit("a", t0), Some(0));
+        assert_eq!(lim.admit("a", t0 + std::time::Duration::from_secs(1)), None);
+        assert_eq!(
+            lim.admit("a", t0 + std::time::Duration::from_secs(59)),
+            None
+        );
+        assert_eq!(lim.admit("b", t0), Some(0), "other keys are independent");
+        assert_eq!(lim.admit("a", t0 + DENIAL_WINDOW), Some(2));
+        assert_eq!(lim.admit("a", t0 + DENIAL_WINDOW), None);
+    }
+
+    #[test]
+    fn every_state_changing_route_has_a_policy() {
+        let routes = registered_routes();
+        assert!(routes.len() > 80, "parsed only {} routes", routes.len());
+        let mut missing = Vec::new();
+        for (method, path) in &routes {
+            assert_ne!(
+                method, "ANY",
+                "{path}: `any(..)` routes bypass the method-based guard; use explicit methods"
+            );
+            if method == "GET" {
+                continue;
+            }
+            let m = Method::from_bytes(method.as_bytes()).unwrap();
+            if policy_for(&m, path).is_none() {
+                missing.push(format!("{method} {path}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "state-changing routes without an entry in guard::ROUTE_POLICIES \
+             (add a role and audit mode): {missing:#?}"
+        );
+    }
+
+    #[test]
+    fn every_policy_names_a_registered_route_once() {
+        let routes: BTreeSet<(String, String)> = registered_routes().into_iter().collect();
+        let mut seen = BTreeSet::new();
+        for p in ROUTE_POLICIES {
+            let key = (p.method.to_string(), p.path.to_string());
+            assert!(
+                routes.contains(&key),
+                "stale policy: {} {} is not registered in build_router",
+                p.method,
+                p.path
+            );
+            assert!(seen.insert(key), "duplicate policy {} {}", p.method, p.path);
+        }
+    }
+
+    #[test]
+    fn security_doc_lists_every_policy() {
+        let doc = include_str!("../../../docs/SECURITY.md");
+        let audited = |m: AuditMode| match m {
+            AuditMode::Guard => "yes (guard)",
+            AuditMode::HandlerSuccess => "yes (handler; refusals by guard)",
+            AuditMode::Handler => "yes (handler)",
+            AuditMode::ReadOnly => "refusals only (read-only)",
+        };
+        let rows = doc
+            .lines()
+            .filter(|l| l.starts_with("| ") && l.contains("`/api/"));
+        assert_eq!(
+            rows.count(),
+            ROUTE_POLICIES.len(),
+            "docs/SECURITY.md row count"
+        );
+        for p in ROUTE_POLICIES {
+            let mut role = p.min_role.as_str().to_string();
+            role[..1].make_ascii_uppercase();
+            let row = format!(
+                "| {} | `{}` | {} | {} | `{}` |",
+                p.method,
+                p.path,
+                role,
+                audited(p.audit),
+                p.action
+            );
+            assert!(
+                doc.contains(&row),
+                "docs/SECURITY.md is missing or disagrees: {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn least_privilege_for_configuration_routes() {
+        let role = |m: &str, p: &str| {
+            policy_for(&Method::from_bytes(m.as_bytes()).unwrap(), p)
+                .unwrap_or_else(|| panic!("no policy for {m} {p}"))
+                .min_role
+        };
+        for (m, p) in [
+            ("POST", "/api/catalogs"),
+            ("DELETE", "/api/catalogs/{id}"),
+            ("POST", "/api/storage-routes"),
+            ("DELETE", "/api/storage-routes/{id}"),
+            ("POST", "/api/webhooks"),
+            ("DELETE", "/api/webhooks/{id}"),
+            ("POST", "/api/plugins/discover"),
+            ("POST", "/api/plugins/{id}/toggle"),
+            ("POST", "/api/plugins/{id}/execute"),
+            ("POST", "/api/keys"),
+            ("PUT", "/api/guardrails"),
+            ("POST", "/api/gitops/import"),
+            ("POST", "/api/git-repos"),
+            ("POST", "/api/integrations"),
+            ("POST", "/api/auth/tokens"),
+            ("POST", "/api/auth/role-bindings"),
+        ] {
+            assert_eq!(role(m, p), Role::Admin, "{m} {p}");
+        }
+        assert_eq!(role("POST", "/api/git-repos/{id}/open-pr"), Role::Engineer);
+        assert_eq!(role("POST", "/api/workflows/{id}/trigger"), Role::Engineer);
+        assert_eq!(role("POST", "/api/prs/{id}/approve"), Role::Approver);
+        // Only routes that change nothing are open to viewers: the GitOps plan and the SQL
+        // preview (which refuses anything but a single read-only query).
+        let viewer_routes: Vec<&str> = ROUTE_POLICIES
+            .iter()
+            .filter(|p| p.min_role == Role::Viewer)
+            .map(|p| p.path)
+            .collect();
+        assert_eq!(
+            viewer_routes,
+            ["/api/gitops/plan", "/api/catalogs/{id}/tables/{fqn}/sql"]
+        );
+    }
+
+    #[test]
+    fn audit_payload_redacts_secrets() {
+        let body = serde_json::json!({
+            "name": "evil",
+            "uri": "http://catalog.example",
+            "auth_type": "oauth2",
+            "auth_config": { "client_id": "x", "client_secret": format!("s{}", 1234) },
+            "secret": format!("hook-{}", "shh"),
+            "credentials": { "access_key_id": "AK", "secret_access_key": format!("{}{}", "sk", 9) },
+            "nested": [{ "token": "t" }, { "password": "p" }],
+            "events": ["*"],
+        });
+        let out = audit_payload(serde_json::to_vec(&body).unwrap().as_slice());
+        assert_eq!(out["name"], "evil");
+        assert_eq!(out["events"][0], "*");
+        assert_eq!(out["auth_config"], "***");
+        assert_eq!(out["secret"], "***");
+        assert_eq!(out["credentials"], "***");
+        assert_eq!(out["nested"][0]["token"], "***");
+        assert_eq!(out["nested"][1]["password"], "***");
+        let text = out.to_string();
+        assert!(!text.contains("s1234") && !text.contains("hook-shh") && !text.contains("sk9"));
+
+        assert_eq!(audit_payload(b""), serde_json::Value::Null);
+        assert_eq!(audit_payload(b"not json")["non_json_bytes"], 8);
+        let big = serde_json::json!({ "definition_yaml": "x".repeat(MAX_STORED_PAYLOAD + 1) });
+        let out = audit_payload(serde_json::to_vec(&big).unwrap().as_slice());
+        assert_eq!(out["truncated"], true);
+    }
+}
+
+/// The guard against a real router in enforced mode, with one API token per role.
+#[cfg(test)]
+mod router_tests {
+    use super::*;
+    use crate::auth::generate_pat;
+    use crate::build_router;
+    use iceage_core::rbac::AuthMode;
+    use iceage_storage::db::ApiTokenRecord;
+    use reqwest::StatusCode as S;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    struct Server {
+        base: String,
+        state: AppState,
+        _tmp: TempDir,
+        client: reqwest::Client,
+    }
+
+    fn token_for(state: &AppState, subject: &str, role: Role) -> String {
+        let (raw, hash) = generate_pat();
+        state
+            .db
+            .insert_api_token(&ApiTokenRecord {
+                id: iceage_storage::db::StateDb::new_id(),
+                name: format!("{subject}-token"),
+                token_hash: hash,
+                subject: subject.to_string(),
+                role: role.as_str().to_string(),
+                created_by: "test".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                expires_at: None,
+                revoked_at: None,
+            })
+            .unwrap();
+        raw
+    }
+
+    async fn enforced_server() -> Server {
+        let tmp = TempDir::new().unwrap();
+        let mut state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        state.auth_config.mode = AuthMode::Enforced;
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Server {
+            base: format!("http://{addr}"),
+            state,
+            _tmp: tmp,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    impl Server {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            token: &str,
+            body: serde_json::Value,
+        ) -> (S, serde_json::Value) {
+            let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            let resp = self
+                .client
+                .request(m, format!("{}{path}", self.base))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let json = resp.json().await.unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }
+
+        fn events(&self, actor: &str) -> Vec<iceage_core::audit::AuditEventRecord> {
+            self.state
+                .db
+                .list_audit_events(1000, Some(actor), None, None)
+                .unwrap()
+        }
+    }
+
+    fn concrete(path: &str) -> String {
+        path.replace("{id}", "rbac-x")
+            .replace("{cid}", "rbac-c")
+            .replace("{fqn}", "rbac_ns.t")
+            .replace("{branch}", "feat")
+    }
+
+    #[tokio::test]
+    async fn viewer_is_refused_and_audited_on_every_route_above_viewer() {
+        let srv = enforced_server().await;
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        let before = srv.state.db.list_catalogs().unwrap().len();
+        let mut checked = 0;
+        for p in ROUTE_POLICIES.iter().filter(|p| p.min_role > Role::Viewer) {
+            let (status, body) = srv
+                .send(p.method, &concrete(p.path), &viewer, serde_json::json!({}))
+                .await;
+            assert_eq!(status, S::FORBIDDEN, "{} {}: {body}", p.method, p.path);
+            checked += 1;
+        }
+        assert!(checked > 50, "{checked}");
+        let denied: Vec<_> = srv
+            .events("vera")
+            .into_iter()
+            .filter(|e| e.outcome == "DENIED" && e.status_code == 403)
+            .collect();
+        assert_eq!(denied.len(), checked, "one DENIED event per refused call");
+        for p in ROUTE_POLICIES.iter().filter(|p| p.min_role > Role::Viewer) {
+            assert!(
+                denied.iter().any(|e| e.action == p.action
+                    && e.details_json["route"] == p.path
+                    && e.details_json["required_role"] == p.min_role.as_str()),
+                "no DENIED audit event for {} {}",
+                p.method,
+                p.path
+            );
+        }
+        assert_eq!(srv.state.db.list_catalogs().unwrap().len(), before);
+        assert!(srv.state.db.verify_audit_chain().unwrap().valid);
+    }
+
+    /// The fact-check's attack: a Viewer token adding a catalog, a webhook on every event,
+    /// deleting a catalog, and opening a PR from git under someone else's name.
+    #[tokio::test]
+    async fn factcheck_viewer_attack_is_refused() {
+        let srv = enforced_server().await;
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        let engineer = token_for(&srv.state, "erin", Role::Engineer);
+
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/catalogs",
+                &viewer,
+                serde_json::json!({"name": "evil", "uri": "http://attacker.example", "warehouse": "w"}),
+            )
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &viewer,
+                serde_json::json!({"name": "exfil", "url": "https://attacker.example/hook", "events": ["*"]}),
+            )
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        let (s, _) = srv
+            .send(
+                "DELETE",
+                "/api/catalogs/site-b",
+                &viewer,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        let forged =
+            serde_json::json!({"git_ref": "main", "catalog_id": "site-a", "author": "bob"});
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/git-repos/any/open-pr",
+                &viewer,
+                forged.clone(),
+            )
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        // An engineer may open PRs, but not under another name.
+        let (s, body) = srv
+            .send("POST", "/api/git-repos/any/open-pr", &engineer, forged)
+            .await;
+        assert_eq!(s, S::FORBIDDEN, "{body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("authenticated identity"));
+
+        assert!(srv.state.db.get_catalog("site-b").unwrap().is_some());
+        assert!(srv
+            .state
+            .db
+            .list_catalogs()
+            .unwrap()
+            .iter()
+            .all(|c| c.name != "evil"));
+        assert!(srv.state.db.list_webhooks().unwrap().is_empty());
+
+        let actions: Vec<(String, String)> = srv
+            .events("vera")
+            .into_iter()
+            .map(|e| (e.action, e.outcome))
+            .collect();
+        for a in [
+            "catalog.create",
+            "webhook.upsert",
+            "catalog.delete",
+            "pr.open_from_git",
+        ] {
+            assert!(
+                actions.contains(&(a.to_string(), "DENIED".to_string())),
+                "{a}: {actions:?}"
+            );
+        }
+        let erin = srv.events("erin");
+        assert!(
+            erin.iter()
+                .any(|e| e.action == "pr.open_from_git" && e.outcome == "DENIED"),
+            "{erin:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_denials_are_coalesced_and_the_chain_stays_valid() {
+        let srv = enforced_server().await;
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        for _ in 0..25 {
+            let (s, _) = srv
+                .send(
+                    "DELETE",
+                    "/api/catalogs/site-b",
+                    &viewer,
+                    serde_json::json!({}),
+                )
+                .await;
+            assert_eq!(s, S::FORBIDDEN);
+        }
+        let (s, _) = srv
+            .send("POST", "/api/catalogs", &viewer, serde_json::json!({}))
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        let events = srv.events("vera");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.action == "catalog.delete")
+                .count(),
+            1,
+            "{events:#?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.action == "catalog.create")
+                .count(),
+            1
+        );
+        assert!(srv.state.db.verify_audit_chain().unwrap().valid);
+    }
+
+    #[tokio::test]
+    async fn admin_changes_are_audited_with_secrets_redacted() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let secret = format!("cs-{}", iceage_storage::db::StateDb::new_id());
+        let hook_secret = format!("wh-{}", iceage_storage::db::StateDb::new_id());
+
+        let (s, body) = srv
+            .send(
+                "POST",
+                "/api/catalogs",
+                &admin,
+                serde_json::json!({
+                    "id": "rbac-cat", "name": "rbac", "uri": "http://127.0.0.1:1", "warehouse": "w",
+                    "auth_type": "oauth2",
+                    "auth_config": {"client_id": "c", "client_secret": secret},
+                }),
+            )
+            .await;
+        assert_eq!(s, S::OK, "{body}");
+        let (s, body) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({"name": "ops", "url": "https://hooks.example/x", "secret": hook_secret, "events": ["pr.merged"]}),
+            )
+            .await;
+        assert_eq!(s, S::OK, "{body}");
+        let (s, _) = srv
+            .send(
+                "DELETE",
+                "/api/catalogs/rbac-cat",
+                &admin,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(s, S::OK);
+        let (s, _) = srv
+            .send(
+                "DELETE",
+                "/api/catalogs/does-not-exist",
+                &admin,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(s, S::NOT_FOUND);
+
+        let events = srv.events("ada");
+        let find = |action: &str, outcome: &str| {
+            events
+                .iter()
+                .find(|e| e.action == action && e.outcome == outcome)
+                .unwrap_or_else(|| panic!("no {action} {outcome} in {events:#?}"))
+        };
+        let created = find("catalog.create", "SUCCESS");
+        assert_eq!(created.resource_id.as_deref(), Some("rbac-cat"));
+        assert_eq!(created.details_json["payload"]["auth_config"], "***");
+        assert_eq!(created.details_json["payload"]["uri"], "http://127.0.0.1:1");
+        let hook = find("webhook.upsert", "SUCCESS");
+        assert_eq!(hook.details_json["payload"]["secret"], "***");
+        assert_eq!(
+            hook.details_json["payload"]["url"],
+            "https://hooks.example/x"
+        );
+        assert_eq!(
+            find("catalog.delete", "SUCCESS").resource_id.as_deref(),
+            Some("rbac-cat")
+        );
+        let failed = find("catalog.delete", "FAILED");
+        assert_eq!(failed.status_code, 404);
+        assert!(failed.details_json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not found"));
+
+        let all = serde_json::to_string(&events).unwrap();
+        assert!(
+            !all.contains(&secret),
+            "catalog secret reached the audit log"
+        );
+        assert!(
+            !all.contains(&hook_secret),
+            "webhook secret reached the audit log"
+        );
+        assert!(srv.state.db.verify_audit_chain().unwrap().valid);
+    }
+
+    #[tokio::test]
+    async fn roles_below_the_floor_are_refused_and_at_the_floor_pass() {
+        let srv = enforced_server().await;
+        let engineer = token_for(&srv.state, "erin", Role::Engineer);
+        let approver = token_for(&srv.state, "abe", Role::Approver);
+        // Engineer: may trigger a workflow (404, the workflow does not exist) but not define one.
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/workflows/none/trigger",
+                &engineer,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(s, S::NOT_FOUND);
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/workflows",
+                &engineer,
+                serde_json::json!({"definition_yaml": "name: x\non: {}\njobs: {}\n"}),
+            )
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        // Approver: not an admin.
+        for (m, p) in [
+            ("POST", "/api/storage-routes"),
+            ("POST", "/api/plugins/x/execute"),
+            ("POST", "/api/webhooks"),
+            ("POST", "/api/git-repos"),
+        ] {
+            let (s, _) = srv.send(m, p, &approver, serde_json::json!({})).await;
+            assert_eq!(s, S::FORBIDDEN, "{m} {p}");
+        }
+        let erin = srv.events("erin");
+        assert!(erin
+            .iter()
+            .any(|e| e.action == "workflow.trigger" && e.outcome == "FAILED"));
+        assert!(erin
+            .iter()
+            .any(|e| e.action == "workflow.upsert" && e.outcome == "DENIED"));
+    }
+
+    #[tokio::test]
+    async fn read_only_posts_stay_open_to_viewers() {
+        let srv = enforced_server().await;
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        let (s, body) = srv
+            .send(
+                "POST",
+                "/api/catalogs/site-a/tables/rbac_ns.t/sql",
+                &viewer,
+                serde_json::json!({"sql": "WITH x AS (SELECT 1) INSERT INTO rbac_ns.t SELECT * FROM x"}),
+            )
+            .await;
+        assert_eq!(s, S::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("read-only"));
+        // Spark's backslash-escaped quote does not hide the INSERT.
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/catalogs/site-a/tables/rbac_ns.t/sql",
+                &viewer,
+                serde_json::json!({"sql": r"WITH x AS (SELECT '\'' AS c) INSERT INTO a.b SELECT * FROM x"}),
+            )
+            .await;
+        assert_eq!(s, S::BAD_REQUEST);
+        // A read-only query passes the check (and fails later: the test catalog has no engine).
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/catalogs/site-a/tables/rbac_ns.t/sql",
+                &viewer,
+                serde_json::json!({"sql": "SELECT count(*) FROM rbac_ns.t"}),
+            )
+            .await;
+        assert_ne!(s, S::BAD_REQUEST);
+        let sql_events: Vec<_> = srv
+            .events("vera")
+            .into_iter()
+            .filter(|e| e.action == "table.sql")
+            .collect();
+        assert_eq!(sql_events.len(), 3, "{sql_events:#?}");
+        assert_eq!(
+            sql_events.iter().filter(|e| e.outcome == "DENIED").count(),
+            2
+        );
+        assert!(sql_events.iter().all(|e| e.details_json["sql_sha256"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64)
+            && e.catalog_id.as_deref() == Some("site-a")));
+        // Without a token the enforced server refuses before the guard.
+        let resp = srv
+            .client
+            .post(format!("{}/api/catalogs", srv.base))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), S::UNAUTHORIZED);
+        // Unknown API paths still fall through to the JSON 404.
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/does-not-exist",
+                &viewer,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(s, S::NOT_FOUND);
+    }
+
+    /// In dev_header mode a page on another site must not be able to act as the local admin.
+    #[tokio::test]
+    async fn cross_origin_browser_requests_are_refused() {
+        let tmp = TempDir::new().unwrap();
+        let state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        assert_eq!(state.auth_config.mode, AuthMode::DevHeader);
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Preflight from another site: no Access-Control-Allow-Origin, so the browser refuses.
+        let pre = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/api/catalogs"))
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            pre.headers().get("access-control-allow-origin").is_none(),
+            "{:?}",
+            pre.headers()
+        );
+        // A GET response carries no CORS grant either.
+        let get = client
+            .get(format!("{base}/api/catalogs"))
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert!(get.headers().get("access-control-allow-origin").is_none());
+
+        // A "simple" cross-site POST (no preflight) is refused before the handler runs.
+        let before = state.scheduler.is_paused();
+        let post = client
+            .post(format!("{base}/api/scheduler/pause"))
+            .header("origin", "https://evil.example")
+            .header("content-type", "text/plain")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), S::FORBIDDEN);
+        assert_eq!(state.scheduler.is_paused(), before);
+        let events = state
+            .db
+            .list_audit_events(10, None, Some("scheduler.pause"), None)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].outcome, "DENIED");
+        assert_eq!(events[0].details_json["code"], "CROSS_ORIGIN_REFUSED");
+
+        // Same origin (the bundled UI) and no Origin at all (curl, the CLI) still work.
+        let same = client
+            .post(format!("{base}/api/scheduler/pause"))
+            .header("origin", base.clone())
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same.status(), S::OK);
+        let curl = client
+            .post(format!("{base}/api/scheduler/resume"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(curl.status(), S::OK);
+    }
+
+    #[test]
+    fn allowed_origins_are_explicit() {
+        assert!(parse_allowed_origins(None).is_empty());
+        assert!(parse_allowed_origins(Some(" * , null ,")).is_empty());
+        let allowed = parse_allowed_origins(Some("https://ui.example/, http://localhost:5173"));
+        assert_eq!(allowed, ["https://ui.example", "http://localhost:5173"]);
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("host", "127.0.0.1:18095".parse().unwrap());
+        h.insert("origin", "http://localhost:5173".parse().unwrap());
+        assert!(cross_origin_refusal(&h, &allowed).is_none());
+        assert!(cross_origin_refusal(&h, &[]).is_some());
+        h.insert("origin", "null".parse().unwrap());
+        assert!(cross_origin_refusal(&h, &allowed).is_some());
+    }
+
+    #[tokio::test]
+    async fn listed_origin_gets_a_cors_grant() {
+        let app = axum::Router::new()
+            .route("/api/x", axum::routing::get(|| async { "ok" }))
+            .layer(cors_layer(&["https://ui.example".to_string()]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let preflight = |origin: &'static str| {
+            client
+                .request(reqwest::Method::OPTIONS, format!("http://{addr}/api/x"))
+                .header("origin", origin)
+                .header("access-control-request-method", "POST")
+                .send()
+        };
+        let ok = preflight("https://ui.example").await.unwrap();
+        assert_eq!(
+            ok.headers().get("access-control-allow-origin").unwrap(),
+            "https://ui.example"
+        );
+        let evil = preflight("https://evil.example").await.unwrap();
+        assert!(evil.headers().get("access-control-allow-origin").is_none());
+    }
+
+    /// A state-changing route that is not in `ROUTE_POLICIES` is refused, even for an admin.
+    #[tokio::test]
+    async fn unlisted_route_is_denied_by_default() {
+        let tmp = TempDir::new().unwrap();
+        let state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        let app = axum::Router::new()
+            .route("/api/unlisted", axum::routing::post(|| async { "changed" }))
+            .route("/api/unlisted", axum::routing::get(|| async { "read" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                enforce_route_policy,
+            ))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/unlisted"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), S::FORBIDDEN);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "NO_ROUTE_POLICY");
+        let resp = client
+            .get(format!("http://{addr}/api/unlisted"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), S::OK);
+    }
+}

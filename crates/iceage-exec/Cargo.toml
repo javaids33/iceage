@@ -32,3 +32,4 @@ tar = { workspace = true }
 
 [dev-dependencies]
 object_store = { workspace = true }
+axum = { workspace = true }

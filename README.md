@@ -131,14 +131,18 @@ Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding
   own, so a reader nobody registered is invisible to it. `retire` refuses while a registered reader
   is still on the channel. Sunset policies warn or refuse new registrations; they do not block reads
   at the query engine.
-- **Tags.** IceAge refuses to move an existing tag. That holds only for changes made through IceAge:
+- **Tags.** IceAge refuses to move an existing tag, and the drop-branch endpoint refuses to drop a
+  tag (with or without a Spark Connect engine). That holds only for changes made through IceAge:
   any client with write access to the catalog can still move or drop a tag.
 - **Deployment as a git branch.** `iceage gitops export` writes catalogs, routes, guardrails,
   workflows, channels, role bindings and public keys to a branch, with secrets replaced by
   placeholders. `iceage gitops import --dry-run` previews a restore.
 - **Access control and audit.** Roles (Viewer, Engineer, Approver, Admin), API tokens, an optional
   bootstrap admin token, `ICEAGE_AUTH_MODE=enforced`, independent-approver guardrails, and a SHA-256
-  hash-chained audit log with `/api/audit-events/verify`.
+  hash-chained audit log with `/api/audit-events/verify`. Every state-changing API route has a
+  minimum role (configuration such as catalogs, storage routes, webhooks and plugins needs Admin;
+  opening PRs and running workflows needs Engineer; approving and merging needs Approver), and each
+  change or refusal is audited. [docs/SECURITY.md](docs/SECURITY.md) lists every route.
 - **Single instance in v0.1.** The scheduler takes a leader lease with a fencing token, so only one
   process fires cron jobs. `ICEAGE_DATABASE_URL` is parsed and probed (`--profile ha` starts
   Postgres), but all state, including the lease, is still stored in SQLite. Run exactly one IceAge
@@ -297,12 +301,27 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
      no credentials runs as `local-dev` with the Admin role, and the `X-IceAge-Actor` and
      `X-IceAge-Role` headers let a caller claim any name and role. Anyone who can reach the port can
      act as anyone, including approving a PR under another person's name, which defeats
-     `require_independent_approver`.
+     `require_independent_approver`. Role checks still run, but against the claimed role.
    - **`enforced` is for shared use.** Every `/api/*` request except `/api/healthz` and
      `/api/auth/config` needs `Authorization: Bearer` with an API token (`iceage_pat_…`, stored as a
-     SHA-256 hash and carrying a role) or the `ICEAGE_BOOTSTRAP_ADMIN_TOKEN` value. Approvals are
-     recorded under the token's identity. Create the first token with the bootstrap token, then
-     remove it.
+     SHA-256 hash and carrying a role) or the `ICEAGE_BOOTSTRAP_ADMIN_TOKEN` value. Pull requests
+     and approvals are recorded under the token's identity: the API refuses an `author` or
+     `approver` that names someone else. Each `POST`/`PUT`/`DELETE` route needs a minimum role
+     (Viewer, Engineer, Approver or Admin; see [docs/SECURITY.md](docs/SECURITY.md)), checked in one
+     place that refuses any route without a policy. Create the first token with the bootstrap token,
+     then remove it.
+   - **Browsers:** the API allows no cross-origin access unless `ICEAGE_CORS_ALLOWED_ORIGINS` lists
+     an origin, and a state-changing request whose `Origin` is another site is refused. The bundled
+     UI (same origin), `curl` and the CLI are unaffected.
+   - **SQL preview** (Viewer) sends SQL to the Spark Connect engine, so it accepts only a single
+     read-only query: no comments, a first token of `SELECT`, `WITH`, `VALUES` or `(`, no
+     statement verb anywhere in the text, and it must parse, with Spark's quoting rules, as one
+     query with no statement nested in it. Each query is audited. See
+     [docs/SECURITY.md](docs/SECURITY.md#sql-preview) for what is refused.
+   - **The local CLI without `--api-url` is admin/local-only.** It writes the state database
+     directly, so anyone who can run it on that file controls IceAge. `iceage pr approve` in that
+     mode refuses the PR's author and records an audit event (`local_cli`, with the OS user); other
+     local-mode writes are not audited. With `--api-url` and a token the CLI goes through the API.
    - These are the only two modes. OIDC and GitHub settings (`ICEAGE_OIDC_*`,
      `ICEAGE_GITHUB_CLIENT_ID`) are read and shown by the API, but IceAge does not verify OIDC tokens
      in v0.1. There is no TLS in the binary; put a TLS-terminating proxy in front.
@@ -320,8 +339,14 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
      backups, and prefer workload identity (IAM roles, managed identity) over static keys where the
      route supports it.
 7. **Audit log:**
-   - State-changing calls, and refused approvals and merges, append to a SHA-256 hash chain.
-     `GET /api/audit-events/verify` finds the first event that no longer matches the chain.
+   - Every state-changing API call appends an event to a SHA-256 hash chain: who (identity, role,
+     auth method), what (action, resource, catalog), the outcome (`SUCCESS`, `FAILED` or `DENIED`)
+     and the reason. Refusals are recorded too: a caller below the route's role, a self-approval, a
+     guardrail block. Request bodies are stored with secrets (webhook secrets, catalog credentials,
+     tokens) replaced by `***`. Not recorded: requests with no valid credential (401), reads, the
+     background scheduler, and local-CLI writes other than `pr approve`. The route table is in
+     [docs/SECURITY.md](docs/SECURITY.md).
+   - `GET /api/audit-events/verify` finds the first event that no longer matches the chain.
    - The chain is unkeyed and has no external anchor: someone with write access to the database can
      rewrite events and recompute every hash after them, and `verify` will still pass. For evidence
      outside IceAge, export the log regularly (`GET /api/audit-events?limit=1000`, which includes
