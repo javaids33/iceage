@@ -120,7 +120,7 @@ function SampleRowsPanel({
   branch: string;
 }) {
   return (
-    <div className="panel" data-testid="pr-sample-rows">
+    <div className="panel" data-testid="pr-sample-rows" data-tour="pr-sample-rows">
       <div className="panel-header">Sample of rows this PR produces</div>
       <div className="panel-body">
         <div className="text-sm text-muted" style={{ marginBottom: 10 }}>
@@ -315,7 +315,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
   return (
     <div className="split-explorer">
       {/* PR List */}
-      <aside className="panel" data-testid="pr-list">
+      <aside className="panel" data-testid="pr-list" data-tour="pr-list">
         <div className="panel-header">
           <span>Data pull requests</span>
           <div className="flex-row">
@@ -355,6 +355,8 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                 key={pr.id}
                 type="button"
                 data-testid={`pr-item-${pr.number}`}
+                data-tour="pr-item"
+                data-pr={pr.number}
                 onClick={() => setSelectedPrId(pr.id)}
                 style={{
                   textAlign: 'left',
@@ -395,7 +397,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
             </div>
           </div>
         ) : (
-          <div className="panel" data-testid="pr-detail">
+          <div className="panel" data-testid="pr-detail" data-tour="pr-detail" data-pr={selectedPr.number} data-status={selectedPr.status}>
             <div className="panel-header">
               <div>
                 <div className="flex-row">
@@ -423,7 +425,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                     ? ` · merged ${formatRelative(selectedPr.merged_at)}`
                     : ''}
                 </div>
-                <div className="text-sm" style={{ marginTop: 4, fontWeight: 400 }} data-testid="pr-approvals">
+                <div className="text-sm" style={{ marginTop: 4, fontWeight: 400 }} data-testid="pr-approvals" data-tour="pr-approvals">
                   {approvals.length === 0 ? (
                     <span className="text-muted">No approvals yet</span>
                   ) : (
@@ -455,6 +457,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                     type="button"
                     className="btn btn-sm"
                     data-testid="pr-approve-btn"
+                    data-tour="pr-approve"
                     disabled={actionBusy}
                     onClick={() => void runPrAction(() => api.approvePr(selectedPr.id), 'PR approved')}
                   >
@@ -464,6 +467,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                     type="button"
                     className="btn btn-primary btn-sm"
                     data-testid="pr-merge-btn"
+                    data-tour="pr-merge"
                     disabled={actionBusy}
                     onClick={() =>
                       void runPrAction(() => api.mergePr(selectedPr.id), 'Fast-forward merged to main')
@@ -475,6 +479,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                     type="button"
                     className="btn btn-danger btn-sm"
                     data-testid="pr-close-btn"
+                    data-tour="pr-close"
                     disabled={actionBusy}
                     onClick={() =>
                       void runPrAction(() => api.closePr(selectedPr.id), 'Closed and dropped branch')
@@ -492,7 +497,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
               {selectedPr.description && <div>{selectedPr.description}</div>}
 
               {stale && (
-                <div className="banner banner-warn" data-testid="pr-out-of-date">
+                <div className="banner banner-warn" data-testid="pr-out-of-date" data-tour="pr-out-of-date">
                   <div>
                     <strong>
                       <AlertTriangle size={14} style={{ verticalAlign: 'middle' }} /> main has moved since this
@@ -507,6 +512,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                     type="button"
                     className="btn btn-sm"
                     data-testid="pr-update-branch-btn"
+                    data-tour="pr-update-branch"
                     disabled={actionBusy}
                     onClick={() =>
                       void runPrAction(() => api.updatePrBranch(selectedPr.id), 'Branch updated from main')
@@ -519,7 +525,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
 
               {/* Blocking failures */}
               {verdict && blocking.length > 0 && (
-                <div className="banner banner-error" data-testid="pr-blocking">
+                <div className="banner banner-error" data-testid="pr-blocking" data-tour="pr-checks">
                   <div>
                     <strong>
                       <ShieldAlert size={14} style={{ verticalAlign: 'middle' }} /> Blocking failures
@@ -535,7 +541,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
 
               {/* Weakened checks need an independent approval */}
               {weakened.length > 0 && (
-                <div className="banner banner-warn" data-testid="pr-weakened-checks">
+                <div className="banner banner-warn" data-testid="pr-weakened-checks" data-tour="pr-checks">
                   <div>
                     <strong>
                       <AlertTriangle size={14} style={{ verticalAlign: 'middle' }} /> Checks weakened — needs an
@@ -554,7 +560,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
 
               {/* Awaiting review: an approval resolves these */}
               {awaiting.length > 0 && (
-                <div className="banner banner-info" data-testid="pr-awaiting-review">
+                <div className="banner banner-info" data-testid="pr-awaiting-review" data-tour="pr-checks">
                   <div>
                     <strong>
                       <Info size={14} style={{ verticalAlign: 'middle' }} /> Awaiting review — an approval resolves
@@ -570,7 +576,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
               )}
 
               {verdict && blocking.length === 0 && (
-                <div className="banner banner-ok">
+                <div className="banner banner-ok" data-tour="pr-checks">
                   <div>
                     <strong>
                       <ShieldCheck size={14} style={{ verticalAlign: 'middle' }} /> Guardrails: no blocking
@@ -609,7 +615,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
               )}
 
               {/* Row Diff & Targets */}
-              <div className="grid-4">
+              <div className="grid-4" data-tour="pr-row-diff">
                 <div className="stat-card">
                   <div className="stat-label">
                     {comparison?.mode === 'control_rebuild' ? 'Base rows (control)' : 'Base rows (main)'}

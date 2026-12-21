@@ -22,6 +22,18 @@ import {
 } from './historyLayout';
 import './history.css';
 
+/** Ask the tree to select an event (used by the guided tours). */
+export const HISTORY_SELECT_EVENT = 'iceage:play-history-select';
+/** The tree's selection changed; `detail` is the selected event's kind, PR and lane, or null. */
+export const HISTORY_SELECTED_EVENT = 'iceage:play-history-selected';
+export interface HistorySelectRequest {
+  kind: string;
+  pr_number?: number;
+  lane?: string;
+  /** Only the visitor's own (live) events. */
+  live?: boolean;
+}
+
 const SYSTEM: Record<string, { name: string; title: string; short: string }> = {
   scheduler: { name: 'Scheduler', title: 'IceAge scheduler (no person)', short: 'SCH' },
   spark: { name: 'Spark job', title: 'Another engine, outside IceAge', short: 'SPARK' },
@@ -190,6 +202,40 @@ export const HistoryTree: React.FC<{ onClose: () => void }> = ({ onClose }) => {
     if (idx !== null) ensureVisible(idx);
   };
 
+  // Tell the guided tours what is selected, so a step can wait for the visitor to pick an event.
+  useEffect(() => {
+    const ev = selected !== null ? events[selected] : null;
+    window.dispatchEvent(
+      new CustomEvent(HISTORY_SELECTED_EVENT, {
+        detail: ev ? { kind: ev.kind, pr_number: ev.pr_number ?? null, lane: ev.lane, live: !!ev.live } : null,
+      }),
+    );
+  }, [selected, events]);
+
+  // A tour can select an event: the first one matching kind (and PR number or lane, if given).
+  const selectRef = useRef(select);
+  selectRef.current = select;
+  useEffect(() => {
+    const onSelect = (e: Event) => {
+      const m = (e as CustomEvent<HistorySelectRequest>).detail;
+      if (!m) return;
+      const idx = events.findIndex(
+        (ev) =>
+          ev.kind === m.kind &&
+          (m.pr_number === undefined || ev.pr_number === m.pr_number) &&
+          (m.lane === undefined || ev.lane === m.lane) &&
+          (m.live === undefined || Boolean(ev.live) === m.live),
+      );
+      if (idx < 0) return;
+      setList(false);
+      setPerson(null);
+      setCursor(n - 1);
+      selectRef.current(idx);
+    };
+    window.addEventListener(HISTORY_SELECT_EVENT, onSelect);
+    return () => window.removeEventListener(HISTORY_SELECT_EVENT, onSelect);
+  }, [events, n]);
+
   const onKey = (e: React.KeyboardEvent) => {
     if (n === 0) return;
     const step = (dir: 1 | -1) => {
@@ -262,7 +308,7 @@ export const HistoryTree: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const hoverEv = hover !== null ? placed[hover] : null;
 
   return (
-    <section className="ph-root" aria-labelledby="ph-title" data-testid="play-history">
+    <section className="ph-root" aria-labelledby="ph-title" data-testid="play-history" data-tour="history-tree">
       <div className="ph-head">
         <div>
           <h2 id="ph-title">How Acme&apos;s catalog got here: {Math.round(spanDays / 7)} weeks as a tree</h2>
@@ -294,7 +340,7 @@ export const HistoryTree: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         </span>
       </p>
 
-      <div className="ph-people" role="group" aria-label="Highlight one person's part">
+      <div className="ph-people" role="group" aria-label="Highlight one person's part" data-tour="history-people">
         <button
           type="button"
           className={`ph-chip${person === null ? ' is-on' : ''}`}
@@ -324,7 +370,7 @@ export const HistoryTree: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         })}
       </div>
 
-      <div className="ph-controls">
+      <div className="ph-controls" data-tour="history-replay">
         <button type="button" className="ph-btn ph-btn-primary" onClick={replay} data-testid="play-history-replay">
           {playing ? 'Pause' : cursor >= n - 1 ? 'Replay from the start' : 'Play'}
         </button>
@@ -386,6 +432,8 @@ export const HistoryTree: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           aria-label="History tree. Left and right arrows move between events (hold Shift to skip scheduled builds); Home and End jump to the first and last."
           onKeyDown={onKey}
           data-testid="play-history-chart"
+          data-tour="history-chart"
+          data-tour-own-keys=""
         >
           <div className="ph-canvas" style={{ width: layout.width, height: layout.height }}>
             <svg width={layout.width} height={layout.height} role="img" aria-label="Branch lanes over time">
@@ -477,6 +525,11 @@ export const HistoryTree: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                   return (
                     <g
                       key={p.idx}
+                      data-tour="history-node"
+                      data-kind={p.ev.kind}
+                      data-pr={p.ev.pr_number ?? undefined}
+                      data-lane={p.ev.lane}
+                      data-live={p.ev.live ? 'true' : undefined}
                       className={`ph-node${dim(p.ev) ? ' is-dim' : ''}${isSel ? ' is-sel' : ''}${p.ev.live ? ' is-live' : ''}`}
                       onMouseEnter={() => setHover(p.idx)}
                       onMouseLeave={() => setHover((h) => (h === p.idx ? null : h))}
@@ -563,7 +616,7 @@ export const HistoryTree: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         </li>
       </ul>
 
-      <div className="ph-detail" aria-live="polite" data-testid="play-history-detail">
+      <div className="ph-detail" aria-live="polite" data-testid="play-history-detail" data-tour="history-detail">
         {!shownEv && (
           <p className="ph-muted">
             Click a point, or focus the tree and use the arrow keys, to see who did what, which code version ran, the

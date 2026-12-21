@@ -105,7 +105,10 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
         {
           kind: 'text',
           name: 'reason',
-          label: 'Reason (optional, recorded in the audit log)',
+          // The playground refuses a revert without a reason; the server keeps it optional.
+          label: __ICEAGE_PLAY__
+            ? 'Reason (required in the playground; recorded in the audit log)'
+            : 'Reason (optional, recorded in the audit log)',
           placeholder: 'e.g. bad nulls in revenue from v2.0.0',
         },
       ],
@@ -172,6 +175,7 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
               value={selectedFqn ?? ''}
               onChange={(e) => onSelectFqn(e.target.value)}
               data-testid="commits-table-select"
+              data-tour="commits-table-select"
             >
               {allFqns.length === 0 && <option value="">No tables discovered</option>}
               {allFqns.map((fqn) => (
@@ -198,7 +202,7 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
       {selectedCommit && (
         <div className="grid-2">
           {/* Commit History List */}
-          <div className="panel">
+          <div className="panel" data-tour="commit-list">
             <div className="panel-header">
               <span>Snapshots ({tableDetail?.snapshots.length ?? 0})</span>
             </div>
@@ -262,6 +266,8 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
                                 type="button"
                                 className="btn btn-sm"
                                 data-testid={`revert-btn-${s.snapshot_id}`}
+                                data-tour="revert-btn"
+                                data-snapshot={String(s.snapshot_id)}
                                 disabled={reverting}
                                 onClick={() => void handleRevert(s)}
                                 title="1-commit rollback restoring data and Puffin code"

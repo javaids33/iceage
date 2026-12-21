@@ -328,7 +328,7 @@ html {
     grid-template-columns: minmax(0, 1fr) auto auto auto;
     grid-template-areas:
       'scenario history challenges reset'
-      'who who who who';
+      'who who who tours';
     gap: 6px;
   }
 
@@ -346,6 +346,10 @@ html {
 
   .play-btn-history {
     grid-area: history;
+  }
+
+  .play-btn-tours {
+    grid-area: tours;
   }
 
   .play-btn-reset {

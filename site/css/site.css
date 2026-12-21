@@ -1209,6 +1209,10 @@ figure { margin: 0; }
 .play__intro p { color: #c2dbed; }
 .play__honest { font-size: 0.95rem; padding-left: 14px; border-left: 3px solid var(--melt); }
 .play__intro .btn { margin-top: 6px; }
+.play__tours { margin: 18px 0 6px; font-size: 0.95rem; }
+.play__tour-links { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 0.95rem; }
+.play__tour-links a { display: inline-block; padding: 4px 0; }
+.play__tour-links a::before { content: "\2192\00a0"; }
 .section--deep .btn--ice, .section--deep .btn--ice:hover { color: var(--abyss); } /* beats the light link colour of dark sections */
 .challenges { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; counter-reset: challenge; }
 .challenges a {

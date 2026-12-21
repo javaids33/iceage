@@ -282,7 +282,7 @@ export const BranchTopologyTab: React.FC<BranchTopologyTabProps> = ({
   }
 
   return (
-    <div className="stack-md" data-testid="branch-topology-tab">
+    <div className="stack-md" data-testid="branch-topology-tab" data-tour="branch-topology">
       {confirmEl}
       <div className="panel">
         <div className="panel-header">

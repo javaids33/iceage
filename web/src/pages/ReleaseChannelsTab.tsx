@@ -76,6 +76,8 @@ const ChannelCard: React.FC<{ c: ReleaseChannel; selected: boolean; onClick: () 
       className={`channel-card tier-${c.channel_tier} ${selected ? 'selected' : ''}`}
       onClick={onClick}
       data-testid={`channel-card-${c.channel_name}`}
+      data-tour="channel-card"
+      data-channel={c.channel_name}
     >
       <div className="flex-between">
         <span className="mono" style={{ fontWeight: 700 }}>
@@ -358,7 +360,7 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
         </div>
       ) : (
         <div className="split-main-side" style={{ gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.25fr)' }}>
-          <div className="stack-md">
+          <div className="stack-md" data-tour="channel-list">
             {grouped.map(([asset, list]) => (
               <div className="panel" key={asset}>
                 <div className="panel-header">
@@ -396,7 +398,7 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
               </div>
             ) : (
               <>
-                <div className="panel">
+                <div className="panel" data-tour="channel-detail" data-channel={selected.channel_name}>
                   <div className="panel-header">
                     <div className="flex-row">
                       <span className="mono">{selected.channel_name}</span>
@@ -504,6 +506,7 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                             : 'Engineer: refresh this channel from CURRENT and record a backport'
                         }
                         onClick={() => void handleBackport()}
+                        data-tour="channel-refresh"
                       >
                         <History size={12} />{' '}
                         {selected.backing_mode === 'compat_view' ? 'Refresh LTS view' : 'Backport'}
@@ -544,7 +547,7 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                   </div>
                 </div>
 
-                <div className="panel">
+                <div className="panel" data-tour="consumer-roster">
                   <div className="panel-header">
                     <span>
                       Consumers ({detail.consumers.length})
