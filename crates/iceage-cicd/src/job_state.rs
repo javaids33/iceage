@@ -64,9 +64,14 @@ pub fn load_streak(db: &StateDb, job: &str) -> Option<FailureStreak> {
     serde_json::from_value(v).ok()
 }
 
-/// The current streak if the job must still wait at `now`.
+/// The current streak if the job must still wait at `now`. A next attempt more than
+/// [`BACKOFF_CAP_SECS`] away can only come from a clock that jumped back; it is treated as
+/// expired, so a job is never parked for longer than the cap.
 pub fn in_backoff(db: &StateDb, job: &str, now: DateTime<Utc>) -> Option<FailureStreak> {
-    load_streak(db, job).filter(|s| now.timestamp_millis() < s.next_attempt_at_ms)
+    let now_ms = now.timestamp_millis();
+    load_streak(db, job).filter(|s| {
+        now_ms < s.next_attempt_at_ms && s.next_attempt_at_ms - now_ms <= BACKOFF_CAP_SECS * 1000
+    })
 }
 
 /// Record a failure. `alert` is raised only when this failure starts a streak. With
@@ -158,6 +163,18 @@ mod tests {
             message: String::new(),
             details_json: serde_json::json!({}),
         }
+    }
+
+    /// A clock that jumped back must not park a job for longer than the cap.
+    #[test]
+    fn backoff_further_away_than_the_cap_counts_as_expired() {
+        let db = StateDb::open_in_memory().unwrap();
+        let alerts = AlertEngine::new(Arc::new(StateDb::open_in_memory().unwrap()));
+        let now = Utc::now();
+        record_failure(&db, &alerts, "j", now, "boom", true, |_| alert("t"));
+        assert!(in_backoff(&db, "j", now).is_some());
+        // The clock moves back two hours: next attempt is now 2 h + 1 min away.
+        assert!(in_backoff(&db, "j", now - Duration::hours(2)).is_none());
     }
 
     #[test]

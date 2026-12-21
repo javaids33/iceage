@@ -291,9 +291,13 @@ pub struct RevertArgs {
     /// Do not set table-code.hold=true after revert
     #[arg(long)]
     pub no_hold: bool,
-    /// Print which snapshot a revert without --snapshot would restore, and why; change nothing
+    /// Print which snapshot the revert would restore, why, and which commits it would drop;
+    /// change nothing
     #[arg(long)]
     pub dry_run: bool,
+    /// Revert without --snapshot even if it drops commits that IceAge did not write
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -584,6 +588,10 @@ pub enum ChannelCommands {
         sunset_policy: String,
         #[arg(long)]
         create_compat_view: bool,
+        /// Backport to this LTS channel automatically after merges to its CURRENT table.
+        /// Experimental: only acted on by a server started with ICEAGE_AUTO_BACKPORT=1.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        auto_backport: bool,
     },
     /// Show detailed channel status, consumers, and backport history
     Show { id: String },

@@ -434,7 +434,11 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                         )}
                       </dd>
                       <dt>auto-backport</dt>
-                      <dd>{selected.auto_backport ? 'on' : 'off'}</dd>
+                      <dd>
+                        {selected.auto_backport
+                          ? 'on (experimental: runs only if the server has ICEAGE_AUTO_BACKPORT=1)'
+                          : 'off'}
+                      </dd>
                     </dl>
 
                     <div className="flex-row" style={{ flexWrap: 'wrap', gap: 6, marginTop: 6 }}>

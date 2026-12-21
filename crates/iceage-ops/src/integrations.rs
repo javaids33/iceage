@@ -576,8 +576,12 @@ async fn write_integration_batches(
         // meanwhile, re-read main and recompute instead of replacing their commit.
         let mut attempt = 0usize;
         loop {
-            let Ok(existing) = rest.load_table_fqn(target_table).await else {
-                break;
+            // Only a missing table means "nothing to append to". Any other read error must stop
+            // the sync: falling through would overwrite main with just the new rows.
+            let existing = match rest.load_table_fqn(target_table).await {
+                Ok(t) => t,
+                Err(IceAgeError::NotFound(_)) => break,
+                Err(e) => return Err(e),
             };
             let Some(base) = existing.metadata.current_snapshot().map(|s| s.snapshot_id) else {
                 break;
@@ -619,6 +623,9 @@ async fn write_integration_batches(
         }
     }
 
+    // Overwrite (or an append to an empty table): the rows are the new content of main. The
+    // commit asserts main is where it was when the batches were aligned, so a commit that lands
+    // in between is not replaced; the sync fails with a conflict and runs again later.
     write_arrow_snapshot(rest, router, target_table, None, batches, snap_props).await
 }
 
@@ -714,20 +721,24 @@ async fn trigger_downstream_pipeline(
                     ctx.alerts,
                     &job_state::main_moved_job(ctx.catalog_id, &primary),
                 );
-                for r in ChannelEngine::new(ctx.db.clone())
-                    .auto_backport_after_merge(
-                        ctx.rest,
-                        ctx.router,
-                        ctx.sail,
-                        ctx.alerts,
-                        ctx.catalog_id,
-                        &targets,
-                        "integration",
-                    )
-                    .await
-                {
-                    if let Err(e) = r {
-                        out.errors.push(format!("auto-backport {e}"));
+                // Experimental, off unless ICEAGE_AUTO_BACKPORT=1.
+                if iceage_cicd::channels::auto_backport_enabled() {
+                    for r in ChannelEngine::new(ctx.db.clone())
+                        .auto_backport_after_merge(
+                            ctx.rest,
+                            ctx.router,
+                            ctx.sail,
+                            ctx.alerts,
+                            ctx.catalog_id,
+                            &targets,
+                            "integration",
+                            "scheduler",
+                        )
+                        .await
+                    {
+                        if let Err(e) = r {
+                            out.errors.push(format!("auto-backport {e}"));
+                        }
                     }
                 }
             }
@@ -876,7 +887,14 @@ async fn rebuild_dependent(
     }
     for t in targets {
         let expected_base = base_snapshots.get(t).copied();
-        bridge.fast_forward_branch(t, branch, expected_base).await?;
+        match head_snapshots.get(t) {
+            Some(head) => {
+                bridge
+                    .fast_forward_reviewed(t, branch, expected_base, *head)
+                    .await?
+            }
+            None => bridge.fast_forward_branch(t, branch, expected_base).await?,
+        }
     }
 
     if !manifest.after.is_empty() {

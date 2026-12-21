@@ -825,6 +825,36 @@ impl IcebergRestClient {
         branch: &str,
         expected_main_snapshot: Option<i64>,
     ) -> Result<CommitTableResponse> {
+        self.fast_forward_inner(fqn, branch, expected_main_snapshot.map(Some), None)
+            .await
+    }
+
+    /// Fast-forward `main` to a branch that was built and checked (a PR, a scheduled or
+    /// downstream build). Both refs are asserted in the same commit:
+    /// - `main` must be at `expected_main` (`None`: `main` must not exist yet);
+    /// - `branch` must still be at `reviewed_head`, so a write to the branch after it was
+    ///   checked (by any engine) is never merged unreviewed.
+    ///
+    /// Either mismatch is an [`IceAgeError::Conflict`] and nothing moves.
+    pub async fn fast_forward_reviewed(
+        &self,
+        fqn: &str,
+        branch: &str,
+        expected_main: Option<i64>,
+        reviewed_head: i64,
+    ) -> Result<CommitTableResponse> {
+        self.fast_forward_inner(fqn, branch, Some(expected_main), Some(reviewed_head))
+            .await
+    }
+
+    /// `expect_main`: `None` asserts nothing about `main`; `Some(None)` asserts it is absent.
+    async fn fast_forward_inner(
+        &self,
+        fqn: &str,
+        branch: &str,
+        expect_main: Option<Option<i64>>,
+        reviewed_head: Option<i64>,
+    ) -> Result<CommitTableResponse> {
         validate_identifier(branch, false)?;
         let (ns, table) = TableIdent::parse(fqn)?;
         let loaded = self.load_table(&ns, &table).await?;
@@ -834,12 +864,26 @@ impl IcebergRestClient {
             .get(branch)
             .map(|r| r.snapshot_id)
             .ok_or_else(|| IceAgeError::NotFound(format!("branch {branch:?} on {fqn}")))?;
+        if let Some(head) = reviewed_head {
+            if branch_snap != head {
+                return Err(IceAgeError::Conflict(format!(
+                    "branch {branch} on {fqn} moved after it was checked (checked {head}, now {branch_snap}); not merged"
+                )));
+            }
+        }
         let mut reqs = Vec::new();
-        if let Some(expected) = expected_main_snapshot {
+        if let Some(expected) = expect_main {
             reqs.push(serde_json::json!({
                 "type": "assert-ref-snapshot-id",
                 "ref": "main",
                 "snapshot-id": expected,
+            }));
+        }
+        if let Some(head) = reviewed_head {
+            reqs.push(serde_json::json!({
+                "type": "assert-ref-snapshot-id",
+                "ref": branch,
+                "snapshot-id": head,
             }));
         }
         let mut updates = vec![serde_json::json!({
@@ -1366,19 +1410,42 @@ fn rollback_refused(fqn: &str, expected: i64, current: Option<i64>) -> IceAgeErr
 /// Start of the message of a rollback refused because `main` moved.
 pub const ROLLBACK_REFUSED_MARKER: &str = "rollback refused";
 
-/// True for errors that mean "another writer committed first": a REST `409 CommitFailed`, or the
-/// `400` some catalogs (the Iceberg reference implementation among them) return when two writers
-/// computed the same sequence number. Both are safe to retry after re-reading the table.
+/// True when a commit was refused because another writer committed first, decided from the HTTP
+/// status and the Iceberg error type:
+/// - HTTP 409 (`CommitFailedException`, e.g. a failed `assert-ref-snapshot-id`), which
+///   `send_json` turns into [`IceAgeError::Conflict`];
+/// - HTTP 400 `ValidationException` for a stale sequence number (see
+///   [`is_sequence_number_collision`]).
+///
+/// A 5xx (`CommitStateUnknownException`, gateway errors) is never a conflict: the commit may have
+/// landed, so it must not be retried blindly. Callers still decide whether a conflict may be
+/// retried: [`commit_arrow_snapshot`] retries only when its ref has not moved.
 pub fn is_commit_conflict(err: &IceAgeError) -> bool {
     match err {
         IceAgeError::Conflict(_) => true,
-        IceAgeError::Iceberg(msg) => {
-            msg.contains("older than last sequence number")
-                || msg.contains("CommitFailedException")
-                || msg.contains("Requirement failed")
-        }
+        IceAgeError::Iceberg(msg) => is_sequence_number_collision(msg),
         _ => false,
     }
+}
+
+/// The 400 the Iceberg reference catalog returns when another commit (on any ref of the table)
+/// raised the last sequence number after this writer read the table: `ValidationException`
+/// "Cannot add snapshot with sequence number N older than last sequence number M". Iceberg gives
+/// it no dedicated type or code, so status and type are checked first and the message only on
+/// its fixed prefix.
+fn is_sequence_number_collision(msg: &str) -> bool {
+    let Some(body) = msg.strip_prefix("Iceberg REST HTTP 400: ") else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let err = &body["error"];
+    err["code"].as_u64() == Some(400)
+        && err["type"].as_str() == Some("ValidationException")
+        && err["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Cannot add snapshot with sequence number"))
 }
 
 /// Retries after a commit conflict: at most this many extra attempts.
@@ -1535,11 +1602,9 @@ pub async fn scan_table(
 /// What a snapshot write expects of the ref it moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefExpectation {
-    /// The rows written are the whole new content of the ref, so after another writer moves it
-    /// the write is simply re-applied on top (last writer wins, as before).
+    /// The ref as this call first reads it (when the batches are aligned to the table).
     Latest,
-    /// The rows were computed from this ref position (`None`: the ref did not exist). If the ref
-    /// moved, the write fails with [`IceAgeError::Conflict`] so the caller can recompute.
+    /// The rows were computed from this ref position (`None`: the ref did not exist).
     Exactly(Option<i64>),
 }
 
@@ -1547,10 +1612,12 @@ pub enum RefExpectation {
 /// via `StorageRouter` and commit an `OVERWRITE` snapshot onto `branch` (or `"main"`) via Iceberg REST.
 /// Enables full branch/PR/write parity on non-Sail catalogs like `site-b`.
 ///
-/// The commit asserts the ref's current snapshot. When another writer commits first (a REST 409,
-/// or the "sequence number … older than last sequence number" refusal), the table is re-read and
-/// the snapshot re-applied with a fresh sequence number and parent, at most
-/// [`COMMIT_CONFLICT_RETRIES`] times with jitter.
+/// The commit asserts that the ref is still where the write started (see [`RefExpectation`]):
+/// - if another writer moved the ref, the write fails with [`IceAgeError::Conflict`] and nothing
+///   is committed, so a newer commit (from IceAge or any other engine) is never overwritten;
+/// - if the ref did not move but another ref of the table committed first (only the table's
+///   sequence number changed), the snapshot is re-applied with a fresh sequence number, at most
+///   [`COMMIT_CONFLICT_RETRIES`] times with jitter.
 pub async fn write_arrow_snapshot(
     rest: &IcebergRestClient,
     router: &StorageRouter,
@@ -1682,6 +1749,13 @@ pub async fn commit_arrow_snapshot(
     summary_props.insert("total-data-files".into(), added_files.to_string());
     let (ns, table) = TableIdent::parse(fqn)?;
 
+    // Where the ref must still be for this write to land. Retrying is only safe while it holds:
+    // re-applying on top of a moved ref would replace someone else's commit with these rows.
+    let base = match expect {
+        RefExpectation::Exactly(expected) => expected,
+        RefExpectation::Latest => meta.refs.get(branch_name).map(|r| r.snapshot_id),
+    };
+
     let mut attempt = 0usize;
     loop {
         if attempt > 0 {
@@ -1695,18 +1769,15 @@ pub async fn commit_arrow_snapshot(
             }
         }
         let ref_snapshot = meta.refs.get(branch_name).map(|r| r.snapshot_id);
-        if let RefExpectation::Exactly(expected) = expect {
-            if ref_snapshot != expected {
-                return Err(IceAgeError::Conflict(format!(
-                    "{branch_name} on {fqn} moved while writing (expected {}, now {})",
-                    expected
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "absent".into()),
-                    ref_snapshot
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "absent".into()),
-                )));
-            }
+        if ref_snapshot != base {
+            return Err(IceAgeError::Conflict(format!(
+                "{branch_name} on {fqn} moved while writing (expected {}, now {}); nothing was committed",
+                base.map(|e| e.to_string())
+                    .unwrap_or_else(|| "absent".into()),
+                ref_snapshot
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "absent".into()),
+            )));
         }
         let parent_snapshot_id = ref_snapshot
             .or(meta.current_snapshot_id)
@@ -1749,17 +1820,12 @@ pub async fn commit_arrow_snapshot(
         snap_obj.insert("summary".into(), serde_json::json!(summary_props));
         snap_obj.insert("schema-id".into(), serde_json::json!(schema_id));
 
-        // Assert the ref has not moved since `meta` was read. A ref that does not exist yet (a
-        // fresh build branch) carries no requirement; the sequence-number check covers it.
-        let requirements = ref_snapshot
-            .map(|sid| {
-                vec![serde_json::json!({
-                    "type": "assert-ref-snapshot-id",
-                    "ref": branch_name,
-                    "snapshot-id": sid,
-                })]
-            })
-            .unwrap_or_default();
+        // Assert the ref is still at `base`; `null` means "the ref must not exist yet".
+        let requirements = vec![serde_json::json!({
+            "type": "assert-ref-snapshot-id",
+            "ref": branch_name,
+            "snapshot-id": base,
+        })];
 
         let res = rest
             .commit_table(
@@ -1784,13 +1850,15 @@ pub async fn commit_arrow_snapshot(
             .await;
         match res {
             Ok(_) => break,
+            // Re-read and go round again; the check at the top of the loop returns Conflict if
+            // the ref itself moved, so only sequence-number collisions are actually re-applied.
             Err(e) if is_commit_conflict(&e) && attempt < COMMIT_CONFLICT_RETRIES => {
                 attempt += 1;
                 tracing::warn!(
                     table = fqn,
                     branch = branch_name,
                     attempt,
-                    "commit conflict, re-reading the table and retrying: {e}"
+                    "commit refused, re-reading the table: {e}"
                 );
             }
             Err(e) => return Err(e),
@@ -2393,6 +2461,35 @@ mod tests {
             .unwrap();
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert!(rows > 0, "expected rows from story.anomalies");
+    }
+
+    /// Retry decisions come from the status and error type; a 5xx is never retried.
+    #[test]
+    fn commit_conflicts_are_classified_by_status_and_type() {
+        let http = |code: u16, ty: &str, msg: &str| {
+            IceAgeError::Iceberg(format!(
+                "Iceberg REST HTTP {code}: {}",
+                serde_json::json!({"error": {"message": msg, "type": ty, "code": code}})
+            ))
+        };
+        let seq = "Cannot add snapshot with sequence number 4 older than last sequence number 4";
+        assert!(is_commit_conflict(&IceAgeError::Conflict("409".into())));
+        assert!(is_commit_conflict(&http(400, "ValidationException", seq)));
+        // Same words in a server error or another 400: not a conflict.
+        assert!(!is_commit_conflict(&http(
+            500,
+            "CommitStateUnknownException",
+            "Requirement failed: CommitFailedException older than last sequence number"
+        )));
+        assert!(!is_commit_conflict(&http(503, "ServiceUnavailable", seq)));
+        assert!(!is_commit_conflict(&http(
+            400,
+            "ValidationException",
+            "Invalid schema: older than last sequence number"
+        )));
+        assert!(!is_commit_conflict(&IceAgeError::Iceberg(
+            "REST request failed: Requirement failed".into()
+        )));
     }
 }
 

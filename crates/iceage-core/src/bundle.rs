@@ -223,16 +223,13 @@ impl Manifest {
         }])
     }
 
-    /// Inputs that name one of this bundle's own targets (alias, table).
+    /// Inputs that name one of this bundle's own targets (alias, table). Names are compared
+    /// exactly: Iceberg REST catalogs may treat `ns.Orders` and `ns.orders` as two tables.
     pub fn self_inputs(&self) -> Vec<(String, String)> {
         let targets = self.targets();
         self.inputs
             .iter()
-            .filter(|(_, table)| {
-                targets
-                    .iter()
-                    .any(|t| t.trim().eq_ignore_ascii_case(table.trim()))
-            })
+            .filter(|(_, table)| targets.iter().any(|t| t.trim() == table.trim()))
             .map(|(a, t)| (a.clone(), t.clone()))
             .collect()
     }
@@ -568,12 +565,19 @@ mod tests {
         let mut files = BTreeMap::new();
         files.insert(
             "manifest.json".to_string(),
-            br#"{"name":"t","version":"1.0.0","kind":"sql","target":"ns.t","entrypoint":"transform.sql","inputs":{"a":"ns.src","me":"NS.T"}}"#.to_vec(),
+            br#"{"name":"t","version":"1.0.0","kind":"sql","target":"ns.t","entrypoint":"transform.sql","inputs":{"a":"ns.src","me":"ns.t"}}"#.to_vec(),
         );
         files.insert("transform.sql".to_string(), b"SELECT * FROM {{a}}".to_vec());
-        let err = Bundle::new(files).unwrap_err().to_string();
+        let err = Bundle::new(files.clone()).unwrap_err().to_string();
         assert!(err.contains("cannot read its own target"), "{err}");
         assert!(err.contains("\"me\""), "{err}");
+
+        // Names compare exactly: `NS.T` may be a different table in the catalog.
+        files.insert(
+            "manifest.json".to_string(),
+            br#"{"name":"t","version":"1.0.0","kind":"sql","target":"ns.t","entrypoint":"transform.sql","inputs":{"a":"ns.src","other":"NS.T"}}"#.to_vec(),
+        );
+        assert!(Bundle::new(files).is_ok());
 
         // Multi-output bundles: any output counts.
         let m: Manifest = serde_json::from_str(

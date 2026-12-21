@@ -164,6 +164,10 @@ pub fn build_router(state: AppState) -> Router {
             post(reproduce_table_handler),
         )
         .route(
+            "/api/catalogs/{id}/tables/{fqn}/revert-plan",
+            get(revert_plan_handler),
+        )
+        .route(
             "/api/catalogs/{id}/tables/{fqn}/revert",
             post(revert_table_handler),
         )
@@ -1654,9 +1658,19 @@ struct RevertInput {
     /// Why the revert was made; recorded in the audit log.
     #[serde(default)]
     reason: Option<String>,
-    /// Only say which snapshot a revert without `snapshot_id` would restore, and why.
+    /// Revert without `snapshot_id` even if that drops commits IceAge did not write.
     #[serde(default)]
-    dry_run: bool,
+    force: bool,
+    /// Not supported on this route: previews use `GET .../revert-plan`. Accepted only so a
+    /// request that asks for a preview is refused instead of being carried out.
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RevertPlanQuery {
+    #[serde(default, deserialize_with = "deserialize_opt_i64_flexible")]
+    snapshot_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1670,9 +1684,44 @@ struct RevertResponseDto {
     explanation: Option<String>,
     /// Set when `hold` is true: scheduled runs are paused and how to resume them.
     hold_note: Option<String>,
-    /// True when nothing was changed (`dry_run` request).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    dry_run: bool,
+}
+
+/// `GET …/revert-plan`: which snapshot a revert would restore, why, and which commits it would
+/// drop. Read-only. (A separate route rather than a flag on the POST, so a client talking to a
+/// server that lacks it gets a 404 instead of a real revert.)
+async fn revert_plan_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path((catalog_id, fqn)): Path<(String, String)>,
+    Query(q): Query<RevertPlanQuery>,
+) -> ApiResult<Json<iceage_cicd::pr::RevertPlan>> {
+    user.require(Role::Approver, "table.revert_plan")?;
+    validate_identifier(&fqn, true)?;
+    let cat = state.catalog_record(&catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let router = state.router()?;
+    let sail = state.sail_client(&cat)?;
+    let keyring = state.keyring()?;
+    let cicd_ctx = CicdContext {
+        db: state.db.clone(),
+        catalog_id: &cat.id,
+        rest: &rest,
+        router: &router,
+        sail: sail.as_ref(),
+        keyring: &keyring,
+        plugins: Some(state.plugins.clone()),
+        alerts: &state.alerts,
+        hooks: &state.hooks,
+        workflows: &state.workflows,
+        polyglot: state.polyglot.clone(),
+    };
+    let loaded = rest.load_table_fqn(&fqn).await?;
+    Ok(Json(iceage_cicd::pr::plan_revert(
+        &cicd_ctx,
+        &fqn,
+        &loaded.metadata,
+        q.snapshot_id,
+    )?))
 }
 
 async fn revert_table_handler(
@@ -1683,6 +1732,12 @@ async fn revert_table_handler(
 ) -> ApiResult<Json<RevertResponseDto>> {
     user.require(Role::Approver, "table.revert")?;
     validate_identifier(&fqn, true)?;
+    if req.dry_run == Some(true) {
+        return Err(ApiError::bad_request(
+            "dry_run is not supported here; nothing was changed. Use GET \
+             /api/catalogs/{catalog}/tables/{fqn}/revert-plan to preview a revert",
+        ));
+    }
     let cat = state.catalog_record(&catalog_id)?;
     let rest = state.rest_client(&cat);
     let router = state.router()?;
@@ -1705,27 +1760,6 @@ async fn revert_table_handler(
         polyglot: state.polyglot.clone(),
     };
 
-    if req.dry_run {
-        if req.snapshot_id.is_some() || req.run_id.is_some() {
-            return Err(IceAgeError::InvalidInput(
-                "dry_run only applies to a revert without snapshot_id or run_id".into(),
-            )
-            .into());
-        }
-        let loaded = rest.load_table_fqn(&fqn).await?;
-        let (id, why) = iceage_cicd::pr::default_revert_target(&cicd_ctx, &fqn, &loaded.metadata)?;
-        return Ok(Json(RevertResponseDto {
-            ok: true,
-            fqn,
-            reverted_to_snapshot_id: id.to_string(),
-            hold: false,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            explanation: Some(why),
-            hold_note: None,
-            dry_run: true,
-        }));
-    }
-
     let outcome = revert_table(
         &cicd_ctx,
         if req.run_id.is_some() {
@@ -1736,12 +1770,24 @@ async fn revert_table_handler(
         req.snapshot_id,
         req.run_id.as_deref(),
         hold,
+        req.force,
     )
     .await;
     let outcome = match outcome {
         Ok(o) => o,
-        Err(e @ IceAgeError::Conflict(_)) => {
-            // `main` moved after the revert was planned: nothing was rolled back.
+        Err(e) => {
+            // PARTIAL: some tables of a run were reverted before it stopped (the message lists
+            // them). REFUSED: `main` moved after planning, nothing changed. FAILED: anything
+            // else, including a refusal to drop foreign commits (nothing changed either).
+            let msg = iceage_core::security::redact_secrets(&e.to_string());
+            let outcome = if msg.starts_with(iceage_cicd::pr::REVERT_PARTIAL_MARKER) {
+                "PARTIAL"
+            } else if matches!(e, IceAgeError::Conflict(_)) {
+                "REFUSED"
+            } else {
+                "FAILED"
+            };
+            let api_err: crate::error::ApiError = e.into();
             record_audit(
                 &state,
                 &user,
@@ -1749,17 +1795,17 @@ async fn revert_table_handler(
                 "table",
                 Some(fqn.clone()),
                 Some(cat.id.clone()),
-                "REFUSED",
-                409,
+                outcome,
+                api_err.status.as_u16() as i64,
                 serde_json::json!({
                     "requested_snapshot_id": req.snapshot_id.map(|s| s.to_string()),
                     "run_id": req.run_id,
-                    "error": e.to_string(),
+                    "force": req.force,
+                    "error": msg,
                 }),
             );
-            return Err(e.into());
+            return Err(api_err);
         }
-        Err(e) => return Err(e.into()),
     };
 
     let reverted_snap = outcome
@@ -1801,7 +1847,6 @@ async fn revert_table_handler(
         hold_note: outcome
             .hold_applied
             .then(|| iceage_cicd::pr::HOLD_NOTE.to_string()),
-        dry_run: false,
     }))
 }
 
@@ -4590,14 +4635,23 @@ async fn scheduler_runs_handler(
     _user: AuthenticatedUser,
     Query(q): Query<SchedulerRunsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let runs = state.db.list_scheduled_runs(
+    use iceage_core::security::redact_secrets;
+    let mut runs = state.db.list_scheduled_runs(
         q.catalog_id.as_deref(),
         q.table.as_deref(),
         q.limit.unwrap_or(100).min(1000),
     )?;
+    // Errors can quote transform output or connection strings.
+    for r in &mut runs {
+        r.error = r.error.as_deref().map(redact_secrets);
+    }
     let streak = match (&q.catalog_id, &q.table) {
         (Some(c), Some(t)) => {
             iceage_cicd::job_state::load_streak(&state.db, &iceage_cicd::job_state::build_job(c, t))
+                .map(|mut s| {
+                    s.last_error = redact_secrets(&s.last_error);
+                    s
+                })
         }
         _ => None,
     };

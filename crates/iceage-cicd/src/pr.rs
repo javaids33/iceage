@@ -164,6 +164,26 @@ pub struct RevertOutcome {
     pub explanations: BTreeMap<String, String>,
 }
 
+/// What a revert of one table would do. Computing it changes nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertPlan {
+    pub fqn: String,
+    /// `main` now.
+    pub current_snapshot_id: Option<i64>,
+    /// The snapshot `main` would be set to.
+    pub snapshot_id: i64,
+    /// Why that snapshot.
+    pub explanation: String,
+    /// Snapshots in `main`'s history the revert would drop.
+    pub discarded_snapshots: Vec<i64>,
+    /// Of those, the ones IceAge did not write (commits by other engines or tools). A revert
+    /// that did not name its snapshot refuses to drop them unless forced.
+    pub foreign_snapshots: Vec<i64>,
+}
+
+/// Start of the error of a multi-table revert that reverted some tables and then stopped.
+pub const REVERT_PARTIAL_MARKER: &str = "revert stopped partway";
+
 /// Note shown after a revert that set the hold.
 pub const HOLD_NOTE: &str = "table-code.hold=true is set, so scheduled (cron and input-triggered) runs of this table are paused until it is cleared: POST /api/catalogs/<catalog>/tables/<table>/hold with {\"hold\": false}, or the Hold toggle on the table page";
 
@@ -1074,7 +1094,7 @@ pub async fn close_pr(
 }
 
 pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequestRecord> {
-    let mut pr = load_pr(&ctx.db, id_or_num)?;
+    let pr = load_pr(&ctx.db, id_or_num)?;
     if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
             "PR #{} cannot be merged because it is {}",
@@ -1084,14 +1104,30 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     }
 
     let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone())?;
+    let _table_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await;
+
+    // Another merge (or a rebuild) of this PR may have finished while we waited for the lock:
+    // read it again and decide on what is stored now.
+    let mut pr = load_pr(&ctx.db, &pr.id)?;
+    if !is_open_status(&pr.status) {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} cannot be merged because it is {}",
+            pr.number,
+            pr.status.to_ascii_lowercase()
+        )));
+    }
+    if serde_json::from_value::<Vec<String>>(pr.targets_json.clone())? != targets {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed its targets while waiting to merge; try again",
+            pr.number
+        )));
+    }
     let base_snapshots: BTreeMap<String, Option<i64>> =
         serde_json::from_value(pr.base_snapshots_json.clone())?;
     let head_snapshots: BTreeMap<String, i64> =
         serde_json::from_value(pr.head_snapshots_json.clone())?;
     let approvals = approver_names(&pr.approvals_json);
     let diff_summary: PrDiffSummary = serde_json::from_value(pr.diff_summary_json.clone())?;
-
-    let _table_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await;
 
     // 1. main must not have moved since the branch was built.
     let stale = stale_targets(ctx.rest, &pr).await?;
@@ -1182,8 +1218,15 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     let bridge = ctx.bridge();
     for target in &targets {
         let expected_base = base_snapshots.get(target).copied().flatten();
+        // Merge exactly the reviewed snapshot: a later write to the PR branch is refused.
+        let head = head_snapshots.get(target).copied().ok_or_else(|| {
+            IceAgeError::NotFound(format!(
+                "PR #{} has no built snapshot for {target}",
+                pr.number
+            ))
+        })?;
         bridge
-            .fast_forward_branch(target, &pr.branch_name, expected_base)
+            .fast_forward_reviewed(target, &pr.branch_name, expected_base, head)
             .await?;
     }
 
@@ -1239,21 +1282,24 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     pr.merged_at = Some(now_str);
     ctx.db.upsert_pull_request(&pr)?;
 
-    // LTS channels with auto_backport follow main.
-    for r in crate::channels::ChannelEngine::new(ctx.db.clone())
-        .auto_backport_after_merge(
-            ctx.rest,
-            ctx.router,
-            ctx.sail,
-            ctx.alerts,
-            ctx.catalog_id,
-            &targets,
-            "pr",
-        )
-        .await
-    {
-        if let Err(e) = r {
-            tracing::warn!(pr = pr.number, "auto-backport after merge failed: {e}");
+    // Experimental: LTS channels with auto_backport follow main (ICEAGE_AUTO_BACKPORT=1 only).
+    if crate::channels::auto_backport_enabled() {
+        for r in crate::channels::ChannelEngine::new(ctx.db.clone())
+            .auto_backport_after_merge(
+                ctx.rest,
+                ctx.router,
+                ctx.sail,
+                ctx.alerts,
+                ctx.catalog_id,
+                &targets,
+                "pr",
+                &format!("pr-merge:#{}", pr.number),
+            )
+            .await
+        {
+            if let Err(e) = r {
+                tracing::warn!(pr = pr.number, "auto-backport after merge: {e}");
+            }
         }
     }
     Ok(pr)
@@ -1261,13 +1307,20 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
 
 /// 1-commit revert (`rollback_to_snapshot`) restoring both data and attached Puffin code together.
 /// Supports either a single `(table_fqn, optional target_snapshot_id)` OR a multi-table `run_id` group.
+///
+/// A revert that does not name its snapshot (default target, or a run) refuses to drop commits
+/// IceAge did not write unless `force` is set. The tables are locked against this server's own
+/// scheduled builds and merges for the duration.
 pub async fn revert_table(
     ctx: &CicdContext<'_>,
     table_fqn: Option<&str>,
     target_snapshot_id: Option<i64>,
     run_id: Option<&str>,
     hold: bool,
+    force: bool,
 ) -> Result<RevertOutcome> {
+    let lock_targets: Vec<String> = table_fqn.map(|t| vec![t.to_string()]).unwrap_or_default();
+    let _single_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &lock_targets).await;
     let mut plan: BTreeMap<String, i64> = BTreeMap::new();
     // `main` of each target as it was when the plan was made: the rollback asserts it, so a
     // commit that lands while pre-rollback hooks run is not silently discarded.
@@ -1296,6 +1349,13 @@ pub async fn revert_table(
                     .unwrap_or(false);
                 if matches_run {
                     let prev = find_prior_code_snapshot(&loaded.metadata, cur.snapshot_id)?;
+                    let foreign: Vec<i64> = snapshots_dropped_by(&loaded.metadata, prev)
+                        .into_iter()
+                        .filter(|id| !is_iceage_snapshot(&loaded.metadata, *id))
+                        .collect();
+                    if !foreign.is_empty() && !force {
+                        return Err(foreign_refusal(&fqn, prev, &foreign));
+                    }
                     expected_main.insert(fqn.clone(), cur.snapshot_id);
                     explanations.insert(
                         fqn.clone(),
@@ -1321,26 +1381,23 @@ pub async fn revert_table(
         if let Some(cur) = loaded.metadata.current_snapshot() {
             expected_main.insert(fqn.to_string(), cur.snapshot_id);
         }
-        let snap_id = match target_snapshot_id {
-            Some(id) => {
-                if loaded.metadata.snapshot_by_id(id).is_none() {
-                    return Err(IceAgeError::NotFound(format!(
-                        "snapshot {id} not found on {fqn}"
-                    )));
-                }
-                explanations.insert(fqn.to_string(), format!("snapshot {id} was asked for"));
-                id
-            }
-            None => {
-                let (id, why) = default_revert_target(ctx, fqn, &loaded.metadata)?;
-                explanations.insert(fqn.to_string(), why);
-                id
-            }
-        };
+        let p = plan_revert(ctx, fqn, &loaded.metadata, target_snapshot_id)?;
+        if target_snapshot_id.is_none() && !p.foreign_snapshots.is_empty() && !force {
+            return Err(foreign_refusal(fqn, p.snapshot_id, &p.foreign_snapshots));
+        }
+        explanations.insert(fqn.to_string(), p.explanation);
+        let snap_id = p.snapshot_id;
         plan.insert(fqn.to_string(), snap_id);
     }
 
     let targets: Vec<String> = plan.keys().cloned().collect();
+    // A run revert found its tables by scanning; lock them now (a single table is already
+    // locked). The rollback still asserts each table's `main` as planned.
+    let _run_guard = if run_id.is_some() {
+        Some(crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await)
+    } else {
+        None
+    };
     let context_id = run_id
         .map(|r| format!("revert-run-{r}"))
         .unwrap_or_else(|| format!("revert-{}", targets.join(",")));
@@ -1362,14 +1419,36 @@ pub async fn revert_table(
         sail: ctx.sail,
     };
 
+    let mut done: Vec<String> = Vec::new();
     for (fqn, snap_id) in &plan {
-        bridge
-            .rollback_to_snapshot(fqn, *snap_id, expected_main.get(fqn).copied())
-            .await?;
-        if hold {
-            let mut props = BTreeMap::new();
-            props.insert(HOLD_PROPERTY.to_string(), "true".to_string());
-            ctx.rest.set_properties(fqn, props).await?;
+        let step = async {
+            bridge
+                .rollback_to_snapshot(fqn, *snap_id, expected_main.get(fqn).copied())
+                .await?;
+            if hold {
+                let mut props = BTreeMap::new();
+                props.insert(HOLD_PROPERTY.to_string(), "true".to_string());
+                ctx.rest.set_properties(fqn, props).await?;
+            }
+            Ok::<(), IceAgeError>(())
+        }
+        .await;
+        match step {
+            Ok(()) => done.push(format!("{fqn} -> {snap_id}")),
+            // Nothing changed yet: report the error as it is.
+            Err(e) if done.is_empty() => return Err(e),
+            // Some tables were already reverted: say exactly which, so callers (and the audit
+            // log) do not record "nothing changed".
+            Err(e) => {
+                let msg = format!(
+                    "{REVERT_PARTIAL_MARKER}: reverted {} (hold={hold}), then {fqn} failed and the rest were not attempted: {e}",
+                    done.join(", ")
+                );
+                return Err(match e {
+                    IceAgeError::Conflict(_) => IceAgeError::Conflict(msg),
+                    _ => IceAgeError::Execution(msg),
+                });
+            }
         }
     }
 
@@ -1415,6 +1494,92 @@ pub async fn revert_table(
 /// just before that PR merged (the base recorded with the PR, which a merge requires to equal
 /// `main`), so the revert undoes the PR and any scheduled runs of its code on top. Otherwise it
 /// is the previous IceAge-written snapshot.
+/// Whether IceAge wrote this snapshot: it carries code (summary or Puffin statistics) or an
+/// `iceage.*` summary key (integrations, backports, migrations).
+pub fn is_iceage_snapshot(metadata: &TableMetadata, snapshot_id: i64) -> bool {
+    let Some(snap) = metadata.snapshot_by_id(snapshot_id) else {
+        return false;
+    };
+    let props = &snap.summary.additional_properties;
+    props.contains_key(SUMMARY_SHA)
+        || props.keys().any(|k| k.starts_with("iceage."))
+        || metadata.statistics_for(snapshot_id).is_some()
+}
+
+/// Snapshots on `main`'s history (newest first) that are not ancestors of `target`, i.e. the
+/// commits pointing `main` at `target` would drop.
+fn snapshots_dropped_by(metadata: &TableMetadata, target: i64) -> Vec<i64> {
+    let ancestors = |from: Option<i64>| {
+        let mut out = Vec::new();
+        let mut walk = from;
+        while let Some(id) = walk {
+            if out.contains(&id) {
+                break;
+            }
+            out.push(id);
+            walk = metadata
+                .snapshot_by_id(id)
+                .and_then(|s| s.parent_snapshot_id);
+        }
+        out
+    };
+    let keep = ancestors(Some(target));
+    ancestors(metadata.current_snapshot().map(|s| s.snapshot_id))
+        .into_iter()
+        .take_while(|id| !keep.contains(id))
+        .filter(|id| metadata.snapshot_by_id(*id).is_some())
+        .collect()
+}
+
+/// Plan a revert of `fqn`: the snapshot to restore (`snapshot`, or [`default_revert_target`])
+/// and what it would drop.
+pub fn plan_revert(
+    ctx: &CicdContext<'_>,
+    fqn: &str,
+    metadata: &TableMetadata,
+    snapshot: Option<i64>,
+) -> Result<RevertPlan> {
+    let (snapshot_id, explanation) = match snapshot {
+        Some(id) => {
+            if metadata.snapshot_by_id(id).is_none() {
+                return Err(IceAgeError::NotFound(format!(
+                    "snapshot {id} not found on {fqn}"
+                )));
+            }
+            (id, format!("snapshot {id} was asked for"))
+        }
+        None => default_revert_target(ctx, fqn, metadata)?,
+    };
+    let discarded = snapshots_dropped_by(metadata, snapshot_id);
+    let foreign = discarded
+        .iter()
+        .copied()
+        .filter(|id| !is_iceage_snapshot(metadata, *id))
+        .collect();
+    Ok(RevertPlan {
+        fqn: fqn.to_string(),
+        current_snapshot_id: metadata.current_snapshot().map(|s| s.snapshot_id),
+        snapshot_id,
+        explanation,
+        discarded_snapshots: discarded,
+        foreign_snapshots: foreign,
+    })
+}
+
+/// Refusal for a revert that did not name its snapshot and would drop commits IceAge did not
+/// write.
+fn foreign_refusal(fqn: &str, target: i64, foreign: &[i64]) -> IceAgeError {
+    IceAgeError::InvalidInput(format!(
+        "reverting {fqn} to snapshot {target} would also drop {} commit(s) that IceAge did not write (snapshots {}); nothing was changed. Check them, then pass --snapshot to choose the snapshot yourself, or --force (API: \"force\": true)",
+        foreign.len(),
+        foreign
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
 pub fn default_revert_target(
     ctx: &CicdContext<'_>,
     fqn: &str,
@@ -1424,16 +1589,22 @@ pub fn default_revert_target(
         .current_snapshot()
         .ok_or_else(|| IceAgeError::NotFound(format!("table {fqn} has no current snapshot")))?
         .snapshot_id;
+    // `main`'s history, newest first. A parent missing from the metadata (expired) is kept as
+    // the last entry, so a PR whose head snapshot was expired is still recognised; `cut_at`
+    // records it so the fallback message can say the history is incomplete.
     let mut chain = Vec::new();
+    let mut cut_at = None;
     let mut walk = Some(cur);
     while let Some(id) = walk {
         if chain.contains(&id) {
             break;
         }
         chain.push(id);
-        walk = metadata
-            .snapshot_by_id(id)
-            .and_then(|s| s.parent_snapshot_id);
+        let Some(snap) = metadata.snapshot_by_id(id) else {
+            cut_at = Some(id);
+            break;
+        };
+        walk = snap.parent_snapshot_id;
     }
     let merged: Vec<PullRequestRecord> = ctx
         .db
@@ -1471,7 +1642,7 @@ pub fn default_revert_target(
                 ),
             )),
             Some(b) => Err(IceAgeError::NotFound(format!(
-                "PR #{} was merged on top of snapshot {b}, which is no longer in the table's metadata; pass --snapshot",
+                "PR #{} was merged on top of snapshot {b}, which has been expired from {fqn}'s metadata, so it cannot be restored; pass --snapshot with a snapshot that still exists",
                 pr.number
             ))),
             None => Err(IceAgeError::InvalidInput(format!(
@@ -1479,6 +1650,11 @@ pub fn default_revert_target(
                 pr.number
             ))),
         };
+    }
+    if let Some(missing) = cut_at {
+        return Err(IceAgeError::NotFound(format!(
+            "main's history on {fqn} stops at snapshot {missing}, which has been expired, and no merged IceAge PR was found before it; pass --snapshot"
+        )));
     }
     let prior = find_prior_code_snapshot(metadata, cur)?;
     Ok((
@@ -1813,8 +1989,20 @@ mod tests {
         // 3. Approve PR #1 and merge -> fast-forwards main, drops branch, check_reproduces passes
         let approved = approve_pr(&db, &pr1.pr.id, "reviewer1").unwrap();
         assert_eq!(approved.status, "READY");
-        let merged = merge_pr(&ctx, &pr1.pr.id).await.unwrap();
+        // M2: two merges of the same PR at once. One merges; the other waits for the table lock,
+        // then sees the PR is already merged instead of marking it OUT_OF_DATE.
+        let (first, second) = tokio::join!(merge_pr(&ctx, &pr1.pr.id), merge_pr(&ctx, &pr1.pr.id));
+        let (merged, lost) = match (first, second) {
+            (Ok(m), Err(e)) | (Err(e), Ok(m)) => (m, e),
+            other => panic!("exactly one merge must win: {other:?}"),
+        };
+        assert!(lost.to_string().contains("because it is merged"), "{lost}");
         assert_eq!(merged.status, "MERGED");
+        assert_eq!(
+            db.get_pull_request(&pr1.pr.id).unwrap().unwrap().status,
+            "MERGED",
+            "the losing merge must not overwrite the stored status"
+        );
         let tbl_after_merge = rest.load_table_fqn("mart.orders_out").await.unwrap();
         assert!(!tbl_after_merge
             .metadata
@@ -1839,13 +2027,18 @@ mod tests {
             ],
         )
         .unwrap();
+        let mut sched_props = p2.clone();
+        sched_props.insert(
+            SUMMARY_SHA.to_string(),
+            "sha-of-the-merged-code".to_string(),
+        );
         let sched_snap = write_arrow_snapshot(
             &rest,
             &router,
             "mart.orders_out",
             Some("main"),
-            &[sched_batch],
-            p2.clone(),
+            std::slice::from_ref(&sched_batch),
+            sched_props,
         )
         .await
         .unwrap();
@@ -1867,8 +2060,45 @@ mod tests {
         assert!(why.contains(&format!("PR #{}", merged.number)), "{why}");
         assert!(why.contains("1 commit(s) made on top"), "{why}");
 
-        // 4. 1-commit revert back to v1 with hold=true
-        let rev = revert_table(&ctx, Some("mart.orders_out"), None, None, true)
+        // M4: another engine commits on top. The default revert would drop that commit too, so
+        // it is listed and refused unless forced.
+        let foreign_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.orders_out",
+            Some("main"),
+            &[sched_batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let with_foreign = rest.load_table_fqn("mart.orders_out").await.unwrap();
+        let plan = plan_revert(&ctx, "mart.orders_out", &with_foreign.metadata, None).unwrap();
+        assert_eq!(plan.snapshot_id, base_snap);
+        assert_eq!(plan.foreign_snapshots, vec![foreign_snap]);
+        assert_eq!(
+            plan.discarded_snapshots,
+            vec![foreign_snap, sched_snap, new_main_snap]
+        );
+        let refused = revert_table(&ctx, Some("mart.orders_out"), None, None, true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&foreign_snap.to_string()), "{refused}");
+        let still = rest
+            .load_table_fqn("mart.orders_out")
+            .await
+            .unwrap()
+            .metadata;
+        assert_eq!(still.current_snapshot().unwrap().snapshot_id, foreign_snap);
+        assert!(!still.is_held(), "a refused revert changes nothing");
+        // Naming the snapshot is an explicit choice: no refusal.
+        let named = plan_revert(&ctx, "mart.orders_out", &still, Some(base_snap)).unwrap();
+        assert_eq!(named.foreign_snapshots, vec![foreign_snap]);
+
+        // 4. 1-commit revert back to v1 with hold=true (forced past the foreign commit)
+        let why = plan.explanation.clone();
+        let rev = revert_table(&ctx, Some("mart.orders_out"), None, None, true, true)
             .await
             .unwrap();
         assert_eq!(rev.reverted_targets["mart.orders_out"], base_snap);

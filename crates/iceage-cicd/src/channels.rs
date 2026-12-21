@@ -12,7 +12,8 @@ use iceage_storage::db::{
     ReleaseChannelRecord, StateDb,
 };
 use iceage_storage::iceberg::{
-    scan_table, write_arrow_snapshot, IcebergField, IcebergRestClient, IcebergSchema, TableIdent,
+    scan_table, write_arrow_snapshot_with, IcebergField, IcebergRestClient, IcebergSchema,
+    RefExpectation, TableIdent, HOLD_PROPERTY,
 };
 use iceage_storage::routes::StorageRouter;
 
@@ -69,7 +70,8 @@ pub struct CreateChannelRequest {
     pub pinned_bundle_sha256: Option<String>,
     #[serde(default)]
     pub migration_id: Option<String>,
-    #[serde(default = "default_true")]
+    /// Only acted on when the server runs with `ICEAGE_AUTO_BACKPORT=1` (experimental).
+    #[serde(default)]
     pub auto_backport: bool,
     #[serde(default)]
     pub sunset_at: Option<String>,
@@ -93,8 +95,15 @@ fn default_schema_version() -> String {
 fn default_sunset_policy() -> String {
     "WARN_ONLY".to_string()
 }
-fn default_true() -> bool {
-    true
+/// Whether this process acts on `auto_backport` at all: `ICEAGE_AUTO_BACKPORT=1`. Off by
+/// default (experimental), so upgrading never starts rewriting LTS tables on its own.
+pub fn auto_backport_enabled() -> bool {
+    auto_backport_enabled_from(std::env::var("ICEAGE_AUTO_BACKPORT").ok().as_deref())
+}
+
+/// [`auto_backport_enabled`] for a given value of `ICEAGE_AUTO_BACKPORT`.
+pub fn auto_backport_enabled_from(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -813,15 +822,41 @@ impl ChannelEngine {
                 }
                 "dual_table" => {
                     if let Ok(ref loaded) = src_loaded {
+                        // The v1 table's own schema is the LTS contract: write only its columns,
+                        // so v2 columns are never added to the v1 table.
+                        let tgt = rest.load_table_fqn(&target.target_fqn).await?;
+                        let cols: Vec<String> = tgt
+                            .metadata
+                            .current_schema()
+                            .map(|s| s.fields.iter().map(|f| f.name.clone()).collect())
+                            .filter(|c: &Vec<String>| !c.is_empty())
+                            .ok_or_else(|| {
+                                IceAgeError::InvalidInput(format!(
+                                    "LTS table {} has no columns to backport into; backport refused",
+                                    target.target_fqn
+                                ))
+                            })?;
                         let batches = scan_table(router, &loaded.metadata, None, None).await?;
                         if !batches.is_empty() {
-                            let new_snap = write_arrow_snapshot(
+                            let projected = project_columns(&batches, &cols, &source.target_fqn)?;
+                            let mut props = BTreeMap::new();
+                            if let Some(sid) = src_snap {
+                                props.insert(
+                                    "iceage.backport-source-snapshot".to_string(),
+                                    sid.to_string(),
+                                );
+                            }
+                            props.insert("iceage.channel".to_string(), target.channel_name.clone());
+                            let new_snap = write_arrow_snapshot_with(
                                 rest,
                                 router,
                                 &target.target_fqn,
                                 Some("main"),
-                                &batches,
-                                BTreeMap::new(),
+                                &projected,
+                                props,
+                                RefExpectation::Exactly(
+                                    tgt.metadata.refs.get("main").map(|r| r.snapshot_id),
+                                ),
                             )
                             .await?;
                             return Ok((src_snap, Some(new_snap)));
@@ -859,11 +894,16 @@ impl ChannelEngine {
         }
     }
 
-    /// Run `backport_to_lts` for every LTS channel with `auto_backport` whose CURRENT channel
-    /// (same catalog and logical asset) publishes one of `merged_targets`. Called after a merge to
-    /// `main` (PR, scheduled build, downstream rebuild). Each result is recorded as a
-    /// `channel_backports` row with trigger `auto:<trigger>`; a failure raises one alert per
-    /// failure streak of that channel, and the next success raises one recovery alert.
+    /// Experimental: run `backport_to_lts` for every LTS channel with `auto_backport` whose
+    /// CURRENT channel (same catalog and logical asset) publishes one of `merged_targets`.
+    /// Callers invoke it after a merge to `main` (PR, scheduled build, downstream rebuild) only
+    /// when [`auto_backport_enabled`] is true.
+    ///
+    /// A channel is skipped while its LTS or source table has `table-code.hold=true`, and while
+    /// its job (`backport:<channel id>`) is in backoff after failures. Each attempt, skip
+    /// included, appends a `channel.auto_backport` audit event by `actor`; each backport is a
+    /// `channel_backports` row with trigger `auto:<trigger>`. A failure raises one alert per
+    /// failure streak and starts backoff; the next success raises one recovery alert.
     #[allow(clippy::too_many_arguments)]
     pub async fn auto_backport_after_merge(
         &self,
@@ -874,6 +914,7 @@ impl ChannelEngine {
         catalog_id: &str,
         merged_targets: &[String],
         trigger: &str,
+        actor: &str,
     ) -> Vec<std::result::Result<ChannelBackportRecord, String>> {
         let Ok(channels) = self.db.list_release_channels(Some(catalog_id), None) else {
             return Vec::new();
@@ -895,11 +936,80 @@ impl ChannelEngine {
             }
             let job = format!("backport:{}", lts.id);
             let kind = format!("auto:{trigger}");
+            let audit = |outcome: &str, status: i64, details: serde_json::Value| {
+                if let Err(e) = self
+                    .db
+                    .append_audit_event(iceage_core::audit::NewAuditEvent {
+                        actor: actor.to_string(),
+                        actor_role: "system".to_string(),
+                        auth_method: "internal".to_string(),
+                        action: "channel.auto_backport".to_string(),
+                        resource_type: "release_channel".to_string(),
+                        resource_id: Some(lts.id.clone()),
+                        catalog_id: Some(catalog_id.to_string()),
+                        outcome: outcome.to_string(),
+                        status_code: status,
+                        details_json: details,
+                    })
+                {
+                    tracing::warn!("failed appending audit event: {e}");
+                }
+            };
+            let base_details = serde_json::json!({
+                "channel": lts.channel_name,
+                "lts_table": lts.target_fqn,
+                "source_table": current.target_fqn,
+                "trigger": kind,
+            });
+            if let Some(streak) = crate::job_state::in_backoff(&self.db, &job, Utc::now()) {
+                let msg = format!(
+                    "{}: skipped, waiting out backoff after {} failures (next attempt {})",
+                    lts.channel_name, streak.failures, streak.next_attempt_at
+                );
+                audit("SKIPPED", 429, {
+                    let mut d = base_details.clone();
+                    d["reason"] = serde_json::json!(msg);
+                    d
+                });
+                out.push(Err(msg));
+                continue;
+            }
+            let mut held = None;
+            for t in [&lts.target_fqn, &current.target_fqn] {
+                // A compat_view LTS target is a view, not a table: no hold to read.
+                if let Ok(l) = rest.load_table_fqn(t).await {
+                    if l.metadata.properties.get(HOLD_PROPERTY).map(String::as_str) == Some("true")
+                    {
+                        held = Some(t.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some(t) = held {
+                let msg = format!(
+                    "{}: skipped, {t} has {HOLD_PROPERTY}=true",
+                    lts.channel_name
+                );
+                audit("SKIPPED", 423, {
+                    let mut d = base_details.clone();
+                    d["reason"] = serde_json::json!(msg);
+                    d
+                });
+                out.push(Err(msg));
+                continue;
+            }
             match self
                 .backport_to_lts(rest, router, sail, &lts.id, Some(&current.id), &kind)
                 .await
             {
                 Ok(bp) => {
+                    audit("SUCCESS", 200, {
+                        let mut d = base_details.clone();
+                        d["backport_id"] = serde_json::json!(bp.id);
+                        d["target_snapshot_id"] =
+                            serde_json::json!(bp.target_snapshot_id.map(|s| s.to_string()));
+                        d
+                    });
                     crate::job_state::record_success(&self.db, alerts, &job, |streak| NewAlert {
                         severity: AlertSeverity::Info,
                         category: AlertCategory::Migration,
@@ -918,14 +1028,19 @@ impl ChannelEngine {
                     out.push(Ok(bp));
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = iceage_core::security::redact_secrets(&e.to_string());
+                    audit("FAILED", 500, {
+                        let mut d = base_details.clone();
+                        d["error"] = serde_json::json!(msg);
+                        d
+                    });
                     crate::job_state::record_failure(
                         &self.db,
                         alerts,
                         &job,
                         Utc::now(),
                         &msg,
-                        false,
+                        true,
                         |_| NewAlert {
                             severity: AlertSeverity::Warning,
                             category: AlertCategory::Migration,
@@ -1218,6 +1333,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use iceage_storage::db::MigrationRecord;
+    use iceage_storage::iceberg::write_arrow_snapshot;
     use object_store::memory::InMemory;
 
     #[tokio::test]
@@ -1682,6 +1798,7 @@ mod tests {
                 "site-b",
                 &["mart.other".into()],
                 "pr",
+                "pr-merge:#1",
             )
             .await;
         assert!(none.is_empty());
@@ -1695,6 +1812,7 @@ mod tests {
                 "site-b",
                 &[fqn.into()],
                 "scheduled",
+                "scheduler",
             )
             .await;
         assert_eq!(res.len(), 1, "{res:?}");
@@ -1712,5 +1830,143 @@ mod tests {
             .list_channel_backports(Some(&manual.channel.id))
             .unwrap()
             .is_empty());
+        let audited = db
+            .list_audit_events(10, None, Some("channel.auto_backport"), None)
+            .unwrap();
+        assert_eq!(audited.len(), 1);
+        assert_eq!(audited[0].actor, "scheduler");
+        assert_eq!(audited[0].outcome, "SUCCESS");
+
+        // A held source (or LTS) table is skipped, and the skip is audited.
+        let mut hold = BTreeMap::new();
+        hold.insert(HOLD_PROPERTY.to_string(), "true".to_string());
+        rest.set_properties(fqn, hold).await.unwrap();
+        let lts_now = rest.load_table_fqn(fqn).await.unwrap().metadata.refs["lts_v1"].snapshot_id;
+        let res = engine
+            .auto_backport_after_merge(
+                &rest,
+                &router,
+                None,
+                &alerts,
+                "site-b",
+                &[fqn.into()],
+                "scheduled",
+                "scheduler",
+            )
+            .await;
+        assert!(
+            res[0]
+                .as_ref()
+                .unwrap_err()
+                .contains("table-code.hold=true"),
+            "{res:?}"
+        );
+        let t = rest.load_table_fqn(fqn).await.unwrap().metadata;
+        assert_eq!(t.refs["lts_v1"].snapshot_id, lts_now, "held: LTS untouched");
+        let audited = db
+            .list_audit_events(10, None, Some("channel.auto_backport"), None)
+            .unwrap();
+        assert!(audited.iter().any(|e| e.outcome == "SKIPPED"));
+    }
+
+    /// H1: a dual_table backport writes only the v1 table's own columns into it.
+    #[tokio::test]
+    async fn dual_table_backport_projects_rows_to_the_v1_table_columns() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let engine = ChannelEngine::new(db.clone());
+        let (rest_url, _st) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let (v1, v2) = ("mart.rev_v1", "mart.rev_v2");
+        let v1_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            v1,
+            Some("main"),
+            &[revenue_batch(&["d1"], false)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            v2,
+            Some("main"),
+            &[revenue_batch(&["d1", "d2"], true)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let channel = |name: &str, tier: &str, target: &str, mode: &str| CreateChannelRequest {
+            catalog_id: "site-b".into(),
+            logical_asset: "mart.rev".into(),
+            channel_name: name.into(),
+            channel_tier: tier.into(),
+            backing_mode: mode.into(),
+            target_fqn: target.into(),
+            source_table: Some(target.into()),
+            iceberg_ref: None,
+            schema_version: "1.0.0".into(),
+            pinned_bundle_sha256: None,
+            migration_id: None,
+            auto_backport: false,
+            sunset_at: None,
+            sunset_policy: "WARN_ONLY".into(),
+            compat_columns: vec![],
+            create_compat_view: false,
+        };
+        let lts = engine
+            .create_channel(&rest, None, channel("v1-lts", "LTS", v1, "dual_table"))
+            .await
+            .unwrap();
+        engine
+            .create_channel(&rest, None, channel("v2", "CURRENT", v2, "dual_table"))
+            .await
+            .unwrap();
+        let bp = engine
+            .backport_to_lts(&rest, &router, None, &lts.channel.id, None, "manual")
+            .await
+            .unwrap();
+        assert_eq!(bp.status, "SUCCEEDED");
+        let meta = rest.load_table_fqn(v1).await.unwrap().metadata;
+        let cols: Vec<&str> = meta
+            .current_schema()
+            .unwrap()
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            cols,
+            ["day", "orders", "revenue"],
+            "no v2 column added to v1"
+        );
+        assert_ne!(meta.refs["main"].snapshot_id, v1_snap);
+        let rows: usize = scan_table(&router, &meta, None, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 2);
+    }
+
+    /// H1: auto-backport is opt-in per process.
+    #[test]
+    fn auto_backport_is_off_unless_the_env_switch_is_1() {
+        assert!(!auto_backport_enabled_from(None));
+        assert!(!auto_backport_enabled_from(Some("")));
+        assert!(!auto_backport_enabled_from(Some("true")));
+        assert!(!auto_backport_enabled_from(Some("0")));
+        assert!(auto_backport_enabled_from(Some("1")));
+        // The API default for new channels is off too.
+        let req: CreateChannelRequest = serde_json::from_value(serde_json::json!({
+            "catalog_id": "c", "logical_asset": "a.b", "channel_name": "n",
+            "channel_tier": "LTS", "backing_mode": "iceberg_branch", "target_fqn": "a.b"
+        }))
+        .unwrap();
+        assert!(!req.auto_backport);
     }
 }

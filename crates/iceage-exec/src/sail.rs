@@ -1163,6 +1163,21 @@ impl<'a> CatalogBridge<'a> {
         Ok(())
     }
 
+    /// See [`IcebergRestClient::fast_forward_reviewed`]: merge `branch` only if it is still at
+    /// `reviewed_head` and `main` is still at `expected_main`.
+    pub async fn fast_forward_reviewed(
+        &self,
+        fqn: &str,
+        branch: &str,
+        expected_main: Option<i64>,
+        reviewed_head: i64,
+    ) -> Result<()> {
+        self.rest
+            .fast_forward_reviewed(fqn, branch, expected_main, reviewed_head)
+            .await?;
+        Ok(())
+    }
+
     pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<()> {
         if let Some(sail) = self.sail {
             sail.drop_branch(fqn, branch).await

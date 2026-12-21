@@ -1086,7 +1086,7 @@ pub(crate) mod test_helpers {
                                     serde_json::json!({"error": {"message": format!(
                                         "Cannot add snapshot with sequence number {} older than last sequence number {}",
                                         snap.sequence_number, meta.last_sequence_number
-                                    ), "type": "BadRequestException", "code": 400}}),
+                                    ), "type": "ValidationException", "code": 400}}),
                                 );
                             }
                             meta.last_sequence_number =
@@ -1765,6 +1765,52 @@ mod tests {
         assert_eq!(meta.current_snapshot().unwrap().snapshot_id, snaps[0]);
     }
 
+    /// A merge fast-forwards exactly the reviewed snapshot: a later write to the branch, or a
+    /// main that is no longer where the merge expects it (including "absent"), is refused.
+    #[tokio::test]
+    async fn reviewed_fast_forward_refuses_a_branch_written_after_review() {
+        let (rest_url, _state) = test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let w = |b: &'static str, v: f64| {
+            let (rest, router) = (rest.clone(), router.clone());
+            async move {
+                write_arrow_snapshot(
+                    &rest,
+                    &router,
+                    "mart.t",
+                    Some(b),
+                    &[rev_batch(v)],
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let main = w("main", 1.0).await;
+        let reviewed = w("pr_1", 2.0).await;
+        let unreviewed = w("pr_1", 3.0).await;
+        let err = rest
+            .fast_forward_reviewed("mart.t", "pr_1", Some(main), reviewed)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
+        // "main must not exist yet" is asserted too.
+        let err = rest
+            .fast_forward_reviewed("mart.t", "pr_1", None, unreviewed)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
+        let meta = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        assert_eq!(meta.refs["main"].snapshot_id, main);
+        rest.fast_forward_reviewed("mart.t", "pr_1", Some(main), unreviewed)
+            .await
+            .unwrap();
+        let meta = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        assert_eq!(meta.refs["main"].snapshot_id, unreviewed);
+    }
+
     /// B8: two writers that read the same metadata pick the same sequence number; the loser
     /// re-reads and re-applies instead of failing.
     #[tokio::test]
@@ -1821,6 +1867,41 @@ mod tests {
         assert!(
             seq(mine) > seq(other),
             "re-applied with a fresh sequence number"
+        );
+
+        // H3: a writer whose ref was moved by someone else (another engine committing to main)
+        // must not re-apply its rows on top of that commit, even with `Latest`.
+        let (stale, aligned) = rest
+            .align_arrow_to_table("mart.t", &[rev_batch(6.0)])
+            .await
+            .unwrap();
+        let foreign = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("main"),
+            &[rev_batch(7.0)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let err = commit_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("main"),
+            &aligned,
+            BTreeMap::new(),
+            RefExpectation::Latest,
+            stale.metadata,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
+        let meta = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        assert_eq!(
+            meta.refs["main"].snapshot_id, foreign,
+            "foreign commit kept"
         );
 
         // A write computed from a ref position that has since moved is not re-applied blindly.

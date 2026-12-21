@@ -12,7 +12,7 @@ use iceage_exec::runner::{
     execute_bundle_on_branch, pin_external_inputs, read_pins_prop, BuildBranchOptions, ExecContext,
 };
 use iceage_exec::sail::CatalogBridge;
-use iceage_storage::iceberg::find_code;
+use iceage_storage::iceberg::{find_code, IcebergRestClient};
 
 use iceage_storage::db::{ScheduledRunRecord, StateDb};
 
@@ -57,6 +57,10 @@ pub struct SchedulerTickReport {
     /// discarded (status `SKIPPED_MAIN_MOVED`); retried on the next eligible tick.
     #[serde(default)]
     pub skipped_main_moved: Vec<String>,
+    /// Due at scan time, but by the time the table lock was taken a target had been put on hold
+    /// or its `main` had moved (for example a revert): not built this tick.
+    #[serde(default)]
+    pub skipped_changed: Vec<String>,
 }
 
 /// Run status recorded in `scheduled_runs`.
@@ -65,6 +69,11 @@ pub const RUN_UNCHANGED: &str = "UNCHANGED";
 pub const RUN_FAILED: &str = "FAILED";
 pub const RUN_ROLLED_BACK: &str = "ROLLED_BACK";
 pub const RUN_SKIPPED_MAIN_MOVED: &str = "SKIPPED_MAIN_MOVED";
+/// Some targets of a multi-table bundle were fast-forwarded and others refused because their
+/// `main` moved; the run's error lists each target's outcome.
+pub const RUN_PARTIAL_MAIN_MOVED: &str = "PARTIAL_MAIN_MOVED";
+/// Consecutive main-moved discards after which the bundle backs off like a failing build.
+pub const MAIN_MOVED_BACKOFF_AFTER: u32 = 3;
 
 /// `kv_state` key the scheduler writes when a scheduled run found nothing to commit
 /// (`main_snapshot`, `checked_at_ms`, `pins`). Health reads it to judge freshness.
@@ -111,7 +120,14 @@ pub async fn tick_schedules(
     };
 
     let mut seen_shas: BTreeSet<String> = BTreeSet::new();
-    let mut due_bundles: Vec<(Vec<u8>, BTreeMap<String, String>, String)> = Vec::new();
+    // (bundle, signed properties, reason, `main` of each target as seen while scanning)
+    #[allow(clippy::type_complexity)]
+    let mut due_bundles: Vec<(
+        Vec<u8>,
+        BTreeMap<String, String>,
+        String,
+        BTreeMap<String, Option<i64>>,
+    )> = Vec::new();
     let mut backoff_seen: BTreeSet<String> = BTreeSet::new();
 
     for ns in namespaces {
@@ -156,12 +172,19 @@ pub async fn tick_schedules(
             // Respect hold on ANY target of a multi-table bundle
             let targets = manifest.targets();
             let mut any_held = false;
+            let mut scan_mains = BTreeMap::new();
             for t in &targets {
                 if let Ok(tl) = ctx.rest.load_table_fqn(t).await {
                     if tl.metadata.is_held() {
                         any_held = true;
                         report.skipped_held.push(t.clone());
                     }
+                    scan_mains.insert(
+                        t.clone(),
+                        tl.metadata.current_snapshot().map(|s| s.snapshot_id),
+                    );
+                } else {
+                    scan_mains.insert(t.clone(), None);
                 }
             }
             if any_held {
@@ -238,11 +261,20 @@ pub async fn tick_schedules(
                 // After failures, wait out the backoff (a forced run does not).
                 let primary = targets.first().cloned().unwrap_or_else(|| fqn.clone());
                 if !force {
+                    // Build failures back off; so does a bundle whose result was discarded
+                    // three times in a row because main kept moving.
                     if let Some(streak) = job_state::in_backoff(
                         &ctx.db,
                         &job_state::build_job(ctx.catalog_id, &primary),
                         cur_time,
-                    ) {
+                    )
+                    .or_else(|| {
+                        job_state::in_backoff(
+                            &ctx.db,
+                            &job_state::main_moved_job(ctx.catalog_id, &primary),
+                            cur_time,
+                        )
+                    }) {
                         if backoff_seen.insert(primary.clone()) {
                             report.skipped_backoff.push(format!(
                                 "{primary} ({} failures, next attempt {})",
@@ -259,12 +291,12 @@ pub async fn tick_schedules(
                         signed_only.insert(k.to_string(), v.clone());
                     }
                 }
-                due_bundles.push((code.payload, signed_only, r));
+                due_bundles.push((code.payload, signed_only, r, scan_mains));
             }
         }
     }
 
-    for (payload, signed_props, reason) in due_bundles {
+    for (payload, signed_props, reason, scan_mains) in due_bundles {
         let branch = format!("sched_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let bundle = match iceage_core::bundle::Bundle::unpack(&payload) {
             Ok(b) => b,
@@ -307,24 +339,22 @@ pub async fn tick_schedules(
             );
         };
 
-        // Capture base snapshots for fast-forward and potential auto-rollback
-        let mut base_snapshots = BTreeMap::new();
-        let mut base_rows = BTreeMap::new();
-        for t in &targets {
-            if let Ok(tl) = ctx.rest.load_table_fqn(t).await {
-                if let Some(snap) = tl.metadata.current_snapshot() {
-                    base_snapshots.insert(t.clone(), snap.snapshot_id);
-                    if let Some(cnt) = snap
-                        .summary
-                        .additional_properties
-                        .get("total-records")
-                        .and_then(|v| v.parse::<i64>().ok())
-                    {
-                        base_rows.insert(t.clone(), cnt);
+        // Capture base snapshots for fast-forward and potential auto-rollback, re-checking each
+        // target now that the lock is held (see `recheck_after_lock`).
+        let (base_snapshots, base_rows) =
+            match recheck_after_lock(ctx.rest, &targets, &scan_mains).await {
+                Ok(b) => b,
+                Err(why) => {
+                    tracing::info!(targets = ?targets, "not building this tick: {why}");
+                    if why.ends_with(HELD_SUFFIX) {
+                        report.skipped_held.extend(targets.iter().cloned());
                     }
+                    report
+                        .skipped_changed
+                        .push(format!("{}: {why}", targets.join(",")));
+                    continue;
                 }
-            }
-        }
+            };
 
         let bridge = CatalogBridge {
             catalog_id: ctx.catalog_id,
@@ -466,10 +496,20 @@ pub async fn tick_schedules(
 
         let mut main_moved = Vec::new();
         let mut ff_errors = Vec::new();
+        let mut merged = Vec::new();
         for t in &targets {
             let expected_base = base_snapshots.get(t).copied();
-            match bridge.fast_forward_branch(t, &branch, expected_base).await {
-                Ok(()) => {}
+            let res = match head_snapshots.get(t) {
+                // Merge exactly the snapshot that was built and checked, nothing written later.
+                Some(head) => {
+                    bridge
+                        .fast_forward_reviewed(t, &branch, expected_base, *head)
+                        .await
+                }
+                None => bridge.fast_forward_branch(t, &branch, expected_base).await,
+            };
+            match res {
+                Ok(()) => merged.push(t.clone()),
                 Err(IceAgeError::Conflict(e)) => main_moved.push(format!("{t}: {e}")),
                 Err(e) => ff_errors.push(format!("{t}: fast-forward failed: {e}")),
             }
@@ -478,11 +518,25 @@ pub async fn tick_schedules(
         if !main_moved.is_empty() {
             // Not a fault of the job: someone else committed to `main` while it ran (for
             // example a PR merge). The catalog refused the stale result, which is right; say so
-            // once and try again on the next eligible tick, without backoff.
-            let msg = format!(
-                "scheduled result discarded because main moved while it ran: {}",
-                main_moved.join("; ")
-            );
+            // once and try again on the next eligible tick. After MAIN_MOVED_BACKOFF_AFTER such
+            // discards in a row the bundle backs off, so a table that another writer updates
+            // constantly does not rebuild every tick for nothing.
+            let msg = if merged.is_empty() {
+                format!(
+                    "scheduled result discarded because main moved while it ran: {}",
+                    main_moved.join("; ")
+                )
+            } else {
+                format!(
+                    "partly merged: {} fast-forwarded; discarded because main moved: {}",
+                    merged.join(", "),
+                    main_moved.join("; ")
+                )
+            };
+            let streak = job_state::load_streak(&ctx.db, &moved_job)
+                .map(|s| s.failures)
+                .unwrap_or(0)
+                + 1;
             tracing::warn!(catalog = %ctx.catalog_id, targets = ?targets, "{msg}");
             job_state::record_failure(
                 &ctx.db,
@@ -490,14 +544,19 @@ pub async fn tick_schedules(
                 &moved_job,
                 Utc::now(),
                 &msg,
-                false,
+                streak >= MAIN_MOVED_BACKOFF_AFTER,
                 |_| NewAlert {
                     severity: AlertSeverity::Warning,
                     category: AlertCategory::Freshness,
                     catalog_id: Some(ctx.catalog_id.to_string()),
                     asset_fqn: Some(primary.clone()),
                     title: format!(
-                        "Scheduled result discarded on {}: main moved",
+                        "Scheduled result {} on {}: main moved",
+                        if merged.is_empty() {
+                            "discarded"
+                        } else {
+                            "partly merged"
+                        },
                         targets.join(", ")
                     ),
                     message: msg.clone(),
@@ -505,12 +564,29 @@ pub async fn tick_schedules(
                         "reason": reason,
                         "base_snapshots": base_snapshots,
                         "discarded_snapshots": head_snapshots,
+                        "merged_targets": merged,
                     }),
                 },
             );
-            report.skipped_main_moved.push(targets.join(","));
+            let moved: Vec<&String> = targets.iter().filter(|t| !merged.contains(t)).collect();
+            report.skipped_main_moved.push(
+                moved
+                    .iter()
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
             report.errors.extend(ff_errors);
-            record_run(RUN_SKIPPED_MAIN_MOVED, Some(msg), &head_snapshots);
+            if merged.is_empty() {
+                record_run(RUN_SKIPPED_MAIN_MOVED, Some(msg), &head_snapshots);
+            } else {
+                let merged_heads: BTreeMap<String, i64> = head_snapshots
+                    .iter()
+                    .filter(|(t, _)| merged.contains(*t))
+                    .map(|(t, s)| (t.clone(), *s))
+                    .collect();
+                record_run(RUN_PARTIAL_MAIN_MOVED, Some(msg), &merged_heads);
+            }
             continue;
         }
         if !ff_errors.is_empty() {
@@ -572,20 +648,24 @@ pub async fn tick_schedules(
         } else {
             record_build_success(ctx, &build_job, &moved_job, &targets);
             record_run(RUN_SUCCEEDED, None, &head_snapshots);
-            for r in ChannelEngine::new(ctx.db.clone())
-                .auto_backport_after_merge(
-                    ctx.rest,
-                    ctx.router,
-                    ctx.sail,
-                    ctx.alerts,
-                    ctx.catalog_id,
-                    &targets,
-                    "scheduled",
-                )
-                .await
-            {
-                if let Err(e) = r {
-                    report.errors.push(format!("auto-backport {e}"));
+            // Experimental, off unless ICEAGE_AUTO_BACKPORT=1.
+            if crate::channels::auto_backport_enabled() {
+                for r in ChannelEngine::new(ctx.db.clone())
+                    .auto_backport_after_merge(
+                        ctx.rest,
+                        ctx.router,
+                        ctx.sail,
+                        ctx.alerts,
+                        ctx.catalog_id,
+                        &targets,
+                        "scheduled",
+                        "scheduler",
+                    )
+                    .await
+                {
+                    if let Err(e) = r {
+                        report.errors.push(format!("auto-backport {e}"));
+                    }
                 }
             }
         }
@@ -601,6 +681,46 @@ pub async fn tick_schedules(
     }
 
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+const HELD_SUFFIX: &str = "was put on hold";
+
+/// `main` snapshot and row count per target, read under the table lock. The scan that found the
+/// bundle due ran without the lock, so a target that has since been put on hold (a revert sets
+/// it) or whose `main` moved is refused (`Err` with the reason): building on top of the new
+/// `main` would undo what just happened to it.
+async fn recheck_after_lock(
+    rest: &IcebergRestClient,
+    targets: &[String],
+    scan_mains: &BTreeMap<String, Option<i64>>,
+) -> std::result::Result<(BTreeMap<String, i64>, BTreeMap<String, i64>), String> {
+    let mut base_snapshots = BTreeMap::new();
+    let mut base_rows = BTreeMap::new();
+    for t in targets {
+        let Ok(tl) = rest.load_table_fqn(t).await else {
+            continue;
+        };
+        if tl.metadata.is_held() {
+            return Err(format!("{t} {HELD_SUFFIX}"));
+        }
+        let main_now = tl.metadata.current_snapshot().map(|s| s.snapshot_id);
+        if scan_mains.get(t).copied().flatten() != main_now {
+            return Err(format!("main on {t} moved since the scan"));
+        }
+        if let Some(snap) = tl.metadata.current_snapshot() {
+            base_snapshots.insert(t.clone(), snap.snapshot_id);
+            if let Some(cnt) = snap
+                .summary
+                .additional_properties
+                .get("total-records")
+                .and_then(|v| v.parse::<i64>().ok())
+            {
+                base_rows.insert(t.clone(), cnt);
+            }
+        }
+    }
+    Ok((base_snapshots, base_rows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1243,6 +1363,161 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         assert_eq!(runs[0].status, RUN_SKIPPED_MAIN_MOVED);
         assert_eq!(f.alerts_titled("main moved").len(), 1);
         assert!(job_state::in_backoff(&f.db, "main_moved:site-b:mart.dst", Utc::now()).is_none());
+    }
+
+    /// M1: a bundle found due by the (unlocked) scan is not built if, by the time the lock is
+    /// held, a target was put on hold or its main moved (a revert does both).
+    #[tokio::test]
+    async fn a_revert_after_the_scan_stops_the_build() {
+        let f = fx().await;
+        let first = f.write("mart.dst", &[1]).await;
+        let targets = vec!["mart.dst".to_string()];
+        let scan = BTreeMap::from([("mart.dst".to_string(), Some(first))]);
+        let (base, _) = recheck_after_lock(&f.rest, &targets, &scan).await.unwrap();
+        assert_eq!(base["mart.dst"], first);
+
+        let second = f.write("mart.dst", &[1, 2]).await;
+        let err = recheck_after_lock(&f.rest, &targets, &scan)
+            .await
+            .unwrap_err();
+        assert!(err.contains("moved since the scan"), "{err}");
+
+        f.rest
+            .set_properties(
+                "mart.dst",
+                BTreeMap::from([(HOLD_PROPERTY.into(), "true".into())]),
+            )
+            .await
+            .unwrap();
+        let scan = BTreeMap::from([("mart.dst".to_string(), Some(second))]);
+        let err = recheck_after_lock(&f.rest, &targets, &scan)
+            .await
+            .unwrap_err();
+        assert!(err.ends_with(HELD_SUFFIX), "{err}");
+    }
+
+    /// A run revert that reverts one table and is then refused on the next must say which
+    /// tables it already reverted (not "nothing changed").
+    #[tokio::test]
+    async fn run_revert_that_stops_partway_names_what_it_reverted() {
+        use iceage_storage::iceberg::{SUMMARY_RUN, SUMMARY_SHA};
+        let f = fx().await;
+        let code = |run: Option<&str>| {
+            let mut p = BTreeMap::from([(SUMMARY_SHA.to_string(), "sha".to_string())]);
+            if let Some(r) = run {
+                p.insert(SUMMARY_RUN.to_string(), r.to_string());
+            }
+            p
+        };
+        let mut before = BTreeMap::new();
+        for t in ["mart.a", "mart.b"] {
+            let b = write_arrow_snapshot(
+                &f.rest,
+                &f.router,
+                t,
+                Some("main"),
+                &[ids_batch(&[1])],
+                code(None),
+            )
+            .await
+            .unwrap();
+            before.insert(t, b);
+            write_arrow_snapshot(
+                &f.rest,
+                &f.router,
+                t,
+                Some("main"),
+                &[ids_batch(&[2])],
+                code(Some("r1")),
+            )
+            .await
+            .unwrap();
+        }
+        // A pre-rollback hook during which another writer commits to mart.b.
+        let (rest2, router2) = (f.rest.clone(), f.router.clone());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let (rest, router) = (rest2.clone(), router2.clone());
+                async move {
+                    write_arrow_snapshot(
+                        &rest,
+                        &router,
+                        "mart.b",
+                        Some("main"),
+                        &[ids_batch(&[9])],
+                        BTreeMap::new(),
+                    )
+                    .await
+                    .unwrap();
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        f.hooks
+            .upsert_hook(crate::hooks::UpsertHookRequest {
+                id: None,
+                name: "other-writer".into(),
+                point: "pre-rollback".into(),
+                scope: "global".into(),
+                kind: "http".into(),
+                command_or_ref: format!("http://{addr}/"),
+                critical: true,
+                enabled: true,
+                timeout_sec: 10,
+            })
+            .unwrap();
+
+        let err = crate::pr::revert_table(&f.ctx(), None, None, Some("r1"), true, false)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
+        assert!(msg.contains(crate::pr::REVERT_PARTIAL_MARKER), "{msg}");
+        assert!(
+            msg.contains(&format!("mart.a -> {}", before["mart.a"])),
+            "{msg}"
+        );
+        assert!(msg.contains("then mart.b failed"), "{msg}");
+        let a = f.rest.load_table_fqn("mart.a").await.unwrap().metadata;
+        assert_eq!(a.current_snapshot().unwrap().snapshot_id, before["mart.a"]);
+        assert!(a.is_held());
+    }
+
+    /// Main-moved discards back off after MAIN_MOVED_BACKOFF_AFTER in a row.
+    #[test]
+    fn main_moved_backs_off_after_three_in_a_row() {
+        let db = StateDb::open_in_memory().unwrap();
+        let alerts = AlertEngine::new(Arc::new(StateDb::open_in_memory().unwrap()));
+        let job = job_state::main_moved_job("site-b", "mart.dst");
+        let now = Utc::now();
+        for n in 1..=MAIN_MOVED_BACKOFF_AFTER {
+            assert!(
+                job_state::in_backoff(&db, &job, now).is_none(),
+                "before #{n}"
+            );
+            job_state::record_failure(
+                &db,
+                &alerts,
+                &job,
+                now,
+                "moved",
+                n >= MAIN_MOVED_BACKOFF_AFTER,
+                |_| NewAlert {
+                    severity: AlertSeverity::Warning,
+                    category: AlertCategory::Freshness,
+                    catalog_id: None,
+                    asset_fqn: None,
+                    title: "moved".into(),
+                    message: String::new(),
+                    details_json: serde_json::json!({}),
+                },
+            );
+        }
+        assert!(job_state::in_backoff(&db, &job, now).is_some());
     }
 
     /// B8: the scheduler does not race this server's own PR build or merge on a table.

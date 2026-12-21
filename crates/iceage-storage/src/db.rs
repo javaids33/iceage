@@ -250,6 +250,11 @@ pub struct IntegrationRunRecord {
     pub downstream_errors_json: serde_json::Value,
 }
 
+/// `scheduled_runs` keeps this many days of history...
+pub const SCHEDULED_RUNS_KEEP_DAYS: i64 = 30;
+/// ...and at most this many rows.
+pub const SCHEDULED_RUNS_KEEP_ROWS: i64 = 10_000;
+
 /// One scheduled (cron or input-triggered) build attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledRunRecord {
@@ -872,6 +877,13 @@ impl StateDb {
         )
         .map_err(map_sql)?;
 
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_scheduled_runs_catalog_finished
+                 ON scheduled_runs (catalog_id, finished_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_scheduled_runs_finished
+                 ON scheduled_runs (finished_at);",
+        )
+        .map_err(map_sql)?;
         ensure_column(&conn, "integration_runs", "downstream_status", "TEXT")?;
         ensure_column(
             &conn,
@@ -2833,8 +2845,22 @@ jobs:
     }
 
     // ---- Scheduled build history ----
+    /// Insert a run and prune old ones: runs older than [`SCHEDULED_RUNS_KEEP_DAYS`] days, and
+    /// all but the newest [`SCHEDULED_RUNS_KEEP_ROWS`] rows.
     pub fn insert_scheduled_run(&self, run: &ScheduledRunRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let cutoff =
+            (chrono::Utc::now() - chrono::Duration::days(SCHEDULED_RUNS_KEEP_DAYS)).to_rfc3339();
+        conn.execute(
+            "DELETE FROM scheduled_runs WHERE finished_at < ?1",
+            params![cutoff],
+        )
+        .map_err(map_sql)?;
+        conn.execute(
+            "DELETE FROM scheduled_runs WHERE rowid <= (SELECT MAX(rowid) FROM scheduled_runs) - ?1",
+            params![SCHEDULED_RUNS_KEEP_ROWS - 1],
+        )
+        .map_err(map_sql)?;
         conn.execute(
             "INSERT INTO scheduled_runs (id, catalog_id, targets_json, reason, status, error, snapshots_json, started_at, finished_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -2854,7 +2880,7 @@ jobs:
         Ok(())
     }
 
-    /// Most recent first. `target` keeps runs whose targets include that table.
+    /// Most recent first. `target` keeps runs whose targets include that table (exact name).
     pub fn list_scheduled_runs(
         &self,
         catalog_id: Option<&str>,
@@ -2862,15 +2888,19 @@ jobs:
         limit: usize,
     ) -> Result<Vec<ScheduledRunRecord>> {
         let conn = self.conn.lock().unwrap();
+        // Served by idx_scheduled_runs_catalog_finished; the table is pruned on insert.
         let mut stmt = conn
             .prepare(
                 "SELECT id, catalog_id, targets_json, reason, status, error, snapshots_json, started_at, finished_at
-                 FROM scheduled_runs WHERE (?1 IS NULL OR catalog_id = ?1)
-                 ORDER BY finished_at DESC, rowid DESC",
+                 FROM scheduled_runs
+                 WHERE (?1 IS NULL OR catalog_id = ?1)
+                   AND (?2 IS NULL OR EXISTS (SELECT 1 FROM json_each(scheduled_runs.targets_json) WHERE value = ?2))
+                 ORDER BY finished_at DESC, rowid DESC
+                 LIMIT ?3",
             )
             .map_err(map_sql)?;
         let rows = stmt
-            .query_map(params![catalog_id], |r| {
+            .query_map(params![catalog_id, target, limit as i64], |r| {
                 Ok(ScheduledRunRecord {
                     id: r.get(0)?,
                     catalog_id: r.get(1)?,
@@ -2886,14 +2916,7 @@ jobs:
             .map_err(map_sql)?;
         let mut out = Vec::new();
         for row in rows {
-            let row = row.map_err(map_sql)?;
-            if target.is_some_and(|t| !row.targets.iter().any(|x| x == t)) {
-                continue;
-            }
-            out.push(row);
-            if out.len() >= limit {
-                break;
-            }
+            out.push(row.map_err(map_sql)?);
         }
         Ok(out)
     }
@@ -3282,5 +3305,54 @@ mod tests {
             .unwrap();
         assert_eq!(l2.holder_id, "node-2");
         assert_eq!(l2.fencing_token, 2);
+    }
+
+    #[test]
+    fn scheduled_runs_are_filtered_exactly_and_pruned() {
+        let db = StateDb::open_in_memory().unwrap();
+        let run = |id: &str, targets: &[&str], finished_at: String| ScheduledRunRecord {
+            id: id.into(),
+            catalog_id: "site-a".into(),
+            targets: targets.iter().map(|t| t.to_string()).collect(),
+            reason: "schedule_due".into(),
+            status: "SUCCEEDED".into(),
+            error: None,
+            snapshots: Default::default(),
+            started_at: finished_at.clone(),
+            finished_at,
+        };
+        let now = chrono::Utc::now();
+        db.insert_scheduled_run(&run(
+            "old",
+            &["ns.a"],
+            (now - chrono::Duration::days(40)).to_rfc3339(),
+        ))
+        .unwrap();
+        db.insert_scheduled_run(&run("r1", &["ns.a", "ns.b"], now.to_rfc3339()))
+            .unwrap();
+        db.insert_scheduled_run(&run("r2", &["ns.A"], now.to_rfc3339()))
+            .unwrap();
+        let ids = |t: Option<&str>| -> Vec<String> {
+            db.list_scheduled_runs(Some("site-a"), t, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        // The 40-day-old run was pruned by the later inserts; names match exactly.
+        assert_eq!(ids(Some("ns.a")), ["r1"]);
+        assert_eq!(ids(Some("ns.b")), ["r1"]);
+        assert_eq!(ids(None).len(), 2);
+        assert_eq!(db.list_scheduled_runs(None, None, 1).unwrap().len(), 1);
+
+        for i in 0..SCHEDULED_RUNS_KEEP_ROWS + 5 {
+            db.insert_scheduled_run(&run(&format!("n{i}"), &["ns.c"], now.to_rfc3339()))
+                .unwrap();
+        }
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM scheduled_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, SCHEDULED_RUNS_KEEP_ROWS);
     }
 }
