@@ -2,8 +2,54 @@
 
 ## Unreleased
 
+### Security
+
+- **Every state-changing API route now has a minimum role.** Before, any valid token, including a
+  Viewer's, could create and delete catalogs, add storage routes, register webhooks (including on
+  every event), run plugins, trigger workflows and open PRs from git. One middleware now checks a
+  route table (`crates/iceage-server/src/guard.rs`, listed in `docs/SECURITY.md`) and refuses any
+  state-changing route that is not in it. Catalogs, storage routes, webhooks, plugins, workflow
+  definitions, git repos, integrations, the demo seeder and the existing key, guardrail, hook,
+  token and GitOps-import routes need Admin; opening and updating PRs, triggering workflows and
+  running integrations need Engineer; approving, merging, reverting and dropping branches need
+  Approver. A test fails if a new route has no policy. **Upgrading:** tokens with the Viewer or
+  Engineer role that were used for these settings now get 403; use an Admin token.
+- **Every state-changing call is audited, including refusals.** About 25 routes (catalogs, storage
+  routes, webhooks, git repos, workflows, plugins, integrations, migrations, alerts, channel
+  heartbeats, PR open from git) wrote no audit event. Each now records `SUCCESS`, `FAILED` or
+  `DENIED` with the reason, and role refusals on every route are recorded as `DENIED`. Request
+  bodies are stored with secrets replaced by `***`.
+- **`POST /api/git-repos/{id}/open-pr` takes the author from the token.** It accepted `author` from
+  the request body (or the git commit), so a caller could open a PR under another name and then
+  approve it, getting round `require_independent_approver`. It now records the caller, refuses a
+  different `author`, needs Engineer, and is audited.
+- **Local `iceage pr approve` refuses the PR's author and is audited.** Without `--api-url` the CLI
+  writes `state.db` directly; it now records an audit event (`local_cli`, with the OS user) for the
+  approval or refusal, and defaults the approver to the OS user instead of `cli-reviewer`. With
+  `--api-url` it no longer sends a default approver name, so the server records the token's
+  identity (the old default made token-authenticated approvals fail).
+- **The drop-branch endpoint refuses tags.** It refused only `main`, so it could delete a tag. It
+  now reads the ref's type from the catalog first and refuses tags with 409, with or without a
+  Spark Connect engine, and the REST drop asserts the ref's snapshot.
+- **SQL preview accepts only one read-only query, and is audited.** It checked only the first
+  word, so `WITH … INSERT …` (also with a backslash-escaped quote such as `'\''`) could write to
+  `main` through the Spark Connect engine with any token. The text must now parse, with Spark's
+  quoting rules, as a single query with no statement nested in it, and must not contain a write
+  keyword; anything else, including text that does not parse, `SHOW`, `DESCRIBE` and `EXPLAIN`, is
+  refused. Every call is audited with a hash and prefix of the SQL. The check lives in
+  `iceage_core::sql_guard`.
+- **No cross-origin access by default.** The API used permissive CORS, and in `dev_header` mode a
+  page on any site could send requests to `127.0.0.1:18095` that ran as the local admin. CORS now
+  allows no other origin unless `ICEAGE_CORS_ALLOWED_ORIGINS` lists it, and a state-changing
+  request whose `Origin` is not the server's own (or listed) is refused and audited. **Upgrading:**
+  a UI served from another origin (including the Vite dev server) needs that variable.
+
 ### Fixed
 
+- **Live integration tests run again.** `tests/Cargo.lock` was out of date (`--locked` refused to
+  build) and `live_cicd` still expected the old `BLOCKED` status for a PR waiting for review
+  (`AWAITING_REVIEW`). `ICEAGE_TEST_NAMESPACE_PREFIX` sets the prefix of the namespaces the live
+  tests create and drop (default `iceage_test`).
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
   commit landing in between could be overwritten. Merges now always go through one REST commit that

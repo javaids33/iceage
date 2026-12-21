@@ -173,12 +173,16 @@ pub enum PrCommands {
         /// PR ID or number
         id: String,
     },
-    /// Approve a PR
+    /// Approve a PR. With --api-url the server records the approval under the token's identity.
+    /// Without it the CLI writes the local state.db directly (an admin/local-only path): the
+    /// approval is audited as `local_cli` with the OS user, and the PR author cannot approve.
     Approve {
         /// PR ID or number
         id: String,
-        #[arg(long, default_value = "cli-reviewer")]
-        approver: String,
+        /// Local mode: approver name (defaults to the OS user). API mode: must match the token's
+        /// identity if given.
+        #[arg(long)]
+        approver: Option<String>,
     },
     /// Fast-forward merge a PR onto main (enforces guardrails + pre/post-merge hooks)
     Merge {

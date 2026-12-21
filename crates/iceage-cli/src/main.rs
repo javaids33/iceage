@@ -471,12 +471,13 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             PrCommands::Approve { id, approver } => {
-                let pr = api
-                    .post(
-                        &format!("/api/prs/{id}/approve"),
-                        json!({ "approver": approver }),
-                    )
-                    .await?;
+                // The server records the approval under the token's identity; only send a name
+                // when the caller gave one (the server refuses a name that is not theirs).
+                let body = match approver {
+                    Some(name) => json!({ "approver": name }),
+                    None => json!({}),
+                };
+                let pr = api.post(&format!("/api/prs/{id}/approve"), body).await?;
                 print_out(cli.json, &pr, || {
                     println!(
                         "Approved PR #{} [{}]",
@@ -1963,7 +1964,11 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
             });
         }
         PrCommands::Approve { id, approver } => {
-            let pr = approve_pr(&state.db, id, approver)?;
+            eprintln!(
+                "note: local mode writes the state database directly; the HTTP API (--api-url with a \
+                 token) is the enforced boundary"
+            );
+            let pr = local_cli_approve(&state.db, id, approver.as_deref(), &os_user())?;
             let val = serde_json::to_value(&pr)?;
             print_out(cli.json, &val, || {
                 println!("Approved PR #{} [{}]", pr.number, pr.status);
@@ -2121,6 +2126,82 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// The operating-system user running the CLI, for audit records of local-mode writes.
+fn os_user() -> String {
+    ["USER", "USERNAME", "LOGNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Approves a PR by writing the local state database, as `iceage pr approve` does without
+/// `--api-url`. Anyone who can write that file already controls IceAge, so this is an
+/// admin/local-only path; the HTTP API is the enforced boundary. It still refuses an approval by
+/// the PR's author, whatever the guardrail says, and appends an audit event (auth method
+/// `local_cli`, actor = OS user) for the approval or the refusal.
+fn local_cli_approve(
+    db: &iceage_storage::db::StateDb,
+    id: &str,
+    approver: Option<&str>,
+    os_user: &str,
+) -> Result<iceage_storage::db::PullRequestRecord> {
+    let approver = approver
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(os_user)
+        .to_string();
+    let pr = db
+        .get_pull_request(id)?
+        .ok_or_else(|| anyhow!("PR {id:?} not found"))?;
+    let audit = |outcome: &str, status: i64, reason: Option<String>| {
+        let event = iceage_storage::db::NewAuditEvent {
+            actor: os_user.to_string(),
+            actor_role: "admin".to_string(),
+            auth_method: "local_cli".to_string(),
+            action: "pr.approve".to_string(),
+            resource_type: "pull_request".to_string(),
+            resource_id: Some(pr.id.clone()),
+            catalog_id: Some(pr.catalog_id.clone()),
+            outcome: outcome.to_string(),
+            status_code: status,
+            details_json: json!({
+                "mode": "local-cli",
+                "os_user": os_user,
+                "approver": approver,
+                "pr_number": pr.number,
+                "pr_author": pr.author,
+                "reason": reason,
+            }),
+        };
+        if let Err(e) = db.append_audit_event(event) {
+            eprintln!("warning: could not append audit event: {e}");
+        }
+    };
+    if approver == pr.author.trim() {
+        let reason = format!(
+            "{approver:?} is the author of PR #{}; an author cannot approve their own pull request",
+            pr.number
+        );
+        audit("DENIED", 403, Some(reason.clone()));
+        bail!(reason);
+    }
+    match approve_pr(db, id, &approver) {
+        Ok(updated) => {
+            audit("SUCCESS", 200, None);
+            Ok(updated)
+        }
+        Err(e) => {
+            let (outcome, status) = match e {
+                iceage_core::IceAgeError::Forbidden(_) => ("DENIED", 403),
+                iceage_core::IceAgeError::Conflict(_) => ("DENIED", 409),
+                _ => ("FAILED", 400),
+            };
+            audit(outcome, status, Some(redact_secrets(&e.to_string())));
+            Err(e.into())
+        }
+    }
 }
 
 async fn cmd_revert(state: &AppState, cli: &Cli, args: &RevertArgs) -> Result<()> {
@@ -3454,6 +3535,65 @@ mod tests {
     #[test]
     fn clap_debug_assert_passes() {
         Cli::command().debug_assert();
+    }
+
+    fn open_pr_record(author: &str) -> iceage_storage::db::PullRequestRecord {
+        let now = chrono::Utc::now().to_rfc3339();
+        iceage_storage::db::PullRequestRecord {
+            id: "pr-local-1".into(),
+            number: 7,
+            title: "t".into(),
+            description: String::new(),
+            catalog_id: "site-a".into(),
+            author: author.into(),
+            status: "AWAITING_REVIEW".into(),
+            branch_name: "pr_7".into(),
+            targets_json: json!(["rbac_ns.t"]),
+            base_snapshots_json: json!({}),
+            head_snapshots_json: json!({}),
+            bundle_sha256: String::new(),
+            git_repo_id: None,
+            git_ref: None,
+            git_commit_sha: None,
+            diff_summary_json: json!({}),
+            blast_radius_json: json!({}),
+            approvals_json: json!([]),
+            expires_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+            merged_at: None,
+        }
+    }
+
+    #[test]
+    fn local_cli_approve_refuses_the_author_and_audits() {
+        let db = iceage_storage::db::StateDb::open_in_memory().unwrap();
+        db.upsert_pull_request(&open_pr_record("alice")).unwrap();
+
+        // The OS user is the author and names nobody: refused.
+        let err = local_cli_approve(&db, "7", None, "alice").unwrap_err();
+        assert!(err.to_string().contains("cannot approve"), "{err}");
+        // Naming the author explicitly is refused too.
+        assert!(local_cli_approve(&db, "7", Some("alice"), "mallory").is_err());
+        // Someone else approves.
+        let pr = local_cli_approve(&db, "7", Some("bob"), "bob").unwrap();
+        assert!(pr.approvals_json.to_string().contains("bob"));
+
+        let events = db
+            .list_audit_events(100, None, Some("pr.approve"), None)
+            .unwrap();
+        assert_eq!(events.len(), 3, "{events:#?}");
+        assert!(events.iter().all(|e| e.auth_method == "local_cli"
+            && e.details_json["mode"] == "local-cli"
+            && e.resource_id.as_deref() == Some("pr-local-1")));
+        let denied: Vec<_> = events.iter().filter(|e| e.outcome == "DENIED").collect();
+        assert_eq!(denied.len(), 2);
+        assert!(denied.iter().any(|e| e.actor == "mallory"
+            && e.details_json["approver"] == "alice"
+            && e.details_json["os_user"] == "mallory"));
+        let ok = events.iter().find(|e| e.outcome == "SUCCESS").unwrap();
+        assert_eq!(ok.actor, "bob");
+        assert!(db.verify_audit_chain().unwrap().valid);
     }
 
     #[test]
