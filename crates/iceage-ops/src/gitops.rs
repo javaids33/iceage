@@ -984,6 +984,32 @@ mod tests {
     use std::process::Command as StdCommand;
     use tempfile::TempDir;
 
+    /// A catalog with `auth_type: bearer` (Cloudflare Basin Catalog, Polaris, ...) must export:
+    /// the YAML line `auth_type: bearer` followed by a newline is not a leaked Bearer token, while
+    /// the token itself is still replaced by a placeholder.
+    #[test]
+    fn gitops_export_handles_bearer_catalogs() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.upsert_catalog(&CatalogRecord {
+            id: "basin".into(),
+            name: "Hosted REST catalog".into(),
+            uri: "https://catalog.example.com/iceberg/abc".into(),
+            warehouse: "acct_bucket".into(),
+            storage_route_id: None,
+            sail_remote: None,
+            auth_type: "bearer".into(),
+            auth_config_json: serde_json::json!({"token": "RAW_CATALOG_TOKEN_NEVER_EXPORT"}),
+            is_default: false,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        let bundle = export_deployment_snapshot(&db, &BTreeMap::new(), &BTreeMap::new())
+            .expect("bearer catalog exports");
+        let all = serde_json::to_string(&bundle).unwrap();
+        assert!(!all.contains("RAW_CATALOG_TOKEN_NEVER_EXPORT"));
+        assert!(all.contains("ICEAGE_SECRET_"));
+    }
+
     #[tokio::test]
     async fn gitops_export_scrubs_all_secrets_commits_to_branch_and_imports_cleanly() {
         let src_db = StateDb::open_in_memory().unwrap();

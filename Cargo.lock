@@ -2398,6 +2398,7 @@ version = "0.1.0"
 dependencies = [
  "apache-avro",
  "arrow",
+ "axum 0.8.9",
  "bytes",
  "chrono",
  "futures",

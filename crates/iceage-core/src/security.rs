@@ -26,8 +26,10 @@ static JSON_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid json secret regex")
 });
+// Horizontal whitespace only: a YAML value `auth_type: bearer` followed by a newline is a
+// catalog auth type, not a token, and must not trip the GitOps leak guard.
 static BEARER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bBearer\s+[^\s"']+"#).expect("valid bearer regex"));
+    LazyLock::new(|| Regex::new(r#"(?i)\bBearer[ \t]+[^\s"']+"#).expect("valid bearer regex"));
 static BASIC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(Authorization\s*[:=]\s*Basic\s+)[^\s"']+"#)
         .expect("valid basic auth regex")
