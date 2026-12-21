@@ -90,6 +90,9 @@
   --mark-ready: #17865d;
   --mark-blocked: #b93a2e;
   --proof-bg: #e8f6ef;
+  --dg-edge: #9fc0d8;
+  --dg-ice: rgba(27, 109, 179, 0.06);
+  --dg-read-bg: rgba(23, 134, 93, 0.06);
 
   --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "SF Pro Text", "Helvetica Neue", Roboto, Arial, sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "SF Pro Display", "Helvetica Neue", Roboto, Arial, sans-serif;
@@ -188,6 +191,9 @@ html[data-theme="dark"] {
   --mark-ready: #3ccf91;
   --mark-blocked: #ff7a6b;
   --proof-bg: rgba(60, 207, 145, 0.1);
+  --dg-edge: rgba(169, 226, 248, 0.45);
+  --dg-ice: rgba(92, 200, 240, 0.08);
+  --dg-read-bg: rgba(60, 207, 145, 0.07);
 }
 
 *,
@@ -1401,6 +1407,56 @@ html.has-lightbox { overflow: hidden; }
 .int-tile__pr { grid-column: 2; grid-row: 4; justify-self: start; margin-top: 6px; font-size: 0.86rem; font-weight: 600; }
 .int-tile > .ipill { grid-column: 2; grid-row: 5; align-self: end; justify-self: start; margin-top: 12px; }
 .int-note { margin-top: 36px; font-size: 0.9rem; color: var(--muted); max-width: 80ch; }
+
+/* ---------- On your own infrastructure: the deployment diagram ---------- */
+.deploy__fig { margin: 8px 0 0; }
+.dg { display: block; width: 100%; height: auto; font-family: var(--font-sans); overflow: visible; }
+.dg--narrow { display: none; max-width: 420px; margin-inline: auto; }
+.dg-box { fill: var(--surface); stroke: var(--dg-edge); stroke-width: 1.2; }
+.dg-inner { fill: var(--surface); stroke: var(--accent-line); stroke-opacity: 0.55; stroke-width: 1.2; }
+.dg-ice { fill: var(--dg-ice); stroke: var(--accent-line); stroke-width: 1.6; stroke-dasharray: 7 5; }
+.dg-net { fill: none; stroke: var(--dg-edge); stroke-width: 1.2; stroke-dasharray: 2 6; stroke-linecap: round; }
+.dg-eng { fill: var(--dg-read-bg); stroke: var(--mark-ready); stroke-width: 1.6; stroke-dasharray: 7 5; }
+.dg-opt { fill: var(--surface); stroke: var(--muted); stroke-width: 1.1; stroke-dasharray: 4 4; }
+.dg-t { font-size: 13.5px; font-weight: 650; fill: var(--heading); text-anchor: middle; }
+.dg-s { font-size: 11.5px; fill: var(--muted); text-anchor: middle; }
+.dg-s--start { text-anchor: start; }
+.dg-s--read { fill: var(--yes); font-weight: 600; }
+.dg-label { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; fill: var(--muted); }
+.dg-label--ice { fill: var(--accent-text); }
+.dg-label--read { fill: var(--yes); }
+.dg-a { fill: none; stroke: var(--accent-line); stroke-width: 1.6; marker-end: url(#dg-ah); }
+.dg-read { fill: none; stroke: var(--mark-ready); stroke-width: 4; marker-end: url(#dg-rh); }
+.dg-o { fill: none; stroke: var(--muted); stroke-width: 1.3; stroke-dasharray: 4 4; marker-end: url(#dg-oh); }
+.dg-a--key { marker-end: none; }
+.dg-head { fill: var(--accent-line); }
+.dg-head--read { fill: var(--mark-ready); }
+.dg-head--opt { fill: var(--muted); }
+.deploy__fig figcaption { margin-top: 14px; font-size: var(--t-sm); color: var(--muted); max-width: 80ch; }
+
+.deploy__grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 32px clamp(32px, 5vw, 64px); margin-top: clamp(32px, 5vw, 56px); align-items: start; }
+.deploy__grid h3 { font-size: var(--t-md); }
+.deploy__grid .ticks { margin: 0; }
+.deploy__grid .ticks li { color: var(--muted); }
+.deploy__grid .ticks b { color: var(--heading); font-weight: 650; }
+.serverless {
+  --cut: var(--cut-md);
+  padding: 22px 24px 6px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--dg-edge);
+  border-left: 3px dashed var(--muted);
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
+}
+.serverless__tag { display: inline-block; margin: 0 0 10px; padding: 2px 10px; font-size: 0.8rem; font-weight: 700; color: var(--muted); border-radius: 999px; box-shadow: inset 0 0 0 1px var(--muted); }
+.serverless h3 { margin-bottom: 0.4em; }
+.serverless p { font-size: 0.96rem; color: var(--muted); }
+.serverless p:last-child a { font-weight: 600; }
+
+@media (max-width: 760px) {
+  .dg--wide { display: none; }
+  .dg--narrow { display: block; }
+  .deploy__grid { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* ---------- Hero live mock: an animated illustration of the real UI ---------- */
 .mock {

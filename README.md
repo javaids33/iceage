@@ -31,7 +31,8 @@ What v0.1 does, all of it run against MinIO, two Iceberg REST catalogs and LakeS
 
 See [CHANGELOG.md](CHANGELOG.md) for the full v0.1.0 list and its known limitations, and
 [docs/ROADMAP.md](docs/ROADMAP.md) for what is planned but not built (A/B and canary releases,
-automatic reader capture, multi-replica HA, SSO, AWS).
+automatic reader capture, multi-replica HA, SSO, AWS). [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+shows an on-premises install and what a serverless version would take.
 
 ---
 

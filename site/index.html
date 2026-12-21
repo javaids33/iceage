@@ -22,9 +22,9 @@
   <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
-  <script src="js/theme.js?v=20261221-9"></script>
-  <link rel="stylesheet" href="css/site.css?v=20261221-9">
-  <script src="js/site.js?v=20261221-9" defer></script>
+  <script src="js/theme.js?v=20261221-10"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-10">
+  <script src="js/site.js?v=20261221-10" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -33,6 +33,9 @@
     <linearGradient id="gem-lit" x1="0" y1="0" x2=".5" y2="1"><stop offset="0" stop-color="#f4fbff"/><stop offset="1" stop-color="#a9dff7"/></linearGradient>
     <linearGradient id="gem-mid" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7fcff3"/><stop offset="1" stop-color="#2f97d2"/></linearGradient>
     <linearGradient id="gem-dark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2a7cc4"/><stop offset="1" stop-color="#13528a"/></linearGradient>
+    <marker id="dg-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="dg-head" d="M0 0 L10 5 L0 10 Z"/></marker>
+    <marker id="dg-rh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto-start-reverse"><path class="dg-head dg-head--read" d="M0 0 L10 5 L0 10 Z"/></marker>
+    <marker id="dg-oh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="dg-head dg-head--opt" d="M0 0 L10 5 L0 10 Z"/></marker>
   </defs>
 </svg>
 
@@ -1063,6 +1066,196 @@ VERSION AS OF 'release_v1_0';</code></pre>
 </section>
 
 <!-- QUICKSTART -->
+<!-- ON YOUR OWN INFRASTRUCTURE -->
+<section class="section section--rime deploy" id="deploy" aria-labelledby="deploy-title">
+  <div class="wrap">
+    <h2 id="deploy-title">Run it on your own infrastructure</h2>
+    <p class="section__lede">IceAge runs as one container, or one binary, next to the Iceberg catalog and object store you already run. It is not in the read path: your engines keep reading the catalog directly.</p>
+    <figure class="deploy__fig" aria-labelledby="deploy-cap">
+      <svg class="dg dg--wide" viewBox="0 0 1120 560" aria-hidden="true" focusable="false">
+        <rect class="dg-net" x="176" y="28" width="934" height="478" rx="10"/>
+        <text class="dg-label" x="192" y="50">Your network</text>
+        <text class="dg-label" x="20" y="134">People and tools</text>
+        <rect class="dg-box" x="20" y="146" width="130" height="56" rx="6"/>
+        <text class="dg-t" x="85.0" y="170.0">Browser</text>
+        <text class="dg-s" x="85.0" y="186.0">web UI</text>
+        <rect class="dg-box" x="20" y="226" width="130" height="56" rx="6"/>
+        <text class="dg-t" x="85.0" y="250.0">iceage CLI</text>
+        <text class="dg-s" x="85.0" y="266.0">and scripts</text>
+        <rect class="dg-box" x="192" y="178" width="124" height="80" rx="6"/>
+        <text class="dg-t" x="254.0" y="214.0">Reverse proxy</text>
+        <text class="dg-s" x="254.0" y="230.0">TLS, SSO in front</text>
+        <rect class="dg-ice" x="352" y="62" width="320" height="290" rx="10"/>
+        <text class="dg-label dg-label--ice" x="368" y="86">IceAge container · one instance</text>
+        <rect class="dg-inner" x="366" y="102" width="140" height="64" rx="6"/>
+        <text class="dg-t" x="436.0" y="130.0">API + web UI</text>
+        <text class="dg-s" x="436.0" y="146.0">port 18095</text>
+        <rect class="dg-inner" x="518" y="102" width="140" height="64" rx="6"/>
+        <text class="dg-t" x="588.0" y="130.0">Scheduler</text>
+        <text class="dg-s" x="588.0" y="146.0">cron, backports</text>
+        <rect class="dg-inner" x="366" y="182" width="140" height="64" rx="6"/>
+        <text class="dg-t" x="436.0" y="210.0">Rules and audit</text>
+        <text class="dg-s" x="436.0" y="226.0">PRs, gates, lineage</text>
+        <rect class="dg-inner" x="518" y="182" width="140" height="64" rx="6"/>
+        <text class="dg-t" x="588.0" y="210.0">Wasmtime sandbox</text>
+        <text class="dg-s" x="588.0" y="226.0">transforms, plugins</text>
+        <rect class="dg-inner" x="366" y="262" width="140" height="64" rx="6"/>
+        <text class="dg-t" x="436.0" y="290.0">state.db</text>
+        <text class="dg-s" x="436.0" y="306.0">SQLite: PRs, audit, settings</text>
+        <rect class="dg-inner" x="518" y="262" width="140" height="64" rx="6"/>
+        <text class="dg-t" x="588.0" y="290.0">Local volume</text>
+        <text class="dg-s" x="588.0" y="306.0">keys, plugins, git cache</text>
+        <rect class="dg-box" x="720" y="60" width="172" height="64" rx="6"/>
+        <text class="dg-t" x="806.0" y="80.0">LakeSail</text>
+        <text class="dg-s" x="806.0" y="96.0">Spark Connect</text>
+        <text class="dg-s" x="806.0" y="111.0">SQL builds and gates</text>
+        <rect class="dg-box" x="720" y="200" width="172" height="64" rx="6"/>
+        <text class="dg-t" x="806.0" y="228.0">Iceberg REST catalog</text>
+        <text class="dg-s" x="806.0" y="244.0">any REST catalog</text>
+        <rect class="dg-box" x="720" y="340" width="172" height="64" rx="6"/>
+        <text class="dg-t" x="806.0" y="368.0">Object storage</text>
+        <text class="dg-s" x="806.0" y="384.0">MinIO / S3-compatible</text>
+        <rect class="dg-eng" x="920" y="164" width="184" height="138" rx="10"/>
+        <text class="dg-label dg-label--read" x="932" y="186">Your engines (unchanged)</text>
+        <rect class="dg-box" x="941" y="198" width="142" height="42" rx="6"/>
+        <text class="dg-t" x="1012.0" y="223.0">Spark · Trino · Flink</text>
+        <rect class="dg-box" x="941" y="250" width="142" height="42" rx="6"/>
+        <text class="dg-t" x="1012.0" y="275.0">PyIceberg · BI tools</text>
+        <path class="dg-a" d="M150 174 C172 174 172 206 190 206"/>
+        <path class="dg-a" d="M150 254 C172 254 172 230 190 230"/>
+        <path class="dg-a" d="M316 218 C338 218 340 134 364 134"/>
+        <path class="dg-a" d="M658 126 C690 126 690 92 718 92"/>
+        <path class="dg-a" d="M672 232 H718"/>
+        <path class="dg-a" d="M806 124 V198"/>
+        <path class="dg-a" d="M806 264 V338"/>
+        <path class="dg-a" d="M892 98 C918 98 918 372 894 372"/>
+        <path class="dg-read" d="M918 232 H896"/>
+        <text class="dg-s dg-s--read" x="1012" y="322">read the catalog directly,</text>
+        <text class="dg-s dg-s--read" x="1012" y="337">IceAge is not in the way</text>
+        <text class="dg-label" x="444" y="424">Optional connections</text>
+        <rect class="dg-opt" x="352" y="436" width="158" height="54" rx="6"/>
+        <text class="dg-t" x="431.0" y="459.0">Docker daemon</text>
+        <text class="dg-s" x="431.0" y="475.0">container sandbox</text>
+        <rect class="dg-opt" x="524" y="436" width="158" height="54" rx="6"/>
+        <text class="dg-t" x="603.0" y="459.0">Git server</text>
+        <text class="dg-s" x="603.0" y="475.0">code provenance</text>
+        <rect class="dg-opt" x="696" y="436" width="158" height="54" rx="6"/>
+        <text class="dg-t" x="775.0" y="459.0">Sources</text>
+        <text class="dg-s" x="775.0" y="475.0">Postgres, MySQL, HTTP</text>
+        <rect class="dg-opt" x="868" y="436" width="158" height="54" rx="6"/>
+        <text class="dg-t" x="947.0" y="459.0">Webhooks</text>
+        <text class="dg-s" x="947.0" y="475.0">alerts, plugins</text>
+        <path class="dg-o" d="M430 352 V434"/>
+        <path class="dg-o" d="M600 352 V434"/>
+        <path class="dg-o" d="M650 352 V414 H775 V434"/>
+        <path class="dg-o" d="M650 352 V414 H947 V434"/>
+        <line class="dg-a dg-a--key" x1="352" y1="540" x2="392" y2="540"/><text class="dg-s dg-s--start" x="400" y="544">IceAge control path</text>
+        <line class="dg-read dg-a--key" x1="560" y1="540" x2="600" y2="540"/><text class="dg-s dg-s--start" x="608" y="544">your read path, unchanged</text>
+        <line class="dg-o dg-a--key" x1="800" y1="540" x2="840" y2="540"/><text class="dg-s dg-s--start" x="848" y="544">optional</text>
+      </svg>
+      <svg class="dg dg--narrow" viewBox="0 0 360 950" aria-hidden="true" focusable="false">
+        <text class="dg-label" x="10" y="16">People and tools</text>
+        <rect class="dg-box" x="10" y="24" width="160" height="48" rx="6"/>
+        <text class="dg-t" x="90.0" y="44.0">Browser</text>
+        <text class="dg-s" x="90.0" y="60.0">web UI</text>
+        <rect class="dg-box" x="190" y="24" width="160" height="48" rx="6"/>
+        <text class="dg-t" x="270.0" y="44.0">iceage CLI</text>
+        <text class="dg-s" x="270.0" y="60.0">and scripts</text>
+        <rect class="dg-box" x="90" y="108" width="180" height="48" rx="6"/>
+        <text class="dg-t" x="180.0" y="128.0">Reverse proxy</text>
+        <text class="dg-s" x="180.0" y="144.0">TLS, SSO in front</text>
+        <path class="dg-a" d="M90 72 C90 92 130 92 140 106"/>
+        <path class="dg-a" d="M270 72 C270 92 230 92 220 106"/>
+        <path class="dg-a" d="M180 156 V186"/>
+        <rect class="dg-ice" x="10" y="188" width="340" height="252" rx="10"/>
+        <text class="dg-label dg-label--ice" x="24" y="210">IceAge container · one instance</text>
+        <rect class="dg-inner" x="22" y="222" width="152" height="58" rx="6"/>
+        <text class="dg-t" x="98.0" y="247.0">API + web UI</text>
+        <text class="dg-s" x="98.0" y="263.0">port 18095</text>
+        <rect class="dg-inner" x="186" y="222" width="152" height="58" rx="6"/>
+        <text class="dg-t" x="262.0" y="247.0">Scheduler</text>
+        <text class="dg-s" x="262.0" y="263.0">cron, backports</text>
+        <rect class="dg-inner" x="22" y="292" width="152" height="58" rx="6"/>
+        <text class="dg-t" x="98.0" y="317.0">Rules and audit</text>
+        <text class="dg-s" x="98.0" y="333.0">PRs, gates, lineage</text>
+        <rect class="dg-inner" x="186" y="292" width="152" height="58" rx="6"/>
+        <text class="dg-t" x="262.0" y="317.0">Wasmtime sandbox</text>
+        <text class="dg-s" x="262.0" y="333.0">transforms, plugins</text>
+        <rect class="dg-inner" x="22" y="362" width="152" height="58" rx="6"/>
+        <text class="dg-t" x="98.0" y="387.0">state.db</text>
+        <text class="dg-s" x="98.0" y="403.0">SQLite: PRs, audit, settings</text>
+        <rect class="dg-inner" x="186" y="362" width="152" height="58" rx="6"/>
+        <text class="dg-t" x="262.0" y="387.0">Local volume</text>
+        <text class="dg-s" x="262.0" y="403.0">keys, plugins, git cache</text>
+        <rect class="dg-box" x="10" y="474" width="160" height="60" rx="6"/>
+        <text class="dg-t" x="90.0" y="492.0">LakeSail</text>
+        <text class="dg-s" x="90.0" y="508.0">Spark Connect</text>
+        <text class="dg-s" x="90.0" y="523.0">SQL builds and gates</text>
+        <rect class="dg-eng" x="190" y="460" width="166" height="92" rx="10"/>
+        <text class="dg-label dg-label--read" x="197" y="478">Your engines (unchanged)</text>
+        <text class="dg-t" x="273" y="504">Spark · Trino · Flink</text>
+        <text class="dg-t" x="273" y="526">PyIceberg · BI tools</text>
+        <rect class="dg-box" x="10" y="600" width="340" height="52" rx="6"/>
+        <text class="dg-t" x="180.0" y="622.0">Iceberg REST catalog</text>
+        <text class="dg-s" x="180.0" y="638.0">any REST catalog</text>
+        <rect class="dg-box" x="10" y="700" width="340" height="52" rx="6"/>
+        <text class="dg-t" x="180.0" y="722.0">Object storage</text>
+        <text class="dg-s" x="180.0" y="738.0">MinIO / S3-compatible</text>
+        <path class="dg-a" d="M90 440 V472"/>
+        <path class="dg-a" d="M180 440 V598"/>
+        <path class="dg-a" d="M90 534 V598"/>
+        <path class="dg-a" d="M10 520 H4 V726 H8"/>
+        <path class="dg-a" d="M180 652 V698"/>
+        <path class="dg-read" d="M273 552 V598"/>
+        <text class="dg-label" x="10" y="790">Optional: IceAge can also connect to</text>
+        <rect class="dg-opt" x="10" y="800" width="165" height="48" rx="6"/>
+        <text class="dg-t" x="92.5" y="820.0">Docker daemon</text>
+        <text class="dg-s" x="92.5" y="836.0">container sandbox</text>
+        <rect class="dg-opt" x="185" y="800" width="165" height="48" rx="6"/>
+        <text class="dg-t" x="267.5" y="820.0">Git server</text>
+        <text class="dg-s" x="267.5" y="836.0">code provenance</text>
+        <rect class="dg-opt" x="10" y="856" width="165" height="48" rx="6"/>
+        <text class="dg-t" x="92.5" y="876.0">Sources</text>
+        <text class="dg-s" x="92.5" y="892.0">Postgres, MySQL, HTTP</text>
+        <rect class="dg-opt" x="185" y="856" width="165" height="48" rx="6"/>
+        <text class="dg-t" x="267.5" y="876.0">Webhooks</text>
+        <text class="dg-s" x="267.5" y="892.0">alerts, plugins</text>
+        <line class="dg-a dg-a--key" x1="10" y1="934" x2="40" y2="934"/><text class="dg-s dg-s--start" x="46" y="938">IceAge control path</text>
+        <line class="dg-read dg-a--key" x1="190" y1="934" x2="220" y2="934"/><text class="dg-s dg-s--start" x="226" y="938">your reads</text>
+      </svg>
+      <figcaption id="deploy-cap">An on-premises install of IceAge v0.1. People reach IceAge through your reverse proxy; IceAge talks to your catalog and LakeSail; your engines read the catalog exactly as before.</figcaption>
+    </figure>
+    <dl class="visually-hidden">
+      <dt>People and tools</dt><dd>A browser (the web UI) and the iceage CLI reach IceAge through a reverse proxy that terminates TLS.</dd>
+      <dt>IceAge container, one instance</dt><dd>API and web UI on port 18095, the scheduler, PR rules with the audit chain and lineage, a Wasmtime sandbox, state.db in SQLite and a local volume for keys, plugins and the git cache.</dd>
+      <dt>Iceberg REST catalog</dt><dd>IceAge reads history, creates PR branches, fast-forwards main on merge and reverts through it. It stores data in MinIO or S3-compatible object storage.</dd>
+      <dt>LakeSail (Spark Connect)</dt><dd>IceAge runs SQL builds and quality gates on it. LakeSail writes to the catalog and object storage.</dd>
+      <dt>Your engines, unchanged</dt><dd>Spark, Trino, Flink, PyIceberg and BI tools read the catalog directly. IceAge is not in the read path.</dd>
+      <dt>Optional connections</dt><dd>A Docker daemon for a container sandbox, a git server, sources such as Postgres, MySQL and HTTP APIs, and webhooks.</dd>
+    </dl>
+
+    <div class="deploy__grid">
+      <div>
+        <h3>Hardening an on-prem install</h3>
+        <ul class="ticks">
+          <li><b>Turn on enforced auth.</b> Run with <code>ICEAGE_AUTH_MODE=enforced</code> and API tokens; the default dev mode trusts any caller.</li>
+          <li><b>Terminate TLS at your reverse proxy.</b> IceAge does not serve TLS itself, and does not verify OIDC tokens yet, so put SSO in front of the proxy.</li>
+          <li><b>Protect <code>state.db</code> and back it up.</b> It holds catalog and route secrets in plain text.</li>
+          <li><b>Export the audit chain</b> and keep its head hash outside IceAge, so someone with database access cannot quietly rewrite it.</li>
+          <li><b>Run one instance.</b> v0.1 keeps all state, including the scheduler lease, in SQLite.</li>
+        </ul>
+      </div>
+      <aside class="serverless" aria-labelledby="serverless-title">
+        <p class="serverless__tag">Idea, not built</p>
+        <h3 id="serverless-title">Serverless?</h3>
+        <p>The review rules already compile to WebAssembly and run in your browser: the playground is that code. IceAge has also run pull requests, merges and reverts against Cloudflare's serverless Basin Catalog.</p>
+        <p>What is missing: a hosted state backend, a cron-driven scheduler tick, and build containers that start on demand.</p>
+        <p><a href="https://github.com/javaids33/iceage/blob/main/docs/DEPLOYMENT.md">Read the design notes in DEPLOYMENT.md</a></p>
+      </aside>
+    </div>
+  </div>
+</section>
+
 <section class="section section--plain" id="quickstart" aria-labelledby="qs-title">
   <div class="wrap quick">
     <div class="quick__text">
