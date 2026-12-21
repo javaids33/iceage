@@ -1506,7 +1506,10 @@ mod tests {
     #[test]
     fn unchanged_scheduled_run_counts_as_fresh_until_main_moves() {
         let db = StateDb::open_in_memory().unwrap();
-        let now = Utc::now();
+        // 30 s into a minute, so the check 20 s ago is after this minute's cron fire. (With the
+        // wall clock, a minute boundary inside those 20 s made the run due and the test flaky.)
+        let minute_ms = Utc::now().timestamp_millis() / 60_000 * 60_000;
+        let now = DateTime::<Utc>::from_timestamp_millis(minute_ms + 30_000).unwrap();
         let old_commit_ms = now.timestamp_millis() - 10 * 60_000;
         let checked_ms = now.timestamp_millis() - 20_000;
         let fresh = |last: Option<i64>| {
