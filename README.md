@@ -225,7 +225,8 @@ gives the IceAge container control of the host's Docker daemon.
 
 ### 2. Build and run from source
 
-Prerequisites: **Rust (stable)**, **Node.js 20+**, and `protoc` (Protocol Buffers compiler).
+Prerequisites: **Rust (stable)** and **Node.js 20+**. `protoc` is not needed: the Spark Connect
+messages IceAge uses are defined directly in Rust.
 
 From the repository root:
 

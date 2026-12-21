@@ -17,8 +17,6 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 You need:
 
 - **Rust** (stable), with `rustfmt` and `clippy` (`rustup component add rustfmt clippy`)
-- **`protoc`**, the Protocol Buffers compiler (`protobuf-compiler` on Debian/Ubuntu, `protobuf`
-  on Homebrew)
 - **Node.js 20+** and npm, for the web UI
 - **Python 3.12** for the starter plugin tests
 - **Docker** with Compose v2, to run the quickstart stack
