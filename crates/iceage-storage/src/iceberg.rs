@@ -874,10 +874,17 @@ impl IcebergRestClient {
         self.commit_table(&ns, &table, &req).await
     }
 
+    /// Point `main` back at `snapshot_id`.
+    ///
+    /// With `expected_main = Some(id)` the commit carries `assert-ref-snapshot-id` for `main`, so
+    /// the catalog refuses it if another writer moved `main` after the caller decided what to roll
+    /// back; the refusal comes back as [`IceAgeError::Conflict`] naming both snapshots, and the
+    /// newer commit is kept.
     pub async fn rollback_to_snapshot(
         &self,
         fqn: &str,
         snapshot_id: i64,
+        expected_main: Option<i64>,
     ) -> Result<CommitTableResponse> {
         let (ns, table) = TableIdent::parse(fqn)?;
         let loaded = self.load_table(&ns, &table).await?;
@@ -886,6 +893,12 @@ impl IcebergRestClient {
                 "snapshot {snapshot_id} not found on {fqn}"
             )));
         }
+        let current_main = loaded.metadata.refs.get("main").map(|r| r.snapshot_id);
+        if let Some(expected) = expected_main {
+            if current_main != Some(expected) {
+                return Err(rollback_refused(fqn, expected, current_main));
+            }
+        }
         let mut updates = vec![serde_json::json!({
             "action": "set-snapshot-ref",
             "ref-name": "main",
@@ -893,11 +906,34 @@ impl IcebergRestClient {
             "snapshot-id": snapshot_id,
         })];
         updates.extend(schema_update_for(&loaded.metadata, snapshot_id));
+        let requirements = expected_main
+            .map(|expected| {
+                vec![serde_json::json!({
+                    "type": "assert-ref-snapshot-id",
+                    "ref": "main",
+                    "snapshot-id": expected,
+                })]
+            })
+            .unwrap_or_default();
         let req = CommitTableRequest {
-            requirements: vec![],
+            requirements,
             updates,
         };
-        self.commit_table(&ns, &table, &req).await
+        match self.commit_table(&ns, &table, &req).await {
+            Err(IceAgeError::Conflict(_)) if expected_main.is_some() => {
+                let now = self
+                    .load_table(&ns, &table)
+                    .await
+                    .ok()
+                    .and_then(|l| l.metadata.refs.get("main").map(|r| r.snapshot_id));
+                Err(rollback_refused(
+                    fqn,
+                    expected_main.unwrap_or_default(),
+                    now,
+                ))
+            }
+            other => other,
+        }
     }
 
     pub async fn set_properties(
@@ -1316,6 +1352,48 @@ pub fn arrow_schema_to_iceberg_fields(
 
 /// `set-current-schema` update that makes the table's current schema the one `snapshot_id`
 /// was written with, when it differs (used whenever `main` moves).
+/// Error for a rollback that the `main` assertion refused. Callers match on the
+/// `ROLLBACK_REFUSED_MARKER` text to tell it apart from other conflicts.
+fn rollback_refused(fqn: &str, expected: i64, current: Option<i64>) -> IceAgeError {
+    IceAgeError::Conflict(format!(
+        "{ROLLBACK_REFUSED_MARKER}: main on {fqn} moved since the rollback was planned (expected snapshot {expected}, main is now {}); nothing was changed, so the newer commit is kept",
+        current
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "absent".to_string())
+    ))
+}
+
+/// Start of the message of a rollback refused because `main` moved.
+pub const ROLLBACK_REFUSED_MARKER: &str = "rollback refused";
+
+/// True for errors that mean "another writer committed first": a REST `409 CommitFailed`, or the
+/// `400` some catalogs (the Iceberg reference implementation among them) return when two writers
+/// computed the same sequence number. Both are safe to retry after re-reading the table.
+pub fn is_commit_conflict(err: &IceAgeError) -> bool {
+    match err {
+        IceAgeError::Conflict(_) => true,
+        IceAgeError::Iceberg(msg) => {
+            msg.contains("older than last sequence number")
+                || msg.contains("CommitFailedException")
+                || msg.contains("Requirement failed")
+        }
+        _ => false,
+    }
+}
+
+/// Retries after a commit conflict: at most this many extra attempts.
+pub const COMMIT_CONFLICT_RETRIES: usize = 3;
+
+/// Sleep before retry `attempt` (1-based): 50 ms × attempt plus up to 150 ms of jitter, so two
+/// writers that collided do not collide again in lock-step.
+pub async fn commit_retry_backoff(attempt: usize) {
+    let jitter = (Uuid::new_v4().as_u128() % 150) as u64;
+    tokio::time::sleep(std::time::Duration::from_millis(
+        50 * attempt as u64 + jitter,
+    ))
+    .await;
+}
+
 fn schema_update_for(metadata: &TableMetadata, snapshot_id: i64) -> Option<serde_json::Value> {
     let sid = metadata.snapshot_by_id(snapshot_id)?.schema_id?;
     if sid == metadata.current_schema_id || !metadata.schemas.iter().any(|s| s.schema_id == sid) {
@@ -1454,45 +1532,96 @@ pub async fn scan_table(
     Ok(batches)
 }
 
+/// What a snapshot write expects of the ref it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefExpectation {
+    /// The rows written are the whole new content of the ref, so after another writer moves it
+    /// the write is simply re-applied on top (last writer wins, as before).
+    Latest,
+    /// The rows were computed from this ref position (`None`: the ref did not exist). If the ref
+    /// moved, the write fails with [`IceAgeError::Conflict`] so the caller can recompute.
+    Exactly(Option<i64>),
+}
+
 /// Write Arrow RecordBatches directly to Parquet + Iceberg Avro manifest + manifest-list
 /// via `StorageRouter` and commit an `OVERWRITE` snapshot onto `branch` (or `"main"`) via Iceberg REST.
 /// Enables full branch/PR/write parity on non-Sail catalogs like `site-b`.
+///
+/// The commit asserts the ref's current snapshot. When another writer commits first (a REST 409,
+/// or the "sequence number … older than last sequence number" refusal), the table is re-read and
+/// the snapshot re-applied with a fresh sequence number and parent, at most
+/// [`COMMIT_CONFLICT_RETRIES`] times with jitter.
 pub async fn write_arrow_snapshot(
     rest: &IcebergRestClient,
     router: &StorageRouter,
     fqn: &str,
     branch: Option<&str>,
     batches: &[RecordBatch],
-    mut summary_props: BTreeMap<String, String>,
+    summary_props: BTreeMap<String, String>,
+) -> Result<i64> {
+    write_arrow_snapshot_with(
+        rest,
+        router,
+        fqn,
+        branch,
+        batches,
+        summary_props,
+        RefExpectation::Latest,
+    )
+    .await
+}
+
+/// [`write_arrow_snapshot`] with an explicit expectation of where the ref is.
+pub async fn write_arrow_snapshot_with(
+    rest: &IcebergRestClient,
+    router: &StorageRouter,
+    fqn: &str,
+    branch: Option<&str>,
+    batches: &[RecordBatch],
+    summary_props: BTreeMap<String, String>,
+    expect: RefExpectation,
 ) -> Result<i64> {
     let (loaded, aligned) = rest.align_arrow_to_table(fqn, batches).await?;
-    let meta = loaded.metadata;
-    let location = meta.location.trim_end_matches('/');
+    commit_arrow_snapshot(
+        rest,
+        router,
+        fqn,
+        branch,
+        &aligned,
+        summary_props,
+        expect,
+        loaded.metadata,
+    )
+    .await
+}
+
+/// Commit already-aligned batches, starting from `meta` as the caller last saw it. Public so
+/// tests can hand in stale metadata and exercise the conflict retry deterministically.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_arrow_snapshot(
+    rest: &IcebergRestClient,
+    router: &StorageRouter,
+    fqn: &str,
+    branch: Option<&str>,
+    aligned: &[RecordBatch],
+    mut summary_props: BTreeMap<String, String>,
+    expect: RefExpectation,
+    mut meta: TableMetadata,
+) -> Result<i64> {
+    let location = meta.location.trim_end_matches('/').to_string();
     let branch_name = branch.unwrap_or("main");
     validate_identifier(branch_name, false)?;
 
-    let parent_snapshot_id = meta
-        .refs
-        .get(branch_name)
-        .map(|r| r.snapshot_id)
-        .or(meta.current_snapshot_id)
-        .filter(|id| *id > 0);
-
-    let seq_num = meta.last_sequence_number + 1;
     let snapshot_id = generate_snapshot_id();
-    let timestamp_ms = Utc::now().timestamp_millis();
 
-    let total_rows: i64 = aligned
-        .iter()
-        .map(|b| b.num_rows() as i64)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .sum();
+    let total_rows: i64 = aligned.iter().map(|b| b.num_rows() as i64).sum();
 
     let current_schema = meta
         .current_schema()
         .cloned()
         .ok_or_else(|| IceAgeError::Iceberg(format!("table {fqn} missing current schema")))?;
+    let schema_id = meta.current_schema_id;
     let field_ids: std::collections::HashMap<&str, i32> = current_schema
         .fields
         .iter()
@@ -1524,7 +1653,7 @@ pub async fn write_arrow_snapshot(
             let props = WriterProperties::builder().build();
             let mut writer = ArrowWriter::try_new(&mut pq_buf, pq_schema.clone(), Some(props))
                 .map_err(|e| IceAgeError::Iceberg(format!("Parquet writer init failed: {e}")))?;
-            for b in &aligned {
+            for b in aligned {
                 if b.num_rows() > 0 {
                     let batch_with_ids =
                         RecordBatch::try_new(pq_schema.clone(), b.columns().to_vec()).map_err(
@@ -1544,73 +1673,129 @@ pub async fn write_arrow_snapshot(
         router.put_bytes(&pq_path, pq_buf).await?;
         data_file_entries.push((pq_path, total_rows, pq_len));
     }
-
-    let manifest_bytes =
-        encode_manifest_avro(snapshot_id, seq_num, &current_schema, &data_file_entries)?;
-    let manifest_len = manifest_bytes.len() as i64;
-    let manifest_path = format!(
-        "{location}/metadata/{snapshot_id}-{}-m0.avro",
-        Uuid::new_v4()
-    );
-    router.put_bytes(&manifest_path, manifest_bytes).await?;
-
     let added_files = data_file_entries.len() as i32;
-    let ml_bytes = encode_manifest_list_avro(
-        &manifest_path,
-        manifest_len,
-        seq_num,
-        snapshot_id,
-        parent_snapshot_id,
-        added_files,
-        total_rows,
-    )?;
-    let ml_path = format!(
-        "{location}/metadata/snap-{snapshot_id}-1-{}.avro",
-        Uuid::new_v4()
-    );
-    router.put_bytes(&ml_path, ml_bytes).await?;
 
     summary_props.insert("operation".into(), "overwrite".into());
     summary_props.insert("added-data-files".into(), added_files.to_string());
     summary_props.insert("added-records".into(), total_rows.to_string());
     summary_props.insert("total-records".into(), total_rows.to_string());
     summary_props.insert("total-data-files".into(), added_files.to_string());
-
-    let mut snap_obj = serde_json::Map::new();
-    snap_obj.insert("snapshot-id".into(), serde_json::json!(snapshot_id));
-    if let Some(pid) = parent_snapshot_id {
-        snap_obj.insert("parent-snapshot-id".into(), serde_json::json!(pid));
-    }
-    snap_obj.insert("sequence-number".into(), serde_json::json!(seq_num));
-    snap_obj.insert("timestamp-ms".into(), serde_json::json!(timestamp_ms));
-    snap_obj.insert("manifest-list".into(), serde_json::json!(ml_path));
-    snap_obj.insert("summary".into(), serde_json::json!(summary_props));
-    snap_obj.insert(
-        "schema-id".into(),
-        serde_json::json!(meta.current_schema_id),
-    );
-
     let (ns, table) = TableIdent::parse(fqn)?;
-    rest.commit_table(
-        &ns,
-        &table,
-        &CommitTableRequest {
-            requirements: vec![],
-            updates: vec![
-                serde_json::json!({
-                    "action": "add-snapshot",
-                    "snapshot": serde_json::Value::Object(snap_obj),
-                }),
-                serde_json::json!({
-                    "action": "set-snapshot-ref",
-                    "ref-name": branch_name,
-                    "type": "branch",
-                    "snapshot-id": snapshot_id,
-                }),
-            ],
-        },
-    )
-    .await?;
+
+    let mut attempt = 0usize;
+    loop {
+        if attempt > 0 {
+            commit_retry_backoff(attempt).await;
+            meta = rest.load_table(&ns, &table).await?.metadata;
+            if meta.current_schema_id != schema_id {
+                return Err(IceAgeError::Conflict(format!(
+                    "schema of {fqn} changed from {schema_id} to {} while writing; not retried",
+                    meta.current_schema_id
+                )));
+            }
+        }
+        let ref_snapshot = meta.refs.get(branch_name).map(|r| r.snapshot_id);
+        if let RefExpectation::Exactly(expected) = expect {
+            if ref_snapshot != expected {
+                return Err(IceAgeError::Conflict(format!(
+                    "{branch_name} on {fqn} moved while writing (expected {}, now {})",
+                    expected
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "absent".into()),
+                    ref_snapshot
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "absent".into()),
+                )));
+            }
+        }
+        let parent_snapshot_id = ref_snapshot
+            .or(meta.current_snapshot_id)
+            .filter(|id| *id > 0);
+        let seq_num = meta.last_sequence_number + 1;
+        let timestamp_ms = Utc::now().timestamp_millis();
+
+        let manifest_bytes =
+            encode_manifest_avro(snapshot_id, seq_num, &current_schema, &data_file_entries)?;
+        let manifest_len = manifest_bytes.len() as i64;
+        let manifest_path = format!(
+            "{location}/metadata/{snapshot_id}-{}-m0.avro",
+            Uuid::new_v4()
+        );
+        router.put_bytes(&manifest_path, manifest_bytes).await?;
+
+        let ml_bytes = encode_manifest_list_avro(
+            &manifest_path,
+            manifest_len,
+            seq_num,
+            snapshot_id,
+            parent_snapshot_id,
+            added_files,
+            total_rows,
+        )?;
+        let ml_path = format!(
+            "{location}/metadata/snap-{snapshot_id}-1-{}.avro",
+            Uuid::new_v4()
+        );
+        router.put_bytes(&ml_path, ml_bytes).await?;
+
+        let mut snap_obj = serde_json::Map::new();
+        snap_obj.insert("snapshot-id".into(), serde_json::json!(snapshot_id));
+        if let Some(pid) = parent_snapshot_id {
+            snap_obj.insert("parent-snapshot-id".into(), serde_json::json!(pid));
+        }
+        snap_obj.insert("sequence-number".into(), serde_json::json!(seq_num));
+        snap_obj.insert("timestamp-ms".into(), serde_json::json!(timestamp_ms));
+        snap_obj.insert("manifest-list".into(), serde_json::json!(ml_path));
+        snap_obj.insert("summary".into(), serde_json::json!(summary_props));
+        snap_obj.insert("schema-id".into(), serde_json::json!(schema_id));
+
+        // Assert the ref has not moved since `meta` was read. A ref that does not exist yet (a
+        // fresh build branch) carries no requirement; the sequence-number check covers it.
+        let requirements = ref_snapshot
+            .map(|sid| {
+                vec![serde_json::json!({
+                    "type": "assert-ref-snapshot-id",
+                    "ref": branch_name,
+                    "snapshot-id": sid,
+                })]
+            })
+            .unwrap_or_default();
+
+        let res = rest
+            .commit_table(
+                &ns,
+                &table,
+                &CommitTableRequest {
+                    requirements,
+                    updates: vec![
+                        serde_json::json!({
+                            "action": "add-snapshot",
+                            "snapshot": serde_json::Value::Object(snap_obj),
+                        }),
+                        serde_json::json!({
+                            "action": "set-snapshot-ref",
+                            "ref-name": branch_name,
+                            "type": "branch",
+                            "snapshot-id": snapshot_id,
+                        }),
+                    ],
+                },
+            )
+            .await;
+        match res {
+            Ok(_) => break,
+            Err(e) if is_commit_conflict(&e) && attempt < COMMIT_CONFLICT_RETRIES => {
+                attempt += 1;
+                tracing::warn!(
+                    table = fqn,
+                    branch = branch_name,
+                    attempt,
+                    "commit conflict, re-reading the table and retrying: {e}"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
     if branch_name != "main" {
         rest.sync_current_schema_to_main(fqn).await?;
     }

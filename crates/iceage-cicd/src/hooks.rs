@@ -22,7 +22,7 @@ use iceage_core::{IceAgeError, Result};
 use iceage_exec::polyglot::PolyglotConfig;
 use iceage_exec::runner::{reproduce_snapshot, ExecContext};
 use iceage_exec::sail::{CatalogBridge, SailClient};
-use iceage_storage::db::{HookExecutionRecord, HookRecord, StateDb};
+use iceage_storage::db::{HookExecutionRecord, HookRecord, NewAuditEvent, StateDb};
 use iceage_storage::iceberg::{scan_table, IcebergRestClient, HOLD_PROPERTY};
 use iceage_storage::routes::StorageRouter;
 
@@ -345,12 +345,40 @@ impl HookEngine {
             let mut rolled_back_targets = Vec::new();
             let mut rollback_errors = Vec::new();
 
+            let mut rollback_refused = Vec::new();
             for target in ctx.targets {
                 if let Some(&base_snap) = base_snapshots.get(target) {
-                    if let Err(e) = bridge.rollback_to_snapshot(target, base_snap).await {
-                        rollback_errors.push(format!("{target}: rollback failed: {e}"));
-                    } else {
-                        rolled_back_targets.push((target.clone(), base_snap));
+                    // Only undo our own merge: assert `main` is still the snapshot we merged, so
+                    // a write that landed in between is never discarded.
+                    let merged = head_snapshots.get(target).copied();
+                    match bridge.rollback_to_snapshot(target, base_snap, merged).await {
+                        Ok(()) => rolled_back_targets.push((target.clone(), base_snap)),
+                        Err(e @ IceAgeError::Conflict(_)) => {
+                            rollback_errors.push(format!("{target}: {e}"));
+                            rollback_refused.push(target.clone());
+                            if let Err(ae) = self.db.append_audit_event(NewAuditEvent {
+                                actor: "iceage".to_string(),
+                                actor_role: "system".to_string(),
+                                auth_method: "internal".to_string(),
+                                action: "table.auto_rollback".to_string(),
+                                resource_type: "table".to_string(),
+                                resource_id: Some(target.clone()),
+                                catalog_id: Some(ctx.catalog_id.to_string()),
+                                outcome: "REFUSED".to_string(),
+                                status_code: 409,
+                                details_json: serde_json::json!({
+                                    "context_id": ctx.context_id,
+                                    "rollback_to_snapshot_id": base_snap.to_string(),
+                                    "expected_main_snapshot_id": merged.map(|m| m.to_string()),
+                                    "reason": redact_secrets(&e.to_string()),
+                                }),
+                            }) {
+                                tracing::warn!("failed appending audit event: {ae}");
+                            }
+                        }
+                        Err(e) => {
+                            rollback_errors.push(format!("{target}: rollback failed: {e}"));
+                        }
                     }
                 }
                 let mut props = BTreeMap::new();
@@ -369,7 +397,7 @@ impl HookEngine {
                 point: "post-merge".to_string(),
                 context_id: ctx.context_id.to_string(),
                 status: "FAILED".to_string(),
-                auto_rolled_back: true,
+                auto_rolled_back: rollback_refused.is_empty(),
                 output_text: redact_secrets(&if rollback_errors.is_empty() {
                     reason.clone()
                 } else {
@@ -387,15 +415,30 @@ impl HookEngine {
                     category: AlertCategory::HookFailure,
                     catalog_id: Some(ctx.catalog_id.to_string()),
                     asset_fqn: ctx.targets.first().cloned(),
-                    title: format!("Critical post-merge hook '{hook_name}' failed — auto-rolled back"),
-                    message: format!(
-                        "Targets [{}] were rolled back to base snapshots and placed on hold ({HOLD_PROPERTY}=true): {reason}",
-                        ctx.targets.join(", ")
-                    ),
+                    title: if rollback_refused.is_empty() {
+                        format!("Critical post-merge hook '{hook_name}' failed — auto-rolled back")
+                    } else {
+                        format!(
+                            "Critical post-merge hook '{hook_name}' failed — rollback refused, main moved"
+                        )
+                    },
+                    message: if rollback_refused.is_empty() {
+                        format!(
+                            "Targets [{}] were rolled back to base snapshots and placed on hold ({HOLD_PROPERTY}=true): {reason}",
+                            ctx.targets.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "Targets [{}] were placed on hold ({HOLD_PROPERTY}=true). Not rolled back because main moved after the merge (a newer commit is kept): [{}]. {reason}",
+                            ctx.targets.join(", "),
+                            rollback_refused.join(", ")
+                        )
+                    },
                     details_json: serde_json::json!({
                         "context_id": ctx.context_id,
                         "hook": hook_name,
                         "rolled_back": rolled_back_targets,
+                        "rollback_refused": rollback_refused,
                         "hold": true,
                         "errors": rollback_errors,
                     }),
@@ -404,8 +447,15 @@ impl HookEngine {
 
             return Err(IceAgeError::HookFailed {
                 hook: hook_name,
-                message: reason,
-                auto_rolled_back: true,
+                message: if rollback_refused.is_empty() {
+                    reason
+                } else {
+                    format!(
+                        "{reason} (rollback refused, main moved: {})",
+                        rollback_refused.join(", ")
+                    )
+                },
+                auto_rolled_back: rollback_refused.is_empty(),
             });
         }
 
@@ -997,9 +1047,10 @@ pub(crate) mod test_helpers {
                         == Some("assert-ref-snapshot-id")
                     {
                         let ref_name = requirement["ref"].as_str().unwrap();
-                        let expected = requirement["snapshot-id"].as_i64().unwrap();
+                        // `null` asserts that the ref does not exist (Iceberg REST spec).
+                        let expected = requirement["snapshot-id"].as_i64();
                         let actual = meta.refs.get(ref_name).map(|r| r.snapshot_id);
-                        if actual != Some(expected) {
+                        if actual != expected {
                             return ("409 Conflict", serde_json::json!({"error": "ref moved"}));
                         }
                     }
@@ -1025,6 +1076,19 @@ pub(crate) mod test_helpers {
                         "add-snapshot" => {
                             let snap: iceage_storage::iceberg::Snapshot =
                                 serde_json::from_value(upd["snapshot"].clone()).unwrap();
+                            // Same check as Iceberg's TableMetadata.Builder.addSnapshot: two
+                            // writers that read the same metadata pick the same number.
+                            if snap.parent_snapshot_id.is_some()
+                                && snap.sequence_number <= meta.last_sequence_number
+                            {
+                                return (
+                                    "400 Bad Request",
+                                    serde_json::json!({"error": {"message": format!(
+                                        "Cannot add snapshot with sequence number {} older than last sequence number {}",
+                                        snap.sequence_number, meta.last_sequence_number
+                                    ), "type": "BadRequestException", "code": 400}}),
+                                );
+                            }
                             meta.last_sequence_number =
                                 meta.last_sequence_number.max(snap.sequence_number);
                             meta.snapshots.push(snap);
@@ -1541,5 +1605,251 @@ mod tests {
         assert_eq!(execs[0].hook_id, hook.id);
         assert_eq!(execs[0].status, "FAILED");
         assert!(execs[0].output_text.contains("timed out"));
+    }
+
+    fn rev_batch(v: f64) -> RecordBatch {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("revenue", DataType::Float64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Float64Array::from(vec![v])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// B10: a post-merge rollback only undoes our own merge. If another writer moved `main`
+    /// after the merge, the rollback is refused, the newer commit stays, and the refusal is
+    /// audited.
+    #[tokio::test]
+    async fn auto_rollback_is_refused_when_main_moved_after_the_merge() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let hooks = HookEngine::new(db.clone());
+        let (rest_url, _state) = test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let target = "mart.rev".to_string();
+        let w = |v: f64| {
+            let (rest, router, target) = (&rest, &router, target.clone());
+            async move {
+                write_arrow_snapshot(
+                    rest,
+                    router,
+                    &target,
+                    Some("main"),
+                    &[rev_batch(v)],
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let base_snap = w(100.0).await;
+        let merged = w(10.0).await; // fails the 20% rule
+        let concurrent = w(105.0).await; // another writer lands after the merge
+
+        let err = hooks
+            .run_post_merge_and_enforce(
+                &HookContext {
+                    context_id: "sched-run-1",
+                    catalog_id: "site-b",
+                    targets: std::slice::from_ref(&target),
+                    branch: Some("main"),
+                    sail: None,
+                    plugins: None,
+                },
+                &rest,
+                &router,
+                &Keyring::default(),
+                &alerts,
+                &BTreeMap::from([(target.clone(), base_snap)]),
+                &BTreeMap::from([(target.clone(), merged)]),
+                &[AfterRule {
+                    check: "max_change".into(),
+                    column: Some("revenue".into()),
+                    percent: Some(20.0),
+                }],
+                false,
+                &PolyglotConfig::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IceAgeError::HookFailed {
+                    auto_rolled_back: false,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let meta = rest.load_table_fqn(&target).await.unwrap().metadata;
+        assert_eq!(
+            meta.current_snapshot().unwrap().snapshot_id,
+            concurrent,
+            "the concurrent commit must survive"
+        );
+        assert!(
+            meta.is_held(),
+            "the failed rules still put the table on hold"
+        );
+
+        let audit = db
+            .list_audit_events(50, None, Some("table.auto_rollback"), None)
+            .unwrap();
+        let refused = audit
+            .iter()
+            .find(|e| e.action == "table.auto_rollback")
+            .expect("refused rollback is audited");
+        assert_eq!(refused.outcome, "REFUSED");
+        assert_eq!(refused.resource_id.as_deref(), Some("mart.rev"));
+        let execs = hooks.list_executions().unwrap();
+        assert!(!execs[0].auto_rolled_back);
+        let open = alerts.list_alerts(Some("OPEN")).unwrap();
+        assert!(
+            open[0].title.contains("rollback refused"),
+            "{}",
+            open[0].title
+        );
+    }
+
+    /// B10, revert path: `rollback_to_snapshot` with the `main` the caller saw refuses when
+    /// `main` has moved, and changes nothing.
+    #[tokio::test]
+    async fn rollback_with_stale_main_is_refused() {
+        let (rest_url, _state) = test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let mut snaps = Vec::new();
+        for v in [1.0, 2.0, 3.0] {
+            snaps.push(
+                write_arrow_snapshot(
+                    &rest,
+                    &router,
+                    "mart.t",
+                    Some("main"),
+                    &[rev_batch(v)],
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        // Planned against snaps[1], but snaps[2] landed meanwhile.
+        let err = rest
+            .rollback_to_snapshot("mart.t", snaps[0], Some(snaps[1]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains(iceage_storage::iceberg::ROLLBACK_REFUSED_MARKER),
+            "{err}"
+        );
+        let meta = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        assert_eq!(meta.current_snapshot().unwrap().snapshot_id, snaps[2]);
+
+        // With the right expectation it goes through.
+        rest.rollback_to_snapshot("mart.t", snaps[0], Some(snaps[2]))
+            .await
+            .unwrap();
+        let meta = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        assert_eq!(meta.current_snapshot().unwrap().snapshot_id, snaps[0]);
+    }
+
+    /// B8: two writers that read the same metadata pick the same sequence number; the loser
+    /// re-reads and re-applies instead of failing.
+    #[tokio::test]
+    async fn snapshot_write_retries_after_sequence_number_conflict() {
+        use iceage_storage::iceberg::{commit_arrow_snapshot, RefExpectation};
+        let (rest_url, _state) = test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let base = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("main"),
+            &[rev_batch(1.0)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        // Writer A reads the table...
+        let (stale, aligned) = rest
+            .align_arrow_to_table("mart.t", &[rev_batch(2.0)])
+            .await
+            .unwrap();
+        // ...writer B (a PR build) commits on its own branch first...
+        let other = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("pr_1"),
+            &[rev_batch(3.0)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        // ...so A's first commit is refused ("older than last sequence number") and retried.
+        let mine = commit_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("sched_1"),
+            &aligned,
+            BTreeMap::new(),
+            RefExpectation::Latest,
+            stale.metadata,
+        )
+        .await
+        .unwrap();
+        let meta = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        assert_eq!(meta.refs["sched_1"].snapshot_id, mine);
+        assert_eq!(meta.refs["pr_1"].snapshot_id, other);
+        assert_eq!(meta.refs["main"].snapshot_id, base);
+        let seq = |id: i64| meta.snapshot_by_id(id).unwrap().sequence_number;
+        assert!(
+            seq(mine) > seq(other),
+            "re-applied with a fresh sequence number"
+        );
+
+        // A write computed from a ref position that has since moved is not re-applied blindly.
+        let (stale, aligned) = rest
+            .align_arrow_to_table("mart.t", &[rev_batch(4.0)])
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("main"),
+            &[rev_batch(5.0)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let err = commit_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("main"),
+            &aligned,
+            BTreeMap::new(),
+            RefExpectation::Exactly(Some(base)),
+            stale.metadata,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
     }
 }

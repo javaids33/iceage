@@ -1240,6 +1240,9 @@ pub async fn revert_table(
     hold: bool,
 ) -> Result<RevertOutcome> {
     let mut plan: BTreeMap<String, i64> = BTreeMap::new();
+    // `main` of each target as it was when the plan was made: the rollback asserts it, so a
+    // commit that lands while pre-rollback hooks run is not silently discarded.
+    let mut expected_main: BTreeMap<String, i64> = BTreeMap::new();
 
     if let Some(rid) = run_id {
         // Discover all tables in catalog whose current snapshot (or history) matches `table-code.run == rid`
@@ -1263,6 +1266,7 @@ pub async fn revert_table(
                     .unwrap_or(false);
                 if matches_run {
                     let prev = find_prior_code_snapshot(&loaded.metadata, cur.snapshot_id)?;
+                    expected_main.insert(fqn.clone(), cur.snapshot_id);
                     plan.insert(fqn, prev);
                 }
             }
@@ -1278,6 +1282,9 @@ pub async fn revert_table(
         })?;
         validate_identifier(fqn, true)?;
         let loaded = ctx.rest.load_table_fqn(fqn).await?;
+        if let Some(cur) = loaded.metadata.current_snapshot() {
+            expected_main.insert(fqn.to_string(), cur.snapshot_id);
+        }
         let snap_id = match target_snapshot_id {
             Some(id) => {
                 if loaded.metadata.snapshot_by_id(id).is_none() {
@@ -1320,7 +1327,9 @@ pub async fn revert_table(
     };
 
     for (fqn, snap_id) in &plan {
-        bridge.rollback_to_snapshot(fqn, *snap_id).await?;
+        bridge
+            .rollback_to_snapshot(fqn, *snap_id, expected_main.get(fqn).copied())
+            .await?;
         if hold {
             let mut props = BTreeMap::new();
             props.insert(HOLD_PROPERTY.to_string(), "true".to_string());

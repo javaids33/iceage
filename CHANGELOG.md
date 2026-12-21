@@ -4,6 +4,17 @@
 
 ### Fixed
 
+- **Rollbacks and reverts no longer overwrite a newer commit (B10).** The post-merge auto-rollback
+  and `iceage revert` / `POST …/revert` now commit with `assert-ref-snapshot-id` on `main` (the
+  merged snapshot, or `main` as it was when the revert was planned). If another writer moved `main`
+  in between, the catalog refuses, nothing changes, the error says so (HTTP 409), and an audit event
+  with outcome `REFUSED` is written (`table.auto_rollback` or `table.revert`). A refused
+  auto-rollback still puts the table on hold and its alert says "rollback refused, main moved".
+- **Concurrent writers on one table retry instead of failing (B8).** A snapshot write that loses a
+  race (`Cannot add snapshot with sequence number … older than last sequence number …`, or a REST
+  409) re-reads the table and re-applies the snapshot with a fresh sequence number and parent, at
+  most 3 times with jitter. Snapshot writes now assert the ref they move, so a write computed from
+  an old position of a ref is refused rather than silently replacing a newer one.
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
   commit landing in between could be overwritten. Merges now always go through one REST commit that

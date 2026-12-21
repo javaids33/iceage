@@ -1705,7 +1705,30 @@ async fn revert_table_handler(
         req.run_id.as_deref(),
         hold,
     )
-    .await?;
+    .await;
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e @ IceAgeError::Conflict(_)) => {
+            // `main` moved after the revert was planned: nothing was rolled back.
+            record_audit(
+                &state,
+                &user,
+                "table.revert",
+                "table",
+                Some(fqn.clone()),
+                Some(cat.id.clone()),
+                "REFUSED",
+                409,
+                serde_json::json!({
+                    "requested_snapshot_id": req.snapshot_id.map(|s| s.to_string()),
+                    "run_id": req.run_id,
+                    "error": e.to_string(),
+                }),
+            );
+            return Err(e.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let reverted_snap = outcome
         .reverted_targets
