@@ -31,7 +31,7 @@ non-SQL transforms also ran without it on Cloudflare Basin Catalog (see [docs/EX
 - **Scheduled rebuilds** that skip the commit when the output is unchanged.
 - **Web UI and CLI** served on port `18095`; an audit log with a verifiable hash chain.
 
-See [CHANGELOG.md](CHANGELOG.md) for the full v0.1.0 list and its known limitations, and
+See [CHANGELOG.md](CHANGELOG.md) for what each release changed and v0.1's known limitations, and
 [docs/ROADMAP.md](docs/ROADMAP.md) for what is planned but not built (A/B and canary releases,
 automatic reader capture, multi-replica HA, SSO, AWS). [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 shows an on-premises install and what a serverless version would take.
@@ -66,10 +66,15 @@ shows an on-premises install and what a serverless version would take.
 
 ## Install
 
-- **Container image:** `ghcr.io/javaids33/iceage` (tags `latest`, `0`, `0.1`, `0.1.0`), public, no
-  login needed: `docker pull ghcr.io/javaids33/iceage:latest`. From 0.1.1, the image run on its own
-  needs an auth setting before it starts (see [Security Model](#security-model)); the quickstart
-  below sets it.
+- **Container image:** `ghcr.io/javaids33/iceage` (tags `latest`, `0`, `0.1`, `0.1.1`, `0.1.0`;
+  `latest`, `0` and `0.1` point to 0.1.1), public, no login needed:
+  `docker pull ghcr.io/javaids33/iceage:0.1.1`. From 0.1.1, the image run on its own needs an auth
+  setting before it starts (see [Security Model](#security-model)); the quickstart below sets it.
+- **Which version you get:** the published image is v0.1.1. Building with `--build` (as in
+  [Try it](#try-it)) gives you `main`, which also has the role and audit fixes listed under
+  *Unreleased* in [CHANGELOG.md](CHANGELOG.md); they ship in v0.1.2. Read the security notice on
+  the [v0.1.1 release](https://github.com/javaids33/iceage/releases/tag/v0.1.1) before giving
+  anyone else an API token for a v0.1.1 server.
 - **Binaries:** binaries for each release are attached on the
   [Releases page](https://github.com/javaids33/iceage/releases).
 - **From source:** see [Build and run from source](#2-build-and-run-from-source).
@@ -90,7 +95,7 @@ minutes. Later runs reuse the build cache.
 
 **Skip the build:** run `docker compose -f docker-compose.quickstart.yml up -d` without `--build`.
 Compose then uses the published `ghcr.io/javaids33/iceage:latest` image instead of compiling
-IceAge; set `ICEAGE_VERSION=0.1.0` to pin a release. If an image with that name is already on your
+IceAge; set `ICEAGE_VERSION=0.1.1` to pin a release. If an image with that name is already on your
 machine (including one you built with `--build`), Compose uses it; otherwise it pulls it. The small
 LakeSail image is still built locally (it installs `pysail` with pip).
 
