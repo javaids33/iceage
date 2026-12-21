@@ -24,7 +24,7 @@ use iceage_core::security::{validate_alias, validate_identifier};
 use iceage_core::{IceAgeError, Result};
 use iceage_storage::iceberg::{
     count_live_rows, live_record_count, scan_table, snapshot_has_delete_files,
-    write_arrow_snapshot, IcebergRestClient, Snapshot, TableMetadata,
+    summary_has_no_delete_files, write_arrow_snapshot, IcebergRestClient, Snapshot, TableMetadata,
 };
 use iceage_storage::routes::StorageRouter;
 
@@ -1132,6 +1132,14 @@ pub fn arrow_diff_rows(
 
 /// Catalog-aware execution bridge supporting both LakeSail-connected catalogs (e.g. `site-a`)
 /// and non-Sail catalogs (e.g. `site-b`) via Iceberg REST + `StorageRouter` + Arrow.
+/// What a [`CatalogBridge::write_arrow_to_branch_traced`] call did to the branch, known even when
+/// the write failed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BranchWriteTrace {
+    /// The call created the branch through LakeSail, pointing at this snapshot.
+    pub created_from: Option<i64>,
+}
+
 pub struct CatalogBridge<'a> {
     pub catalog_id: &'a str,
     pub rest: &'a IcebergRestClient,
@@ -1192,6 +1200,23 @@ impl<'a> CatalogBridge<'a> {
         batches: &[RecordBatch],
         snapshot_props: BTreeMap<String, String>,
     ) -> Result<i64> {
+        let mut trace = BranchWriteTrace::default();
+        self.write_arrow_to_branch_traced(fqn, branch, batches, snapshot_props, &mut trace)
+            .await
+    }
+
+    /// [`Self::write_arrow_to_branch`], also recording in `trace` whether this call created the
+    /// branch through LakeSail and from which snapshot, which stays true when the write fails
+    /// afterwards. (A native write creates the branch in the same commit as its snapshot, so a
+    /// failed native write leaves no branch.)
+    pub async fn write_arrow_to_branch_traced(
+        &self,
+        fqn: &str,
+        branch: Option<&str>,
+        batches: &[RecordBatch],
+        snapshot_props: BTreeMap<String, String>,
+        trace: &mut BranchWriteTrace,
+    ) -> Result<i64> {
         // Decide the write path from the table as it is now, before anything is changed. The
         // native writer runs its own checks (format version, partition spec) before it aligns
         // the schema, so a refused write leaves the table metadata untouched.
@@ -1245,16 +1270,37 @@ impl<'a> CatalogBridge<'a> {
             iceage_storage::iceberg::check_native_format_version(&l.metadata, "writer")?;
         }
         // Align schema & create table if missing via Iceberg REST, then write through Sail.
+        let prior_schema = existing.as_ref().map(|l| l.metadata.current_schema_id);
         let (loaded, aligned) = self.rest.align_arrow_to_table(fqn, batches).await?;
-        if let Some(b) = branch {
-            if !loaded.metadata.refs.contains_key(b) {
-                sail.create_branch(fqn, b).await?;
+        let written = async {
+            if let Some(b) = branch {
+                if !loaded.metadata.refs.contains_key(b) {
+                    sail.create_branch(fqn, b).await?;
+                    // `CREATE BRANCH` branches from the table's current snapshot.
+                    trace.created_from = loaded.metadata.current_snapshot_id;
+                }
             }
+            sail.write_arrow_to_branch(fqn, branch, &aligned, snapshot_props, false)
+                .await
         }
-        sail.write_arrow_to_branch(fqn, branch, &aligned, snapshot_props, false)
-            .await?;
-        if branch.is_some_and(|b| b != "main") {
-            self.rest.sync_current_schema_to_main(fqn).await?;
+        .await;
+        // The schema was aligned to the written shape. A branch other than `main`, and any failed
+        // write, put the table's current schema back to what it was, so `main`'s readers and a
+        // schema change made since `main`'s last snapshot are unaffected.
+        if let Some(prior) = prior_schema {
+            if let Err(e) = written {
+                if let Err(re) = self.rest.restore_current_schema(fqn, prior).await {
+                    tracing::warn!(
+                        "{fqn}: LakeSail write failed and the current schema could not be restored: {re}"
+                    );
+                }
+                return Err(e);
+            }
+            if branch.is_some_and(|b| b != "main") {
+                self.rest.restore_current_schema(fqn, prior).await?;
+            }
+        } else {
+            written?;
         }
         let refreshed = self.rest.load_table_fqn(fqn).await?;
         let snap_id = if let Some(b) = branch {
@@ -1279,8 +1325,8 @@ impl<'a> CatalogBridge<'a> {
     }
 
     /// Whether the snapshot a write to `branch` replaces (the branch's head, or `main`'s when the
-    /// branch does not exist yet) has live delete files. Uses the snapshot summary when it has
-    /// the delete totals, else reads the manifests; unknown counts as no.
+    /// branch does not exist yet) has live delete files. Uses the snapshot summary when it proves
+    /// the answer, else reads the delete manifests; a read error counts as no.
     async fn base_has_delete_files(&self, metadata: &TableMetadata, branch: Option<&str>) -> bool {
         let snap = match branch.and_then(|b| metadata.refs.get(b)) {
             Some(r) => metadata.snapshot_by_id(r.snapshot_id),
@@ -1289,15 +1335,8 @@ impl<'a> CatalogBridge<'a> {
         let Some(snap) = snap else {
             return false;
         };
-        let props = &snap.summary.additional_properties;
-        let total = |k: &str| props.get(k).and_then(|v| v.parse::<i64>().ok());
-        let keys = [
-            "total-delete-files",
-            "total-position-deletes",
-            "total-equality-deletes",
-        ];
-        if keys.iter().any(|k| total(k).is_some()) {
-            return keys.iter().any(|k| total(k).unwrap_or(0) > 0);
+        if let Some(none) = summary_has_no_delete_files(&snap.summary.additional_properties) {
+            return !none;
         }
         let snap_id = snap.snapshot_id.to_string();
         match snapshot_has_delete_files(self.router, metadata, Some(&snap_id)).await {

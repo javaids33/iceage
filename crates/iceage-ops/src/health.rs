@@ -1190,10 +1190,11 @@ mod tests {
                 manifest_list: String::new(),
                 summary: SnapshotSummary {
                     operation: Some("overwrite".into()),
-                    additional_properties: BTreeMap::from([(
-                        "total-records".into(),
-                        cnt.to_string(),
-                    )]),
+                    // As Iceberg writers record it: no delete files.
+                    additional_properties: BTreeMap::from([
+                        ("total-records".into(), cnt.to_string()),
+                        ("total-delete-files".into(), "0".into()),
+                    ]),
                 },
                 schema_id: Some(0),
             });
@@ -1398,10 +1399,10 @@ mod tests {
                     manifest_list: String::new(),
                     summary: SnapshotSummary {
                         operation: Some("append".into()),
-                        additional_properties: BTreeMap::from([(
-                            "total-records".into(),
-                            "42".into(),
-                        )]),
+                        additional_properties: BTreeMap::from([
+                            ("total-records".into(), "42".into()),
+                            ("total-delete-files".into(), "0".into()),
+                        ]),
                     },
                     schema_id: Some(0),
                 }],

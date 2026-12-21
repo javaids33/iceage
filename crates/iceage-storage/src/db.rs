@@ -393,6 +393,27 @@ pub struct StateDb {
     conn: Mutex<Connection>,
 }
 
+fn next_pr_number_locked(conn: &Connection) -> Result<i64> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_number_reservations (
+             number INTEGER PRIMARY KEY,
+             reserved_at TEXT NOT NULL
+         );",
+    )
+    .map_err(map_sql)?;
+    let max_num: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(n) FROM (
+                 SELECT MAX(number) AS n FROM pull_requests
+                 UNION ALL SELECT MAX(number) FROM pr_number_reservations
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql)?;
+    Ok(max_num.unwrap_or(0) + 1)
+}
+
 fn map_sql(e: rusqlite::Error) -> IceAgeError {
     IceAgeError::Sqlite(e.to_string())
 }
@@ -1335,12 +1356,33 @@ jobs:
     }
 
     // ---- Pull Requests ----
+    /// The number after every PR and every reserved PR number.
     pub fn next_pr_number(&self) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
-        let max_num: Option<i64> = conn
-            .query_row("SELECT MAX(number) FROM pull_requests", [], |r| r.get(0))
-            .map_err(map_sql)?;
-        Ok(max_num.unwrap_or(0) + 1)
+        next_pr_number_locked(&conn)
+    }
+
+    /// Reserve a PR number (at least `at_least`) that no PR and no earlier reservation uses, so
+    /// concurrent `open_pr` calls, in this process or another one on the same database, never
+    /// build on the same `pr_<n>` branch. Reservations are kept; a PR that fails to open leaves
+    /// a gap in the numbering.
+    pub fn reserve_pr_number(&self, at_least: i64) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        loop {
+            let n = next_pr_number_locked(&conn)?.max(at_least);
+            match conn.execute(
+                "INSERT INTO pr_number_reservations (number, reserved_at) VALUES (?1, ?2)",
+                params![n, Utc::now().to_rfc3339()],
+            ) {
+                Ok(_) => return Ok(n),
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    continue
+                }
+                Err(e) => return Err(map_sql(e)),
+            }
+        }
     }
 
     pub fn upsert_pull_request(&self, pr: &PullRequestRecord) -> Result<()> {

@@ -275,28 +275,23 @@ async fn ensure_branch_is_free(
     )))
 }
 
-/// After a failed PR build, drop `branch` from each target where this call created it. The
-/// caller checked with [`ensure_branch_is_free`] that no target had the branch before the build,
-/// so every copy found now came from the build. Each drop asserts the branch still points at the
-/// snapshot read here, so a branch someone else moved in the meantime is kept.
-async fn drop_failed_candidate_branch(ctx: &CicdContext<'_>, targets: &[String], branch: &str) {
+/// After a failed PR build, drop `branch` from the targets where this build wrote it. `written`
+/// holds the snapshot the build wrote on each target (empty when the build itself failed: the
+/// runner then cleans up what it created). Each drop asserts the branch still points at that
+/// snapshot, so a branch someone else created or moved is kept.
+async fn drop_failed_candidate_branch(
+    ctx: &CicdContext<'_>,
+    branch: &str,
+    written: &BTreeMap<String, i64>,
+) {
     if branch == "main" {
         return;
     }
-    let heads = match branch_heads(ctx, targets, branch).await {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::warn!(
-                "PR build failed and IceAge could not check which targets have branch {branch}; drop it by hand: {e}"
-            );
-            return;
-        }
-    };
-    for (t, snap) in heads {
-        match ctx.rest.drop_branch_at(&t, branch, snap).await {
+    for (t, snap) in written {
+        match ctx.rest.drop_branch_at(t, branch, *snap).await {
             Ok(_) => tracing::info!("PR build failed: dropped branch {branch} from {t}"),
             Err(e) => tracing::warn!(
-                "PR build failed and branch {branch} could not be dropped from {t}; drop it by hand: {e}"
+                "PR build failed and branch {branch} could not be dropped from {t} (it no longer points at the snapshot this build wrote); drop it by hand if this build left it: {e}"
             ),
         }
     }
@@ -341,9 +336,13 @@ fn target_inputs(
 /// Build the candidate onto `spec.branch_name` (on top of current `main`), rebuild main's code on
 /// the same pinned inputs when main was built from different input snapshots, run CI workflows,
 /// and compute diffs, weakened checks and guardrails.
+///
+/// `written` receives the snapshot the build wrote on each target as soon as the build succeeds,
+/// so a caller can remove exactly those if a later step fails.
 async fn build_and_evaluate(
     ctx: &CicdContext<'_>,
     spec: CandidateSpec<'_>,
+    written: &mut BTreeMap<String, i64>,
 ) -> Result<CandidateOutcome> {
     let verified = verify_bundle(spec.payload, spec.signed_props, ctx.keyring, None, false)?;
     let bundle = &verified.bundle;
@@ -399,6 +398,7 @@ async fn build_and_evaluate(
     let mut head_rows: BTreeMap<String, i64> = BTreeMap::new();
     let mut gate_failures = Vec::new();
     for o in &build_res.outputs {
+        written.insert(o.target.clone(), o.snapshot_id);
         head_snapshots.insert(o.target.clone(), o.snapshot_id);
         head_rows.insert(o.target.clone(), o.rows as i64);
         for f in &o.gate_failures {
@@ -721,7 +721,8 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
     let bundle_sha = verified.bundle.sha256()?;
 
     let targets = verified.bundle.manifest()?.targets();
-    let mut pr_number = ctx.db.next_pr_number()?;
+    // Reserved, so a concurrent open never gets the same number (and `pr_<n>` branch).
+    let mut pr_number = ctx.db.reserve_pr_number(1)?;
     let pr_id = StateDb::new_id();
     // A generated name belongs to this PR only. `pr_<n>` skips numbers whose branch already
     // exists on a target (made by someone else, or by another IceAge install on this catalog);
@@ -742,7 +743,7 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
                 Ok(()) => break name,
                 Err(IceAgeError::Conflict(e)) if pr_number - first < MAX_TAKEN_PR_NAMES => {
                     tracing::info!("{e}; trying the next PR number");
-                    pr_number += 1;
+                    pr_number = ctx.db.reserve_pr_number(pr_number + 1)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -750,6 +751,7 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
     };
 
     let now = Utc::now();
+    let mut written = BTreeMap::new();
     let built = build_and_evaluate(
         ctx,
         CandidateSpec {
@@ -764,15 +766,16 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             check_reproduces: req.check_reproduces,
             lineage_override: req.lineage_override,
         },
+        &mut written,
     )
     .await;
     let out = match built {
         Ok(out) => out,
         Err(e) => {
-            // The generated branch did not exist before this build (checked above), so what
-            // the failed build left is removed. A caller-named branch is left alone.
+            // Remove the snapshots this build wrote on its generated branch. A caller-named
+            // branch is left alone.
             if generated {
-                drop_failed_candidate_branch(ctx, &targets, &branch_name).await;
+                drop_failed_candidate_branch(ctx, &branch_name, &written).await;
             }
             return Err(e);
         }
@@ -1054,6 +1057,7 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
     ensure_branch_is_free(ctx, &targets, &pr.branch_name).await?;
 
     let now = Utc::now();
+    let mut written = BTreeMap::new();
     let built = build_and_evaluate(
         ctx,
         CandidateSpec {
@@ -1068,14 +1072,14 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
             check_reproduces: prev_summary.map(|s| s.check_reproduces).unwrap_or(false),
             lineage_override: None,
         },
+        &mut written,
     )
     .await;
     let out = match built {
         Ok(out) => out,
         Err(e) => {
-            // No target had the branch before the rebuild (checked above); remove what the
-            // failed rebuild left.
-            drop_failed_candidate_branch(ctx, &targets, &pr.branch_name).await;
+            // Remove the snapshots the failed rebuild wrote.
+            drop_failed_candidate_branch(ctx, &pr.branch_name, &written).await;
             return Err(e);
         }
     };
@@ -2868,6 +2872,104 @@ mod tests {
         let merged = merge_pr(&ctx, &opened.pr.id).await.unwrap();
         assert_eq!(merged.status, PR_MERGED);
         assert!(merged.expires_at.is_none(), "merged PRs do not expire");
+    }
+
+    /// Two PRs opened at the same time get different numbers (reserved in the state DB) and so
+    /// different branches; neither build touches the other's branch.
+    #[tokio::test]
+    async fn concurrent_opens_get_distinct_numbers_and_branches() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _state) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = signing_key_from_hex(&priv_hex).unwrap();
+        let t = "mart.orders_out";
+        let in1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let b1 = make_filter_bundle("1.0.0", t, None);
+        let p1 = sign_bundle(&b1, &sk).unwrap();
+        let main1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            t,
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3])],
+            p1.clone(),
+        )
+        .await
+        .unwrap();
+        let mut blob = p1.clone();
+        blob.insert("inputs".into(), serde_json::json!({"src": in1}).to_string());
+        attach_code(&rest, &router, t, main1, b1.pack().unwrap(), blob)
+            .await
+            .unwrap();
+        let ctx = CicdContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+        let req = |skip: i64| {
+            let b = make_filter_bundle("2.0.0", t, Some(skip));
+            let p = sign_bundle(&b, &sk).unwrap();
+            OpenPrRequest {
+                title: format!("Drop order {skip}"),
+                description: String::new(),
+                author: "alice".into(),
+                payload: b.pack().unwrap(),
+                signed_props: p,
+                branch_name: None,
+                git_repo_id: None,
+                git_ref: None,
+                git_commit_sha: None,
+                is_ab_trial: false,
+                check_reproduces: false,
+                lineage_override: None,
+            }
+        };
+        let (a, b) = tokio::join!(open_pr(&ctx, req(1)), open_pr(&ctx, req(2)));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let mut numbers = vec![a.pr.number, b.pr.number];
+        numbers.sort();
+        assert_eq!(numbers, vec![1, 2]);
+        assert_ne!(a.pr.branch_name, b.pr.branch_name);
+        let refs = rest.load_table_fqn(t).await.unwrap().metadata.refs;
+        let heads: BTreeMap<String, i64> =
+            serde_json::from_value(a.pr.head_snapshots_json.clone()).unwrap();
+        assert_eq!(
+            refs.get(&a.pr.branch_name).map(|r| r.snapshot_id),
+            heads.get(t).copied()
+        );
+        let heads: BTreeMap<String, i64> =
+            serde_json::from_value(b.pr.head_snapshots_json.clone()).unwrap();
+        assert_eq!(
+            refs.get(&b.pr.branch_name).map(|r| r.snapshot_id),
+            heads.get(t).copied()
+        );
     }
 
     #[tokio::test]

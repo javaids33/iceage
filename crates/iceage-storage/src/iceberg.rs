@@ -1141,6 +1141,41 @@ impl IcebergRestClient {
     /// Point the table's current schema at the schema of the snapshot `main` references, so
     /// readers of `main` see `main`'s columns after a branch write or a ref move. No-op when they
     /// already match or the snapshot records no schema id.
+    /// Make `schema_id` the table's current schema again (after a write aligned it to another
+    /// shape). The commit asserts the current schema has not changed since it was read, so a
+    /// concurrent schema change is not undone. No-op when it is already current or no longer
+    /// exists.
+    pub async fn restore_current_schema(&self, fqn: &str, schema_id: i32) -> Result<()> {
+        let loaded = self.load_table_fqn(fqn).await?;
+        let cur = loaded.metadata.current_schema_id;
+        if cur == schema_id
+            || !loaded
+                .metadata
+                .schemas
+                .iter()
+                .any(|s| s.schema_id == schema_id)
+        {
+            return Ok(());
+        }
+        let (ns, table) = TableIdent::parse(fqn)?;
+        self.commit_table(
+            &ns,
+            &table,
+            &CommitTableRequest {
+                requirements: vec![serde_json::json!({
+                    "type": "assert-current-schema-id",
+                    "current-schema-id": cur,
+                })],
+                updates: vec![serde_json::json!({
+                    "action": "set-current-schema",
+                    "schema-id": schema_id,
+                })],
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn sync_current_schema_to_main(&self, fqn: &str) -> Result<()> {
         let loaded = self.load_table_fqn(fqn).await?;
         let Some(sid) = loaded.metadata.current_snapshot().and_then(|s| s.schema_id) else {
@@ -1441,6 +1476,21 @@ pub fn check_native_format_version(metadata: &TableMetadata, what: &str) -> Resu
     Ok(())
 }
 
+/// The native writer writes format v2 manifests and manifest lists, which a format v1 table
+/// must not contain (catalogs reject the commit). Native reads of v1 tables are fine.
+fn check_native_write_format_v2(metadata: &TableMetadata) -> Result<()> {
+    if metadata.format_version < 2 {
+        return Err(IceAgeError::UnsupportedTable(format!(
+            "table at {} is Iceberg format v{}; IceAge's native writer writes format v2 metadata, \
+             so it refuses rather than leave files the catalog will not commit. Nothing was \
+             written. Upgrade the table to format v2 (for example ALTER TABLE ... SET \
+             TBLPROPERTIES ('format-version' = '2')), or write it through a Spark Connect engine.",
+            metadata.location, metadata.format_version
+        )));
+    }
+    Ok(())
+}
+
 /// One entry of a snapshot's manifest list.
 #[derive(Debug, Clone)]
 pub struct ManifestListEntry {
@@ -1637,27 +1687,39 @@ pub async fn snapshot_has_delete_files(
     }
 }
 
-/// Rows of a snapshot, from its summary: `total-records`, but only when the summary says the
-/// snapshot has no delete files (all delete totals zero, or none recorded at all, as in
-/// snapshots IceAge 0.1.1 wrote). `None` (unknown) otherwise: `total-records` minus
-/// `total-position-deletes` is wrong when position deletes outlive the rows they pointed at, for
-/// example after compaction. Use [`count_live_rows`] for an exact count.
-pub fn live_record_count(summary: &BTreeMap<String, String>) -> Option<i64> {
-    let get = |k: &str| summary.get(k).and_then(|v| v.parse::<i64>().ok());
-    let total = get("total-records")?;
-    let deletes = [
+/// Whether a snapshot summary proves the snapshot has no delete files: `Some(true)` when
+/// `total-delete-files` is recorded as 0 (and no delete total is above 0), `Some(false)` when a
+/// delete total is above 0, `None` when the summary cannot tell. Writers only carry totals forward
+/// when the parent snapshot had them (Iceberg Java's `SnapshotProducer`, PyIceberg), so a
+/// merge-on-read snapshot on top of one written without totals (as IceAge 0.1.1 wrote them) has
+/// `total-records` but no `total-delete-files`.
+pub fn summary_has_no_delete_files(summary: &BTreeMap<String, String>) -> Option<bool> {
+    let get = |k: &str| summary.get(k).map(|v| v.parse::<i64>().ok());
+    let keys = [
         "total-delete-files",
         "total-position-deletes",
         "total-equality-deletes",
     ];
-    if deletes.iter().any(|k| get(k).unwrap_or(0) > 0)
-        || deletes
-            .iter()
-            .any(|k| summary.contains_key(*k) && get(k).is_none())
+    if keys
+        .iter()
+        .any(|k| matches!(get(k), Some(Some(n)) if n > 0))
     {
-        return None;
+        return Some(false);
     }
-    Some(total)
+    match get("total-delete-files") {
+        Some(Some(0)) if keys.iter().all(|k| !matches!(get(k), Some(None))) => Some(true),
+        _ => None,
+    }
+}
+
+/// Rows of a snapshot, from its summary: `total-records`, but only when the summary proves the
+/// snapshot has no delete files ([`summary_has_no_delete_files`]). `None` (unknown) otherwise:
+/// `total-records` minus `total-position-deletes` is wrong when position deletes outlive the
+/// rows they pointed at (after compaction), and a summary without delete totals says nothing.
+/// Use [`count_live_rows`] for an exact count.
+pub fn live_record_count(summary: &BTreeMap<String, String>) -> Option<i64> {
+    let total = summary.get("total-records")?.parse::<i64>().ok()?;
+    (summary_has_no_delete_files(summary) == Some(true)).then_some(total)
 }
 
 /// Exact number of live rows of a snapshot, from manifest record counts and position delete
@@ -1780,13 +1842,187 @@ async fn load_position_delete_file(
     Ok(out)
 }
 
-/// How data file columns map onto the snapshot's Iceberg schema.
+/// The schema a read of `snapshot_or_ref` projects onto. `main` (or no ref) reads with the
+/// table's current schema, as Iceberg Java's `SnapshotUtil.schemaFor` does, so a rename made
+/// after the last snapshot is seen. A tag, a snapshot id and any other branch read with the
+/// snapshot's schema: IceAge writes a PR branch with its own shape and keeps the current schema
+/// on `main`'s, so reading a PR branch with the current schema would hide the columns it adds
+/// (Java uses the current schema for every branch).
+fn read_schema<'a>(
+    metadata: &'a TableMetadata,
+    snapshot_or_ref: Option<&str>,
+    snap: &Snapshot,
+) -> Option<&'a IcebergSchema> {
+    let current = metadata.current_schema();
+    let of_snapshot = snap
+        .schema_id
+        .and_then(|id| metadata.schemas.iter().find(|s| s.schema_id == id));
+    let reads_main = match snapshot_or_ref {
+        None => true,
+        Some(r) => r == "main" && metadata.refs.contains_key("main"),
+    };
+    if reads_main {
+        current.or(of_snapshot)
+    } else {
+        of_snapshot.or(current)
+    }
+}
+
+/// Field id Arrow carries for a Parquet column, if the file recorded one.
+fn arrow_field_id(f: &ArrowField) -> Option<i32> {
+    f.metadata()
+        .get(PARQUET_FIELD_ID_KEY)
+        .and_then(|v| v.parse().ok())
+}
+
+fn is_nested_type(ty: &serde_json::Value) -> bool {
+    ty.get("type").and_then(|t| t.as_str()).is_some()
+}
+
+/// Arrow type a column of Iceberg type `ty` is read as: primitives as [`iceberg_type_to_arrow`],
+/// structs, lists and maps recursively with every child nullable (map keys excepted) and no
+/// field metadata, so batches read from different files share one type. `None` when the type
+/// holds a primitive the reader has no Arrow mapping for.
+fn iceberg_read_type(ty: &serde_json::Value) -> Option<DataType> {
+    match ty.get("type").and_then(|t| t.as_str()) {
+        Some("struct") => {
+            let mut fields = Vec::new();
+            for f in ty.get("fields")?.as_array()? {
+                fields.push(ArrowField::new(
+                    f.get("name")?.as_str()?,
+                    iceberg_read_type(f.get("type")?)?,
+                    true,
+                ));
+            }
+            Some(DataType::Struct(fields.into()))
+        }
+        Some("list") => Some(DataType::List(Arc::new(ArrowField::new(
+            "element",
+            iceberg_read_type(ty.get("element")?)?,
+            true,
+        )))),
+        Some("map") => {
+            let entries = DataType::Struct(
+                vec![
+                    ArrowField::new("key", iceberg_read_type(ty.get("key")?)?, false),
+                    ArrowField::new("value", iceberg_read_type(ty.get("value")?)?, true),
+                ]
+                .into(),
+            );
+            Some(DataType::Map(
+                Arc::new(ArrowField::new("key_value", entries, false)),
+                false,
+            ))
+        }
+        _ => ty
+            .is_string()
+            .then(|| iceberg_type_to_arrow(ty).ok())
+            .flatten(),
+    }
+}
+
+/// Whether a primitive read from a file is the type the schema expects (time zones of
+/// `timestamptz` compared only for presence).
+fn same_primitive(expected: &DataType, file: &DataType) -> bool {
+    match (expected, file) {
+        (DataType::Timestamp(u1, z1), DataType::Timestamp(u2, z2)) => {
+            u1 == u2 && z1.is_some() == z2.is_some()
+        }
+        _ => expected == file,
+    }
+}
+
+/// Whether a nested column of a data file has exactly the structure of Iceberg type `ty`: the
+/// same child names in the same order, the same field ids when the file has them, and the same
+/// primitive types. The native reader does not map nested fields by id, so anything else (a
+/// nested field renamed, added, dropped, reordered or promoted since the file was written) is
+/// refused rather than read with the file's shape.
+fn nested_matches(file: &DataType, ty: &serde_json::Value, has_ids: bool) -> bool {
+    let id_of = |v: Option<&serde_json::Value>| v.and_then(|x| x.as_i64()).map(|x| x as i32);
+    let id_ok = |f: &ArrowField, want: Option<i32>| !has_ids || arrow_field_id(f) == want;
+    match ty.get("type").and_then(|t| t.as_str()) {
+        Some("struct") => {
+            let (DataType::Struct(ff), Some(fields)) =
+                (file, ty.get("fields").and_then(|f| f.as_array()))
+            else {
+                return false;
+            };
+            ff.len() == fields.len()
+                && ff.iter().zip(fields).all(|(a, f)| {
+                    Some(a.name().as_str()) == f.get("name").and_then(|n| n.as_str())
+                        && id_ok(a, id_of(f.get("id")))
+                        && f.get("type")
+                            .is_some_and(|t| nested_matches(a.data_type(), t, has_ids))
+                })
+        }
+        Some("list") => match file {
+            DataType::List(e) => {
+                id_ok(e, id_of(ty.get("element-id")))
+                    && ty
+                        .get("element")
+                        .is_some_and(|t| nested_matches(e.data_type(), t, has_ids))
+            }
+            _ => false,
+        },
+        Some("map") => match file {
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(kv) if kv.len() == 2 => {
+                    id_ok(&kv[0], id_of(ty.get("key-id")))
+                        && id_ok(&kv[1], id_of(ty.get("value-id")))
+                        && ty
+                            .get("key")
+                            .is_some_and(|t| nested_matches(kv[0].data_type(), t, has_ids))
+                        && ty
+                            .get("value")
+                            .is_some_and(|t| nested_matches(kv[1].data_type(), t, has_ids))
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        Some(_) => false,
+        None => match iceberg_type_to_arrow(ty) {
+            Ok(expected) => ty.is_string() && same_primitive(&expected, file),
+            // A primitive without an Arrow mapping (uuid, fixed, time): kept as the file has it.
+            Err(_) => ty.is_string(),
+        },
+    }
+}
+
+/// Give `data` the type `dt` (same physical layout: only child names, nullability, metadata and
+/// time zone labels change), recursively.
+fn retype(
+    data: arrow::array::ArrayData,
+    dt: &DataType,
+) -> std::result::Result<arrow::array::ArrayData, arrow::error::ArrowError> {
+    let children = match dt {
+        DataType::Struct(fs) => data
+            .child_data()
+            .iter()
+            .zip(fs.iter())
+            .map(|(c, f)| retype(c.clone(), f.data_type()))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        DataType::List(f) | DataType::Map(f, _) => data
+            .child_data()
+            .iter()
+            .map(|c| retype(c.clone(), f.data_type()))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        _ => data.child_data().to_vec(),
+    };
+    data.into_builder()
+        .data_type(dt.clone())
+        .child_data(children)
+        .build()
+}
+
+/// How data file columns map onto the Iceberg schema of a read.
 struct ReadProjection {
     fields: Vec<IcebergField>,
-    /// Arrow type per field (`None` for types kept as the file has them, e.g. nested).
+    /// Arrow type per field (`None` when the reader has no Arrow mapping for it).
     types: Vec<Option<DataType>>,
     /// Per field: whether matching by name is safe for files without field ids (no column of
-    /// the table's history was renamed to or from this name, or dropped and re-added under it).
+    /// the table's history was renamed to or from this name, or dropped and re-added under it,
+    /// and a nested column's type never changed).
     name_match_safe: Vec<bool>,
 }
 
@@ -1794,23 +2030,21 @@ impl ReadProjection {
     fn new(metadata: &TableMetadata, schema: &IcebergSchema) -> Self {
         let mut name_match_safe = Vec::with_capacity(schema.fields.len());
         for f in &schema.fields {
-            let renamed = metadata
-                .schemas
-                .iter()
-                .flat_map(|s| s.fields.iter())
+            let history = metadata.schemas.iter().flat_map(|s| s.fields.iter());
+            let renamed = history
+                .clone()
                 .any(|o| (o.id == f.id) != (o.name == f.name));
-            name_match_safe.push(!renamed);
+            let nested_changed = is_nested_type(&f.field_type)
+                && history
+                    .filter(|o| o.id == f.id)
+                    .any(|o| o.field_type != f.field_type);
+            name_match_safe.push(!renamed && !nested_changed);
         }
         Self {
             types: schema
                 .fields
                 .iter()
-                .map(|f| {
-                    f.field_type
-                        .is_string()
-                        .then(|| iceberg_type_to_arrow(&f.field_type).ok())
-                        .flatten()
-                })
+                .map(|f| iceberg_read_type(&f.field_type))
                 .collect(),
             fields: schema.fields.clone(),
             name_match_safe,
@@ -1818,19 +2052,15 @@ impl ReadProjection {
     }
 
     /// Project one batch of `path` onto the schema: by Iceberg field id when the file carries
-    /// field ids, else by name where that is safe; columns the file lacks are NULL.
+    /// field ids, else by name where that is safe; columns the file lacks are typed NULLs.
     fn apply(&self, path: &str, batch: &RecordBatch) -> Result<RecordBatch> {
         let schema = batch.schema();
-        let ids: Vec<Option<i32>> = schema
-            .fields()
-            .iter()
-            .map(|f| {
-                f.metadata()
-                    .get(PARQUET_FIELD_ID_KEY)
-                    .and_then(|v| v.parse().ok())
-            })
-            .collect();
+        let ids: Vec<Option<i32>> = schema.fields().iter().map(|f| arrow_field_id(f)).collect();
         let has_ids = ids.iter().any(Option::is_some);
+        let cast_opts = arrow::compute::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
         let mut cols = Vec::with_capacity(self.fields.len());
         let mut out_fields = Vec::with_capacity(self.fields.len());
         for (i, f) in self.fields.iter().enumerate() {
@@ -1849,18 +2079,52 @@ impl ReadProjection {
                 }
                 idx
             };
+            let nested = is_nested_type(&f.field_type);
             let col = match (idx, &self.types[i]) {
-                (Some(c), Some(dt)) if batch.column(c).data_type() != dt => {
-                    cast(batch.column(c).as_ref(), dt).map_err(|e| {
-                        IceAgeError::Iceberg(format!(
-                            "data file {path}: column {:?} cannot be read as {dt:?}: {e}",
+                (Some(c), _) if nested => {
+                    let file_col = batch.column(c);
+                    if !nested_matches(file_col.data_type(), &f.field_type, has_ids) {
+                        return Err(IceAgeError::UnsupportedTable(format!(
+                            "data file {path}: nested column {:?} does not have the structure the \
+                             table schema gives it (a nested field was renamed, added, dropped, \
+                             reordered or retyped since the file was written). IceAge's native \
+                             reader does not map nested fields by id yet, so it refuses rather \
+                             than return the file's shape. Rewrite the table's data files first, \
+                             or read it through a Spark Connect engine.",
                             f.name
-                        ))
-                    })?
+                        )));
+                    }
+                    match &self.types[i] {
+                        Some(dt) => arrow::array::make_array(
+                            retype(file_col.to_data(), dt).map_err(|e| {
+                                IceAgeError::UnsupportedTable(format!(
+                                    "data file {path}: nested column {:?} cannot be read as the \
+                                     table's type: {e}",
+                                    f.name
+                                ))
+                            })?,
+                        ),
+                        None => file_col.clone(),
+                    }
+                }
+                (Some(c), Some(dt)) if batch.column(c).data_type() != dt => {
+                    arrow::compute::cast_with_options(batch.column(c).as_ref(), dt, &cast_opts)
+                        .map_err(|e| {
+                            IceAgeError::UnsupportedTable(format!(
+                                "data file {path}: column {:?} cannot be read as {dt:?}: {e}",
+                                f.name
+                            ))
+                        })?
                 }
                 (Some(c), _) => batch.column(c).clone(),
                 (None, Some(dt)) => new_null_array(dt, batch.num_rows()),
-                (None, None) => new_null_array(&DataType::Utf8, batch.num_rows()),
+                (None, None) => {
+                    return Err(IceAgeError::UnsupportedTable(format!(
+                        "data file {path} has no column {:?}, and IceAge's native reader has no \
+                         Arrow type for its Iceberg type {} to fill it with NULLs",
+                        f.name, f.field_type
+                    )));
+                }
             };
             out_fields.push(ArrowField::new(&f.name, col.data_type().clone(), true));
             cols.push(col);
@@ -1900,9 +2164,8 @@ pub async fn scan_table(
             metadata.location, snap.snapshot_id
         )));
     }
-    let projection = metadata
-        .snapshot_schema(snap.snapshot_id)
-        .map(|s| ReadProjection::new(metadata, s));
+    let projection =
+        read_schema(metadata, snapshot_or_ref, snap).map(|s| ReadProjection::new(metadata, s));
     let mut cache = PositionDeleteCache::default();
 
     let mut batches = Vec::new();
@@ -1997,6 +2260,7 @@ pub async fn check_native_write(
         Err(e) => return Err(e),
     };
     check_native_format_version(&loaded.metadata, "writer")?;
+    check_native_write_format_v2(&loaded.metadata)?;
     let has_rows = batches.iter().any(|b| b.num_rows() > 0);
     let input_cols: Vec<String> = batches
         .first()
@@ -2045,18 +2309,47 @@ pub async fn write_arrow_snapshot(
     fqn: &str,
     branch: Option<&str>,
     batches: &[RecordBatch],
-    mut summary_props: BTreeMap<String, String>,
+    summary_props: BTreeMap<String, String>,
 ) -> Result<i64> {
     let branch_name = branch.unwrap_or("main");
     validate_identifier(branch_name, false)?;
 
     // Fail closed: check format version and partition spec before the schema update or any file
     // is written.
-    check_native_write(rest, fqn, batches).await?;
+    let prior_schema = check_native_write(rest, fqn, batches)
+        .await?
+        .map(|l| l.metadata.current_schema_id);
 
+    let res = write_aligned_snapshot(rest, router, fqn, branch_name, batches, summary_props).await;
+    // The schema was aligned to the written shape. A branch other than `main` (and any failed
+    // write) puts the table's current schema back to what it was before this write, so readers
+    // of `main` and a schema change made since `main`'s last snapshot are unaffected.
+    if let Some(prior) = prior_schema {
+        if res.is_err() {
+            if let Err(e) = rest.restore_current_schema(fqn, prior).await {
+                tracing::warn!(
+                    "{fqn}: write failed and the current schema could not be restored: {e}"
+                );
+            }
+        } else if branch_name != "main" {
+            rest.restore_current_schema(fqn, prior).await?;
+        }
+    }
+    res
+}
+
+async fn write_aligned_snapshot(
+    rest: &IcebergRestClient,
+    router: &StorageRouter,
+    fqn: &str,
+    branch_name: &str,
+    batches: &[RecordBatch],
+    mut summary_props: BTreeMap<String, String>,
+) -> Result<i64> {
     let (loaded, aligned) = rest.align_arrow_to_table(fqn, batches).await?;
     let meta = loaded.metadata;
     check_native_format_version(&meta, "writer")?;
+    check_native_write_format_v2(&meta)?;
     // The branch this snapshot replaces, as read now: the commit asserts it has not moved.
     let branch_head = meta.refs.get(branch_name).map(|r| r.snapshot_id);
     let location = meta.location.trim_end_matches('/');
@@ -2237,9 +2530,6 @@ pub async fn write_arrow_snapshot(
         },
     )
     .await?;
-    if branch_name != "main" {
-        rest.sync_current_schema_to_main(fqn).await?;
-    }
 
     Ok(snapshot_id)
 }
@@ -3027,7 +3317,8 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect()
         };
-        assert_eq!(live_record_count(&m(&[("total-records", "3")])), Some(3));
+        // No delete totals at all (as IceAge 0.1.1 wrote): the summary cannot tell.
+        assert_eq!(live_record_count(&m(&[("total-records", "3")])), None);
         assert_eq!(
             live_record_count(&m(&[
                 ("total-records", "3"),
@@ -3035,6 +3326,14 @@ mod tests {
                 ("total-delete-files", "0")
             ])),
             Some(3)
+        );
+        assert_eq!(
+            live_record_count(&m(&[
+                ("total-records", "3"),
+                ("total-position-deletes", "0")
+            ])),
+            None,
+            "only a recorded total-delete-files of 0 proves there are none"
         );
         // total-records minus total-position-deletes is wrong when a delete outlives its row
         // (after compaction), so the summary alone gives no count.
@@ -3058,6 +3357,40 @@ mod tests {
             None
         );
         assert_eq!(live_record_count(&m(&[])), None);
+    }
+
+    /// Spark and PyIceberg carry snapshot totals forward only when the parent had them: a
+    /// merge-on-read delete on top of a snapshot written without totals (IceAge 0.1.1) records
+    /// total-records 3 but no total-delete-files. The count must not be 3.
+    #[tokio::test]
+    async fn delete_on_a_parent_without_totals_is_counted_exactly() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let data_path = "s3://mor/ns/t/data/d0.parquet";
+        let dels = position_deletes_parquet(&[(data_path, 1)]);
+        let (mut meta, _) = mor_table(&router, 1, Some((1, 2, dels))).await;
+        let child = &mut meta.snapshots[0];
+        child.parent_snapshot_id = Some(10);
+        for (k, v) in [
+            ("operation", "delete"),
+            ("added-delete-files", "1"),
+            ("added-position-deletes", "1"),
+            ("total-records", "3"),
+        ] {
+            child
+                .summary
+                .additional_properties
+                .insert(k.into(), v.into());
+        }
+        let summary = &meta.snapshots[0].summary.additional_properties;
+        assert_eq!(live_record_count(summary), None);
+        assert_eq!(summary_has_no_delete_files(summary), None);
+        assert_eq!(
+            count_live_rows(&router, &meta, &meta.snapshots[0])
+                .await
+                .unwrap(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -3270,6 +3603,172 @@ mod tests {
         let (meta, _) = mor_table(&router, 1, None).await;
         let rows = scan_table(&router, &meta, None, None).await.unwrap();
         assert_eq!(ids_of(&rows), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn main_reads_with_the_current_schema_and_snapshots_with_their_own() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        // `id` renamed to `key` after the last snapshot (which keeps schema 0).
+        let mut meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", Some(1), &[1, 2, 3]),
+            vec![
+                schema_of(0, vec![long_field(1, "id")]),
+                schema_of(1, vec![long_field(1, "key")]),
+            ],
+        )
+        .await;
+        meta.snapshots[0].schema_id = Some(0);
+        for r in [None, Some("main")] {
+            let rows = scan_table(&router, &meta, r, None).await.unwrap();
+            assert_eq!(rows[0].schema().field(0).name(), "key", "{r:?}");
+        }
+        let rows = scan_table(&router, &meta, Some("11"), None).await.unwrap();
+        assert_eq!(
+            rows[0].schema().field(0).name(),
+            "id",
+            "a snapshot id reads as written"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_value_that_does_not_fit_the_schema_type_is_an_error_not_null() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        let field = ArrowField::new("id", DataType::Utf8, false).with_metadata(
+            std::collections::HashMap::from([(PARQUET_FIELD_ID_KEY.to_string(), "1".to_string())]),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["1", "two", "3"]))],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            buf,
+            vec![schema_of(0, vec![long_field(1, "id")])],
+        )
+        .await;
+        match scan_table(&router, &meta, None, None).await.unwrap_err() {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("cannot be read as"), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+    }
+
+    /// `s` is a struct `{x: long}` (ids 2, 3), written with field ids.
+    fn struct_parquet(child: &str, child_id: i32) -> Vec<u8> {
+        let md = |id: i32| {
+            std::collections::HashMap::from([(PARQUET_FIELD_ID_KEY.to_string(), id.to_string())])
+        };
+        let x = ArrowField::new(child, DataType::Int64, true).with_metadata(md(child_id));
+        let s_type = DataType::Struct(vec![x.clone()].into());
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false).with_metadata(md(1)),
+            ArrowField::new("s", s_type, true).with_metadata(md(2)),
+        ]));
+        let s_arr = arrow::array::StructArray::from(vec![(
+            Arc::new(x),
+            Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3])), Arc::new(s_arr)],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    }
+
+    fn struct_schema(id: i32, child: &str) -> IcebergSchema {
+        schema_of(
+            id,
+            vec![
+                long_field(1, "id"),
+                IcebergField {
+                    id: 2,
+                    name: "s".into(),
+                    required: false,
+                    field_type: serde_json::json!({"type": "struct", "fields": [
+                        {"id": 3, "name": child, "required": false, "type": "long"}
+                    ]}),
+                    doc: None,
+                },
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn nested_columns_are_read_only_when_their_structure_matches() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+
+        // Same structure: read, with the table's own (normalized) struct type.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            struct_parquet("x", 3),
+            vec![struct_schema(0, "x")],
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        let s_col = rows[0].column(1).as_struct();
+        assert_eq!(s_col.column_names(), vec!["x"]);
+        assert_eq!(
+            s_col
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec(),
+            vec![10, 20, 30]
+        );
+        assert!(
+            rows[0].schema().field(1).data_type()
+                == &iceberg_read_type(&meta.schemas[0].fields[1].field_type).unwrap()
+        );
+
+        // `s.x` renamed to `s.xx` after the file was written: refused, not read as `x`.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            struct_parquet("x", 3),
+            vec![struct_schema(0, "x"), struct_schema(1, "xx")],
+        )
+        .await;
+        match scan_table(&router, &meta, None, None).await.unwrap_err() {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("nested column \"s\""), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+
+        // A file without the struct column: a typed NULL struct, not a string column.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", Some(1), &[1, 2, 3]),
+            vec![struct_schema(0, "x")],
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert!(matches!(rows[0].column(1).data_type(), DataType::Struct(_)));
+        assert_eq!(rows[0].column(1).null_count(), 3);
     }
 
     #[tokio::test]

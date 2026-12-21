@@ -571,6 +571,7 @@ async fn trigger_downstream_pipeline(
         let targets = manifest.targets();
         // Skip if ANY target in multi-table bundle has hold=true
         let mut any_held = false;
+        let mut uncountable = None;
         let mut base_snapshots = BTreeMap::new();
         let mut base_rows = BTreeMap::new();
         for t in &targets {
@@ -581,13 +582,47 @@ async fn trigger_downstream_pipeline(
                 }
                 if let Some(snap) = tl.metadata.current_snapshot() {
                     base_snapshots.insert(t.clone(), snap.snapshot_id);
-                    // Exact rows (or no run): workflow guardrails never see a guessed base.
-                    let cnt = exact_live_rows(ctx.router, ctx.sail, t, &tl.metadata, snap).await?;
-                    base_rows.insert(t.clone(), cnt);
+                    // Exact rows, or this view is not rebuilt: workflow guardrails never see a
+                    // guessed base.
+                    match exact_live_rows(ctx.router, ctx.sail, t, &tl.metadata, snap).await {
+                        Ok(cnt) => {
+                            base_rows.insert(t.clone(), cnt);
+                        }
+                        Err(e) => {
+                            uncountable = Some((t.clone(), e));
+                            break;
+                        }
+                    }
                 }
             }
         }
         if any_held {
+            continue;
+        }
+        if let Some((t, e)) = uncountable {
+            // One view that cannot be counted does not stop the other dependents.
+            let msg = redact_secrets(&e.to_string());
+            tracing::warn!(
+                "integration '{}': not rebuilding {}: {msg}",
+                integ.name,
+                dep.id
+            );
+            let _ = ctx.alerts.emit(NewAlert {
+                severity: AlertSeverity::Warning,
+                category: AlertCategory::Integration,
+                catalog_id: Some(ctx.catalog_id.to_string()),
+                asset_fqn: Some(t),
+                title: format!(
+                    "Integration '{}' did not rebuild downstream view {}",
+                    integ.name, dep.id
+                ),
+                message: msg,
+                details_json: serde_json::json!({
+                    "integration_id": integ.id,
+                    "view": dep.id,
+                    "reason": "row count of the view's target is unknown",
+                }),
+            });
             continue;
         }
 
