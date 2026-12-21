@@ -313,7 +313,9 @@ schema's type is an error, not a silent NULL.
 when its structure in the file is exactly the schema's (same child names in the same order, same
 field ids, same primitive types); if a nested field was renamed, added, dropped, reordered or
 promoted since the file was written, the read is **refused**. A file that lacks a nested column
-reads it as a NULL of the column's type.
+reads it as a NULL of the column's type. The 32-bit and 64-bit offset forms of a type (`string` and
+`large_string`, `binary` and `large_binary`, `list` and `large_list`) count as the same, so the
+nested columns PyIceberg writes are read (unit test on a file PyIceberg 0.12 wrote).
 
 The reader opens the delete manifests first, then the data manifests one at a time, and loads a
 position delete file only when a data file it may apply to is read (using the delete file's
@@ -374,11 +376,17 @@ The native commit carries `assert-ref-snapshot-id` for the branch it replaces (w
 when the branch is new, so the commit fails if someone creates it first) and `assert-table-uuid`, so
 a concurrent commit makes the catalog refuse the write instead of being overwritten.
 
-**Current schema.** To write, IceAge points the table's current schema at the written shape. After a
-write to a branch other than `main`, and after any write that fails (native or LakeSail), it puts the
-current schema back to the one the table had before the write, with a commit that asserts the schema
-has not changed since. A failed PR therefore does not leave `main`'s current schema changed, and a
-schema change made since `main`'s last snapshot is not undone by a branch write.
+**Current schema.** A native write to a branch other than `main` does not change the table's
+current schema: if its shape is new it adds a schema (asserting the table's last assigned field id)
+and records that schema's id on its snapshot. A write to `main` makes its shape the current schema.
+LakeSail writes with the current schema, so on the LakeSail path IceAge makes the written shape
+current first; after a LakeSail branch write, and after any write that fails, IceAge sets the
+current schema back only if that write changed it, with a commit that asserts it is still the one
+the write set. If anyone changed the schema in the meantime (a rename, or a wider schema from
+another writer), that change is kept and a warning is logged. IceAge writes to one table are
+serialized within the IceAge process, so two IceAge builds do not undo each other; writers outside
+that process are covered only by the commit assertions. Unit tests cover a rename and a widening
+that land while a branch write is committing.
 
 **LakeSail path:** when the snapshot a LakeSail-path write would replace has delete files (LakeSail
 0.8 refuses to overwrite those), IceAge writes it with the native writer instead, which is correct
@@ -409,8 +417,9 @@ table, or the engine's `rewrite_data_files`).
 **Not tested:** equality deletes and deletion vectors against a real writer (no writer here produces
 them; the refusal is covered by a unit test); JVM Spark or Trino reading IceAge-written partitioned
 files; native reads of format v1 tables (their legacy `partition-spec` field is parsed; native writes
-to v1 tables are refused, see above; not run); nested columns against a real writer (covered by unit
-tests); tables whose partition spec has evolved (a native write replaces every row, so its snapshot only has files in the current
+to v1 tables are refused, see above; not run); nested columns against a live engine (one data file
+PyIceberg 0.12 wrote is read in a unit test); the LakeSail-path schema undo against a live LakeSail
+(mock catalog only); tables whose partition spec has evolved (a native write replaces every row, so its snapshot only has files in the current
 default spec; reading older snapshots that mix specs was not run).
 
 ### Probe run

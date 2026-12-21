@@ -41,18 +41,26 @@
   id; files without field ids are matched by name only when the schema history has no rename or
   re-add of that name, and refused otherwise. A value that does not fit the schema's type is an
   error instead of NULL. Nested columns are read only when their structure in the file matches the
-  schema (refused otherwise), and a missing nested column is a NULL of its type.
+  schema (refused otherwise), and a missing nested column is a NULL of its type. The 32-bit and
+  64-bit offset forms of strings, binary and lists count as the same structure, so nested columns
+  PyIceberg writes (it stores `large_string` and `large_list`) are read.
 - **Reads of `main` used the last snapshot's schema.** A rename made after `main`'s last snapshot
   was not seen, and a pass-through PR then put the old name back. `main` is now read with the
-  table's current schema (tags and snapshot ids with their own). Branch writes, and failed writes,
-  restore the table's current schema to what it was before the write instead of resetting it to
-  `main`'s snapshot schema, so a failed PR no longer leaves `main`'s schema changed.
+  table's current schema (tags and snapshot ids with their own). Native writes to a branch other
+  than `main` no longer change the table's current schema: they add their schema and record it as
+  their snapshot's schema id. A LakeSail-path branch write, or a write that fails, sets the current
+  schema back only if that write itself changed it, with a commit that asserts nobody changed it
+  since; if someone did, their change is kept and a warning is logged. IceAge writes to one table
+  are serialized within the IceAge process. Schema commits also assert the table's last assigned
+  field id, so a concurrent schema change makes them fail instead of reusing field ids.
 - **LakeSail-path PRs on tables with delete files failed and leaked their branch.** LakeSail 0.8
   refuses to overwrite a snapshot with delete files; IceAge now writes such snapshots natively.
   Any build that fails after creating its branch now drops that branch, so failed PRs no longer
   leave `pr_*` branches behind. Only snapshots the build wrote are dropped (or, when a LakeSail
   write failed after LakeSail created the branch, the snapshot it branched from), with a commit
-  that asserts the branch still points at that snapshot; a failed native write drops nothing. PR
+  that asserts the branch still points at that snapshot; a failed native write drops nothing. The
+  snapshot a LakeSail branch was created from is read back after `CREATE BRANCH`, so a commit to
+  `main` in between does not make the drop miss. PR
   numbers are reserved before the build, so concurrent opens get different numbers. A PR never
   builds on a generated branch name that already exists on a target: a taken `pr_<n>` is skipped
   (the PR gets the next number), and a taken `try_<sha>` (a second A/B trial of the same bundle) or
