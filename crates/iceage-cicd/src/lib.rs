@@ -1,5 +1,6 @@
 pub mod alerts;
 pub mod channels;
+pub mod external;
 pub mod guardrails;
 pub mod hooks;
 pub mod migrations;

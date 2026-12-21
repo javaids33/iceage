@@ -432,12 +432,17 @@ pub struct GuardrailViolation {
     pub message: String,
 }
 
+/// Rule name for a pull request that reviews a write made by another engine through the
+/// Iceberg REST proxy. An independent approval resolves it.
+pub const EXTERNAL_WRITE_RULE: &str = "external_write_review";
+
 /// True for violations that an approval resolves (too few approvals, or a schema change under
 /// `require_approval` that has not been approved yet), as opposed to ones no review can fix
 /// (failed gates, bad signatures, breaking changes under `block_breaking`).
 pub fn is_review_pending(v: &GuardrailViolation) -> bool {
     v.rule == "require_approvals"
         || v.rule == "check_weakening"
+        || v.rule == EXTERNAL_WRITE_RULE
         || (v.rule == "schema_change_policy" && v.message.contains("requires explicit"))
 }
 

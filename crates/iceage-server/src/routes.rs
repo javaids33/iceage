@@ -245,6 +245,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/plugins/discover", post(discover_plugins_handler))
         .route("/api/plugins/{id}/toggle", post(toggle_plugin_handler))
         .route("/api/plugins/{id}/execute", post(execute_plugin_handler))
+        // Iceberg REST catalog proxy (branch protection, consumer capture)
+        .route(
+            "/iceberg/v1/{*rest}",
+            axum::routing::any(crate::iceberg_proxy::iceberg_proxy_handler),
+        )
+        .route(
+            "/api/iceberg-proxy/policies",
+            get(crate::iceberg_proxy::list_policies),
+        )
+        .route(
+            "/api/iceberg-proxy/policies/{catalog_id}",
+            axum::routing::put(crate::iceberg_proxy::put_policy),
+        )
+        .route(
+            "/api/iceberg-proxy/reads",
+            get(crate::iceberg_proxy::get_reads),
+        )
+        .route(
+            "/api/prs/from-branch",
+            post(crate::iceberg_proxy::open_pr_from_branch),
+        )
         .fallback(static_or_spa_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2173,6 +2194,9 @@ struct PrDiffSummaryDto {
     awaiting_review: Vec<String>,
     /// How the row-diff baseline was produced, for the primary target.
     comparison: Option<PrComparisonDto>,
+    /// Who wrote the branch when IceAge did not (Iceberg REST proxy redirect or a WAP branch).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external: Option<iceage_cicd::external::ExternalWrite>,
 }
 
 #[derive(Serialize)]
@@ -2393,6 +2417,7 @@ fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) ->
                 weakened_checks,
                 awaiting_review,
                 comparison,
+                external: ds.external.clone(),
             }
         });
 

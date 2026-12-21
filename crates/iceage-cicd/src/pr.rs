@@ -77,6 +77,10 @@ pub struct PrDiffSummary {
     pub comparison: BTreeMap<String, ComparisonInfo>,
     #[serde(default = "default_true")]
     pub workflows_passed: bool,
+    /// Set when the PR holds a write IceAge did not make (a commit the Iceberg REST proxy
+    /// redirected onto a branch, or a branch another engine wrote). Such PRs carry no code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<crate::external::ExternalWrite>,
 }
 
 fn default_true() -> bool {
@@ -106,7 +110,7 @@ pub struct CicdContext<'a> {
 }
 
 impl CicdContext<'_> {
-    fn exec_ctx(&self) -> ExecContext<'_> {
+    pub(crate) fn exec_ctx(&self) -> ExecContext<'_> {
         ExecContext {
             catalog_id: self.catalog_id,
             rest: self.rest,
@@ -117,7 +121,7 @@ impl CicdContext<'_> {
         }
     }
 
-    fn bridge(&self) -> CatalogBridge<'_> {
+    pub(crate) fn bridge(&self) -> CatalogBridge<'_> {
         CatalogBridge {
             catalog_id: self.catalog_id,
             rest: self.rest,
@@ -248,7 +252,7 @@ fn main_snapshot_info(
     }
 }
 
-fn target_inputs(
+pub(crate) fn target_inputs(
     targets: &[String],
     schema_diffs: &BTreeMap<String, SchemaDiff>,
     base_rows: &BTreeMap<String, i64>,
@@ -632,6 +636,7 @@ async fn build_and_evaluate(
         weakened_checks,
         comparison,
         workflows_passed,
+        external: None,
     };
 
     Ok(CandidateOutcome {
@@ -779,7 +784,7 @@ pub async fn open_ab_trial(
     Ok(results)
 }
 
-fn load_pr(db: &StateDb, id_or_num: &str) -> Result<PullRequestRecord> {
+pub(crate) fn load_pr(db: &StateDb, id_or_num: &str) -> Result<PullRequestRecord> {
     db.get_pull_request(id_or_num)?
         .ok_or_else(|| IceAgeError::NotFound(format!("pull request {id_or_num} not found")))
 }
@@ -817,6 +822,33 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
     if let Ok(mut diff_summary) =
         serde_json::from_value::<PrDiffSummary>(pr.diff_summary_json.clone())
     {
+        if let Some(ext) = diff_summary.external.clone() {
+            let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let report = crate::external::external_guardrail_report(
+                db,
+                &pr.catalog_id,
+                &targets,
+                &diff_summary,
+                &ext,
+                &names,
+                created_at,
+                Utc::now(),
+            )?;
+            if pr.status != PR_OUT_OF_DATE {
+                pr.status = derive_status(
+                    Some(&report),
+                    &diff_summary.gate_failures,
+                    diff_summary.workflows_passed,
+                )
+                .to_string();
+            }
+            diff_summary.guardrails = Some(report);
+            pr.diff_summary_json = serde_json::to_value(&diff_summary)?;
+            db.upsert_pull_request(&pr)?;
+            return Ok(pr);
+        }
         let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
@@ -931,6 +963,12 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
         serde_json::from_value(pr.head_snapshots_json.clone())?;
     let prev_summary: Option<PrDiffSummary> =
         serde_json::from_value(pr.diff_summary_json.clone()).ok();
+    if let Some(ext) = prev_summary.as_ref().and_then(|s| s.external.as_ref()) {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} holds a write by {} ({}) with no code attached, so IceAge cannot rebuild it on the new main. Re-run the write against current main, or close this PR.",
+            pr.number, ext.writer, ext.source
+        )));
+    }
     let primary = targets
         .first()
         .ok_or_else(|| IceAgeError::InvalidInput("PR has no targets".into()))?;
@@ -999,6 +1037,11 @@ pub async fn recheck_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PrDeta
             pr.number,
             pr.status.to_ascii_lowercase()
         )));
+    }
+    if let Ok(summary) = serde_json::from_value::<PrDiffSummary>(pr.diff_summary_json.clone()) {
+        if summary.external.is_some() {
+            return crate::external::recheck_external_pr(ctx, pr).await;
+        }
     }
     update_pr_branch(ctx, id_or_num).await
 }
@@ -1096,56 +1139,73 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         )));
     }
 
-    // 2. Load attached bundle from branch snapshot and verify signature + keyring state
-    let primary = targets
-        .first()
-        .ok_or_else(|| IceAgeError::InvalidInput("PR has no targets".into()))?;
-    let primary_head = head_snapshots
-        .get(primary)
-        .copied()
-        .ok_or_else(|| IceAgeError::NotFound("PR has no built branch snapshot".into()))?;
-    let primary_loaded = ctx.rest.load_table_fqn(primary).await?;
-    let code = find_code(ctx.router, &primary_loaded.metadata, Some(primary_head))
-        .await?
-        .map_err(|r| IceAgeError::NotFound(r.message()))?;
-
-    let (bundle_signed, signer_status, signature_error, manifest_opt) =
-        match verify_bundle(&code.payload, &code.properties, ctx.keyring, None, false) {
-            Ok(vb) => (true, Some(vb.key_status), None, vb.bundle.manifest().ok()),
-            Err(e) => (false, None, Some(e.to_string()), None),
-        };
-
-    // 3. Evaluate every guardrail again at merge time (branch age and approvals included)
     let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
-    let report = evaluate_guardrails(
-        &ctx.db,
-        &GuardrailEvalInput {
-            catalog_id: ctx.catalog_id.to_string(),
-            targets: target_inputs(
-                &targets,
-                &diff_summary.schema_diffs,
-                &diff_summary.base_rows,
-                &diff_summary.head_rows,
-                &diff_summary.weakened_checks,
-            ),
-            bundle_signed,
-            signer_status,
-            signature_error,
-            gates_passed: diff_summary.gate_failures.is_empty(),
-            gate_failures: diff_summary.gate_failures.clone(),
-            git_provenance: diff_summary
-                .git_provenance
-                .clone()
-                .or_else(|| manifest_opt.as_ref().and_then(|m| m.git.clone())),
-            branch_created_at: created_at,
-            now: Utc::now(),
-            schema_change_approved: !approvals.is_empty(),
-            approvals,
-            author: Some(pr.author.clone()),
-        },
-    )?;
+    let (report, manifest_opt) = if let Some(ext) = diff_summary.external.as_ref() {
+        // A write IceAge did not make: no code to verify. Review is by approval, diffs and
+        // main's gates (see `external::external_guardrail_report`).
+        let report = crate::external::external_guardrail_report(
+            &ctx.db,
+            ctx.catalog_id,
+            &targets,
+            &diff_summary,
+            ext,
+            &approvals,
+            created_at,
+            Utc::now(),
+        )?;
+        (report, None)
+    } else {
+        // 2. Load attached bundle from branch snapshot and verify signature + keyring state
+        let primary = targets
+            .first()
+            .ok_or_else(|| IceAgeError::InvalidInput("PR has no targets".into()))?;
+        let primary_head = head_snapshots
+            .get(primary)
+            .copied()
+            .ok_or_else(|| IceAgeError::NotFound("PR has no built branch snapshot".into()))?;
+        let primary_loaded = ctx.rest.load_table_fqn(primary).await?;
+        let code = find_code(ctx.router, &primary_loaded.metadata, Some(primary_head))
+            .await?
+            .map_err(|r| IceAgeError::NotFound(r.message()))?;
+
+        let (bundle_signed, signer_status, signature_error, manifest_opt) =
+            match verify_bundle(&code.payload, &code.properties, ctx.keyring, None, false) {
+                Ok(vb) => (true, Some(vb.key_status), None, vb.bundle.manifest().ok()),
+                Err(e) => (false, None, Some(e.to_string()), None),
+            };
+
+        // 3. Evaluate every guardrail again at merge time (branch age and approvals included)
+        let report = evaluate_guardrails(
+            &ctx.db,
+            &GuardrailEvalInput {
+                catalog_id: ctx.catalog_id.to_string(),
+                targets: target_inputs(
+                    &targets,
+                    &diff_summary.schema_diffs,
+                    &diff_summary.base_rows,
+                    &diff_summary.head_rows,
+                    &diff_summary.weakened_checks,
+                ),
+                bundle_signed,
+                signer_status,
+                signature_error,
+                gates_passed: diff_summary.gate_failures.is_empty(),
+                gate_failures: diff_summary.gate_failures.clone(),
+                git_provenance: diff_summary
+                    .git_provenance
+                    .clone()
+                    .or_else(|| manifest_opt.as_ref().and_then(|m| m.git.clone())),
+                branch_created_at: created_at,
+                now: Utc::now(),
+                schema_change_approved: !approvals.is_empty(),
+                approvals,
+                author: Some(pr.author.clone()),
+            },
+        )?;
+        (report, manifest_opt)
+    };
 
     if !report.passed {
         let msgs: Vec<String> = report
@@ -1387,7 +1447,7 @@ fn find_prior_code_snapshot(metadata: &TableMetadata, from_snapshot_id: i64) -> 
         .ok_or_else(|| IceAgeError::NotFound("no earlier snapshot available to revert to".into()))
 }
 
-async fn build_catalog_lineage(
+pub(crate) async fn build_catalog_lineage(
     rest: &IcebergRestClient,
     router: &StorageRouter,
     catalog_id: &str,

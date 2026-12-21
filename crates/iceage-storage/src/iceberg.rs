@@ -370,6 +370,12 @@ impl IcebergRestClient {
         self.warehouse.as_deref()
     }
 
+    /// The `Authorization` header value IceAge sends to this catalog (used by the Iceberg REST
+    /// proxy, which talks to the upstream catalog with IceAge's own credentials).
+    pub async fn authorization_header(&self) -> Result<Option<String>> {
+        self.auth_header().await
+    }
+
     async fn auth_header(&self) -> Result<Option<String>> {
         match self.auth_type.as_str() {
             "" | "none" => Ok(None),
