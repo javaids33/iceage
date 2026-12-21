@@ -42,23 +42,27 @@ shows an on-premises install and what a serverless version would take.
 
 [![IceAge Live Narrated Walkthrough](docs/demo/iceage-walkthrough-preview.gif)](docs/demo/iceage-walkthrough.mp4)
 
-> The video was recorded on an earlier build, before v0.1.0's wording and status changes; the
-> product works the same way but some labels differ.
+> The video was recorded on an earlier build, before v0.1.0's wording and status changes, and on a
+> larger demo workspace than the quickstart seed; the product works the same way but some labels
+> and tables differ.
 >
-> **[Watch / Download the full 3m 27s narrated HD walkthrough with voiceover (`docs/demo/iceage-walkthrough.mp4`, 7.8 MB)](docs/demo/iceage-walkthrough.mp4)** — recorded live against IceAge (`:18095`), MinIO (`s3://warehouse/` + `s3://othersite/`), Iceberg REST (`site-a` + `site-b`), LakeSail, Wasmtime, and the `dbt-iceage` plugin. Re-record anytime with `python scripts/record_demo.py`.
->
-> *Tip for native inline GitHub playback with audio:* because `docs/demo/iceage-walkthrough.mp4` is under GitHub's 10 MB upload cap, you can drag-and-drop it directly into GitHub's web editor on this `README.md` to turn it into an inline HTML5 `<video>` player.
+> **[Watch / Download the full 3m 27s narrated HD walkthrough with voiceover (`docs/demo/iceage-walkthrough.mp4`, 7.8 MB)](docs/demo/iceage-walkthrough.mp4)**
 
 <details>
-<summary><strong>Walkthrough Chapters & Screenshots</strong></summary>
+<summary><strong>What you can see after <code>iceage demo seed-multibranch</code></strong></summary>
 
-1. **Multi-Catalog & Multi-Bucket Explorer** — Browse `site-a` (`s3://warehouse/`) and `site-b` (`s3://othersite/`), live schemas, embedded Puffin executables, and cron schedules ([screenshot](docs/demo/iceage-code-tables.png)).
-2. **Git-Style Commit DAG & Revert** — Full Iceberg snapshot history showing Python v1, Rust-WASM v2, 5-language branches, and rollbacks ([screenshot](docs/demo/iceage-commits-dag.png)).
-3. **Planned Releases & CI Pipeline** — Engineer pushes a planned release + cron schedule onto an isolated Iceberg branch, signs with Ed25519, builds on LakeSail, and runs declarative YAML workflows ([screenshot](docs/demo/iceage-cicd-pipeline.png)).
-4. **Data Pull Requests & Guardrails** — Side-by-side code diff, schema check, LakeSail `EXCEPT ALL` row diff, guardrail verdict, and approvals ([screenshot](docs/demo/iceage-pull-request.png)).
-5. **Cross-Schema Lineage & Dual-Version Migrations** — Blast-radius graph + `v1` -> `v2` compatibility views and sunset tracking ([screenshot](docs/demo/iceage-lineage-migrations.png)).
-6. **Data Integrations & 0–100 Asset Health** — Built-in object-store/DB/HTTP connectors + live freshness, quality, contract, and maintenance scores ([screenshot](docs/demo/iceage-asset-health.png)).
-7. **Plugin Ecosystem (`dbt-iceage`) & Settings** — Live `dbt-iceage` JSON-RPC compilation/testing + Guardrails, Lifecycle Hooks, Ed25519 Keyring, Git links, Alert Webhooks, and storage routing (only MinIO has been run) ([screenshot](docs/demo/iceage-settings-multicloud.png)).
+1. **Code & Tables** — `mart.orders_revenue` on `site-a`, built from `raw.orders`, with its signed
+   SQL bundle attached to its snapshots and its `cron(*/10 * * * ? *)` schedule
+   ([screenshot](docs/demo/iceage-code-tables.png), earlier build).
+2. **Commits and Branches** — `mart.orders_revenue`'s snapshots and refs: `main`, the
+   `release_v1_0` tag, the `lts_v1` branch and the two PR branches; revert a table to an earlier
+   snapshot ([screenshot](docs/demo/iceage-commits-dag.png), earlier build).
+3. **Pull Requests and guardrails** — PR #1 (`feat_v2_enrichment`, adds `avg_order_value`) with
+   its code, schema and row diff, approved and ready to merge; PR #2 (`hotfix_bad_nulls`) blocked
+   by its failing `not_null(revenue)` check ([screenshot](docs/demo/iceage-pull-request.png),
+   earlier build).
+4. **Release Channels** — `v2-current` on `main`, and `v1-lts` with its compatibility view
+   `mart.orders_revenue_v1_lts` and three registered readers at different migration stages.
 
 </details>
 
