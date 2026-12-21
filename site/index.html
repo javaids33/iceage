@@ -22,9 +22,9 @@
   <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
-  <script src="js/theme.js?v=20261221-8"></script>
-  <link rel="stylesheet" href="css/site.css?v=20261221-8">
-  <script src="js/site.js?v=20261221-8" defer></script>
+  <script src="js/theme.js?v=20261221-9"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-9">
+  <script src="js/site.js?v=20261221-9" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -47,7 +47,7 @@
     </button>
     <nav id="site-nav" class="nav" aria-label="Main">
       <ul class="nav__list">
-        <li><a href="#only">Only in IceAge</a></li>
+        <li><a href="#only">What it adds</a></li>
         <li><a href="#demo">Demo</a></li>
         <li><a href="#integrations">Integrations</a></li>
         <li><a href="#adopt">Adopt</a></li>
@@ -76,7 +76,7 @@
     <h1 id="hero-title" class="hero__title">Commit history, for data engineers.</h1>
     <p class="hero__lede">Software teams have had a log of every change, pull requests, CI, release lines and one-command rollbacks for decades. IceAge gives your Iceberg tables the same workflow, in one server you run yourself.</p>
     <div class="hero__actions">
-      <a class="btn btn--ice" href="demo/">Try the live demo</a>
+      <a class="btn btn--ice" href="demo/">Watch the guided demo</a>
       <a class="btn btn--glass" href="play/?scenario=acme">Open the playground</a>
       <a class="btn btn--glass" href="#quickstart">Get started</a>
       <a class="btn btn--glass" href="https://github.com/javaids33/iceage">View on GitHub</a>
@@ -298,8 +298,8 @@
 <!-- ONLY IN ICEAGE -->
 <section class="section only" id="only" aria-labelledby="only-title">
   <div class="wrap">
-    <h2 id="only-title" class="only__title">Only in IceAge</h2>
-    <p class="section__lede only__lede">Things we could not find in any other Iceberg tool.</p>
+    <h2 id="only-title" class="only__title">What IceAge adds</h2>
+    <p class="section__lede only__lede">Iceberg already gives a table snapshots, branches and tags. These are the parts IceAge builds on top of them.</p>
 
     <ul class="only__grid">
       <li class="crystal">
@@ -415,8 +415,8 @@
     <div class="play" id="playground">
       <div class="play__intro">
         <h3 class="play__title">Play with it yourself</h3>
-        <p>Acme Corp is a made-up company with 13 Iceberg tables. Act as an engineer, an approver or an admin, and try the five challenges.</p>
-        <p class="play__honest">It runs entirely in your browser: the real IceAge interface on the IceAge engine compiled from Rust to WebAssembly. Nothing is sent to or saved on a server, and every tab gets its own copy, so what you do never affects anyone else.</p>
+        <p>Acme Corp is a made-up company with 13 tables and a view. Act as an engineer, an approver or an admin, and try the five challenges.</p>
+        <p class="play__honest">It runs entirely in your browser: the real IceAge interface, running a Rust→WebAssembly model of IceAge&#x27;s review rules in your browser (in-memory SQL, no Iceberg files). Nothing is sent to or saved on a server, and every tab gets its own copy, so what you do never affects anyone else.</p>
         <a class="btn btn--ice" href="play/?scenario=acme">Open the playground</a>
       </div>
       <ol class="challenges">
@@ -509,7 +509,7 @@
         </div>
       </li>
     </ul>
-    <p class="demo__note">Recorded from a real IceAge v0.1.0 run. Every screen and response in the demo was captured from the running product; nothing is mocked up. To run it yourself: <code>docker compose -f docker-compose.quickstart.yml up</code>.</p>
+    <p class="demo__note">Recorded from a real IceAge v0.1.0 run. Every screen and response in the demo was captured from the running product; nothing is mocked up. To run it yourself: <code>docker compose -f docker-compose.quickstart.yml up -d --build</code>, then <code>docker compose -f docker-compose.quickstart.yml exec iceage iceage demo seed-multibranch</code>. The first build compiles Rust and takes several minutes. <a href="#quickstart">Quickstart</a></p>
   </div>
 </section>
 
@@ -520,8 +520,8 @@
     <h2 id="int-title">Works with the tools you already run</h2>
     <p class="section__lede">IceAge sits next to your engines, catalogs and pipelines. Here is what is tested today, what is built but not released, and what is still a plan.</p>
     <dl class="int-legend">
-      <div><dt><span class="ipill ipill--works">Works today</span></dt><dd>In v0.1, tested by us on the versions listed.</dd></div>
-      <div><dt><span class="ipill ipill--branch">On a branch</span></dt><dd>Built and tested locally, not released yet.</dd></div>
+      <div><dt><span class="ipill ipill--works">Works today</span></dt><dd>In v0.1 and exercised in our test runs; versions shown where we pinned them.</dd></div>
+      <div><dt><span class="ipill ipill--branch">On a branch</span></dt><dd>Built and tested locally; open as a draft pull request, not released yet.</dd></div>
       <div><dt><span class="ipill ipill--planned">Planned</span></dt><dd>Not built yet.</dd></div>
     </dl>
     <div class="int-group">
@@ -546,6 +546,7 @@
           <h4 class="int-tile__name">Iceberg REST proxy</h4>
           <p class="int-tile__line">Point Spark, Trino, Flink or PyIceberg at IceAge instead of your catalog. Observe (the default) records every write, enforce protects main, and redirect turns a write into a pull request.</p>
           <p class="int-tile__note">Tested with PyIceberg and LakeSail. Spark JVM, Trino and Flink are documented but not tested here.</p>
+          <a class="int-tile__pr" href="https://github.com/javaids33/iceage/pull/1">See the draft PR<span class="visually-hidden">: Iceberg REST proxy</span></a>
           <span class="ipill ipill--branch">On a branch</span>
         </li>
         <li class="int-tile int-tile--planned">
@@ -562,8 +563,8 @@
         <li class="int-tile int-tile--works">
           <span class="int-tile__mono" aria-hidden="true">RE</span>
           <h4 class="int-tile__name">Iceberg REST catalogs</h4>
-          <p class="int-tile__line">IceAge connects to any Iceberg REST catalog.</p>
-          <p class="int-tile__note">Tested with the Apache Iceberg REST fixture.</p>
+          <p class="int-tile__line">Speaks the Iceberg REST catalog API.</p>
+          <p class="int-tile__note">Tested with the Apache REST fixture and Cloudflare Basin Catalog.</p>
           <span class="ipill ipill--works">Works today</span>
         </li>
         <li class="int-tile int-tile--works">
@@ -599,7 +600,7 @@
         <li class="int-tile int-tile--works">
           <span class="int-tile__mono" aria-hidden="true">dbt</span>
           <h4 class="int-tile__name">dbt (dbt-iceage plugin)</h4>
-          <p class="int-tile__line">Compiles dbt models and tests into IceAge builds and gates.</p>
+          <p class="int-tile__line">A starter plugin for a subset of dbt: <code>config</code>, <code>source</code> and <code>ref</code>. It compiles models, and the not_null, unique and accepted_values tests, into IceAge builds and gates.</p>
           <span class="ipill ipill--works">Works today</span>
         </li>
         <li class="int-tile int-tile--works">
@@ -612,6 +613,7 @@
           <span class="int-tile__mono" aria-hidden="true">GH</span>
           <h4 class="int-tile__name">Plugin installs from GitHub releases</h4>
           <p class="int-tile__line">Install a plugin from its author&#x27;s GitHub release, pinned and checksum-verified, optionally signed.</p>
+          <a class="int-tile__pr" href="https://github.com/javaids33/iceage/pull/2">See the draft PR<span class="visually-hidden">: Plugin installs from GitHub releases</span></a>
           <span class="ipill ipill--branch">On a branch</span>
         </li>
         <li class="int-tile int-tile--planned">
@@ -630,12 +632,14 @@
           <span class="int-tile__mono" aria-hidden="true">Wa</span>
           <h4 class="int-tile__name">WebAssembly quality gate (example)</h4>
           <p class="int-tile__line">Blocks a merge when revenue goes negative, sandboxed with no network access.</p>
+          <a class="int-tile__pr" href="https://github.com/javaids33/iceage/pull/2">See the draft PR<span class="visually-hidden">: WebAssembly quality gate (example)</span></a>
           <span class="ipill ipill--branch">On a branch</span>
         </li>
         <li class="int-tile int-tile--branch">
           <span class="int-tile__mono" aria-hidden="true">Sl</span>
           <h4 class="int-tile__name">Slack notifications</h4>
           <p class="int-tile__line">Post IceAge events to Slack through the webhook plugin.</p>
+          <a class="int-tile__pr" href="https://github.com/javaids33/iceage/pull/2">See the draft PR<span class="visually-hidden">: Slack notifications</span></a>
           <span class="ipill ipill--branch">On a branch</span>
         </li>
         <li class="int-tile int-tile--branch">
@@ -643,6 +647,7 @@
           <h4 class="int-tile__name">OpenLineage events</h4>
           <p class="int-tile__line">Send lineage to Marquez, DataHub or any OpenLineage endpoint through the webhook plugin.</p>
           <p class="int-tile__note">Tested against a mock endpoint only.</p>
+          <a class="int-tile__pr" href="https://github.com/javaids33/iceage/pull/2">See the draft PR<span class="visually-hidden">: OpenLineage events</span></a>
           <span class="ipill ipill--branch">On a branch</span>
         </li>
       </ul>
@@ -670,7 +675,7 @@
         </li>
       </ul>
     </div>
-    <p class="int-note">"Works today" means we tested it on the versions listed. Other engines that read Apache Iceberg should be able to read IceAge tables too, but we have not tested them all. <a href="https://github.com/javaids33/iceage/blob/main/docs/ADOPTING.md">How to adopt IceAge next to what you run</a></p>
+    <p class="int-note">"Works today" means it is in v0.1 and our test runs exercise it; where a tile names a version, that is the version we tested. Other engines that read Apache Iceberg should be able to read IceAge tables too, but we have not tested them all. <a href="https://github.com/javaids33/iceage/blob/main/docs/ADOPTING.md">How to adopt IceAge next to what you run</a></p>
   </div>
 </section>
 
@@ -684,7 +689,7 @@
       <li class="path path--fresh">
         <h3>Starting fresh</h3>
         <p class="path__who">Startups and new data teams</p>
-        <p>Run one binary, or one <code>docker compose up</code>. Your first tables carry their code, branches and pull requests from day one.</p>
+        <p>Run one binary, or the Docker Compose quickstart. Your first tables carry their code, branches and pull requests from day one.</p>
         <p>Snapshots, CI checks, scheduling and the review UI come in one server, instead of a catalog UI, an orchestrator and a CI system stitched together.</p>
       </li>
       <li class="path path--existing">
@@ -693,7 +698,7 @@
         <p>Point IceAge at your existing Iceberg REST catalog and object storage. It lists every table and reads the snapshot history Iceberg already keeps: no backfill, no data copy, no migration.</p>
         <ul class="ticks">
           <li>Older snapshots show as commits with no code attached.</li>
-          <li>Spark, Trino and PyIceberg keep reading the same tables.</li>
+          <li>Your engines keep reading the same tables. Tested with PyIceberg 0.12 and Spark Connect via LakeSail 0.8.0; JVM Spark and Trino not yet tested.</li>
           <li>IceAge reads every table but only builds and schedules tables that carry code, so you adopt one table at a time. The first change you ship through a pull request attaches code to an existing table (<a href="https://github.com/javaids33/iceage/blob/main/docs/ADOPTING.md">see how</a>).</li>
         </ul>
       </li>
@@ -863,11 +868,11 @@ VERSION AS OF
         <ul class="legend" aria-label="Branches of mart.orders_revenue in the demo">
           <li><span class="legend__mark legend__mark--main" aria-hidden="true"></span><code>main</code><span>what plain queries read</span></li>
           <li><span class="legend__mark" aria-hidden="true"></span><code>lts_v1</code><span>the long-term-support line</span></li>
-          <li><span class="legend__mark legend__mark--tag" aria-hidden="true"></span><code>release_v1_0</code><span>an immutable tag</span></li>
+          <li><span class="legend__mark legend__mark--tag" aria-hidden="true"></span><code>release_v1_0</code><span>a release tag IceAge will not move</span></li>
           <li><span class="legend__mark legend__mark--ready" aria-hidden="true"></span><code>feat_v2_enrichment</code><span>a pull request, ready to merge</span></li>
           <li><span class="legend__mark legend__mark--blocked" aria-hidden="true"></span><code>hotfix_bad_nulls</code><span>a pull request blocked by a gate</span></li>
         </ul>
-        <p>A branch is an Iceberg ref, so creating one is a metadata write, not a copy of the data. Tags never move, so a release stays queryable exactly as it shipped.</p>
+        <p>A branch is an Iceberg ref, so creating one is a metadata write, not a copy of the data. IceAge refuses to move or delete a tag, so a release stays queryable as it shipped. Other engines that write to the catalog directly are not stopped.</p>
         <pre class="code" tabindex="0"><code>SELECT * FROM mart.orders_revenue
 VERSION AS OF 'release_v1_0';</code></pre>
       </div>
@@ -923,11 +928,11 @@ VERSION AS OF 'release_v1_0';</code></pre>
         <dl class="runtimes">
           <div><dt>SQL</dt><dd>Run by LakeSail.</dd></div>
           <div><dt>Rust to WebAssembly</dt><dd>Run in a Wasmtime sandbox: capped memory, a fuel limit that stops runaway loops, read-only inputs and no network.</dd></div>
-          <div><dt>Python, Node.js, Bash</dt><dd>Run in Docker containers.</dd></div>
+          <div><dt>Python, Node.js, Bash</dt><dd>Run in a locked-down Docker container (no network, read-only) when you mount the Docker socket. The quickstart leaves that off and runs these scripts directly, without the container sandbox.</dd></div>
         </dl>
         <p class="proof">In the companion <a href="https://github.com/javaids33/lakesail-whitepaper-demo">whitepaper demo</a>, the same transform written in SQL, Rust-WASM, Python, Node.js and Bash ran on five Iceberg branches with 0 row differences (<code>EXCEPT ALL</code>).</p>
         <h3 class="runs__sub">Where it runs today</h3>
-        <p>One container, as in the Docker Compose quickstart. Its scheduler runs cron builds for tables and materialized-view style tables inside the server, with a leader lease so only one instance schedules. Kubernetes is <a href="#roadmap">on the roadmap</a>.</p>
+        <p>One container, as in the Docker Compose quickstart. Its scheduler runs cron builds for tables and materialized-view style tables inside the server, with a leader lease that guards against a second scheduler started by accident. v0.1 supports a single instance; running more than one is not supported yet. Kubernetes is <a href="#roadmap">on the roadmap</a>.</p>
       </div>
       <div class="feature__media">
         <figure class="frame">
@@ -955,7 +960,7 @@ VERSION AS OF 'release_v1_0';</code></pre>
           </table>
         </div>
         <ul class="ticks">
-          <li>Consumers send heartbeats, so the channel knows who would break at sunset.</li>
+          <li>Registered consumers send heartbeats, so the channel knows which of them would break at sunset. IceAge does not discover readers on its own.</li>
           <li><code>retire</code> refuses while anyone is still on LTS, unless you force it.</li>
           <li>If v2 drops or renames a v1 column, the backport fails and says why, instead of quietly changing the view.</li>
         </ul>
@@ -998,7 +1003,7 @@ VERSION AS OF 'release_v1_0';</code></pre>
         <pre class="code" tabindex="0"><code>curl -s localhost:18095/api/audit-events/verify
 <span class="c-dim">{"valid":true,"total_events":6,
  "checked_events":6,"head_hash":"32ee…"}</span></code></pre>
-        <p class="note">Edit or delete a past event and <code>verify</code> names the first one that no longer fits the chain.</p>
+        <p class="note">Each event is hash-chained to the one before; <code>verify</code> finds the first edited or removed event. Someone with database access could rewrite the whole chain, so export it if you need outside evidence.</p>
       </div>
       <div class="feature__media">
         <figure class="frame">
@@ -1062,8 +1067,14 @@ VERSION AS OF 'release_v1_0';</code></pre>
   <div class="wrap quick">
     <div class="quick__text">
       <h2 id="qs-title">Run it on your laptop</h2>
-      <p>You need Docker with Compose v2. The quickstart starts MinIO, two Iceberg REST catalogs, LakeSail and IceAge, then seeds one table with <code>main</code>, an LTS branch, a release tag, a pull request that is ready to merge and one that its quality gate blocked.</p>
-      <p>Then open <a href="http://127.0.0.1:18095"><code>http://127.0.0.1:18095</code></a>.</p>
+      <p>You need Docker with Compose v2. The quickstart starts MinIO, two Iceberg REST catalogs, LakeSail and IceAge. Its seed step then creates one table with <code>main</code>, an LTS branch, a release tag, a pull request that is ready to merge and one that its quality gate blocked.</p>
+      <p>The first <code>up -d --build</code> compiles IceAge from Rust and takes several minutes. When it is up, run the seed step (<code>iceage demo seed-multibranch</code>, the last command here; running it again resets the demo), then open <a href="http://127.0.0.1:18095"><code>http://127.0.0.1:18095</code></a>.</p>
+      <h3 class="quick__next-title">What to try next</h3>
+      <ul class="ticks quick__next">
+        <li><strong>Pull requests:</strong> open PR #1, which is approved and ready, look at its diffs and merge it. Then try to merge PR #2: its quality gate blocks it.</li>
+        <li><strong>Revert:</strong> on Commits, roll <code>mart.orders_revenue</code> back to v1 with a reason, and find the reason in the audit log.</li>
+        <li><strong>Branches:</strong> see <code>main</code>, the LTS branch, the release tag and both pull request branches side by side.</li>
+      </ul>
       <aside class="honest" aria-label="What has been tested">
         <p><strong>What v0.1 has been tested on.</strong> MinIO, the Iceberg REST catalog and LakeSail. Routes for AWS, Azure and Google Cloud storage are configured but not yet tested against the real clouds, and IceAge runs as a single instance today. Both are on the roadmap.</p>
       </aside>
@@ -1153,5 +1164,18 @@ docker compose -f docker-compose.quickstart.yml exec iceage \
     <p class="footer__legal">Apache, Apache Iceberg, and the Iceberg logo are trademarks of The Apache Software Foundation. IceAge is not affiliated with or endorsed by the ASF.</p>
   </div>
 </footer>
+
+<!-- Video lightbox for the guided tours (site.js opens it; the tour videos still play inline without JavaScript) -->
+<dialog class="lightbox" id="tour-lightbox" aria-labelledby="lightbox-title">
+  <div class="lightbox__inner">
+    <span class="lightbox__guard" tabindex="0" data-guard="start"></span>
+    <div class="lightbox__bar">
+      <h2 id="lightbox-title" class="lightbox__title">Video tour</h2>
+      <button type="button" class="lightbox__close">Close<span class="visually-hidden"> video</span></button>
+    </div>
+    <video class="lightbox__video" controls preload="none" playsinline width="1280" height="720"></video>
+    <span class="lightbox__guard" tabindex="0" data-guard="end"></span>
+  </div>
+</dialog>
 </body>
 </html>

@@ -12,7 +12,9 @@ same stack, so its snapshot ids differ. Snapshot ids are shortened to their last
 Two Iceberg facts to keep in mind:
 
 - A **snapshot** is an immutable version of the table. Every write makes a new one, with a parent.
-- A **ref** is a name that points at a snapshot. A *branch* ref can move; a *tag* ref never does.
+- A **ref** is a name that points at a snapshot. A *branch* ref moves as commits land; a *tag* ref
+  marks a release and IceAge refuses to move it. Only IceAge enforces that: another catalog client
+  with write access can still move or drop a tag.
   `main` is just the branch that plain `SELECT * FROM mart.orders_revenue` reads.
 
 Merging in IceAge is a fast-forward. It moves the `main` ref to the snapshot the branch points at.
@@ -28,7 +30,7 @@ iceage --api-url http://127.0.0.1:18095 demo seed-multibranch
 snapshots: 4014 (v1, no parent) -> 1389 (parent 4014) -> 5014 (parent 4014)
 
 branch main                -> 4014   v1.0.0: day, orders, revenue
-tag    release_v1_0        -> 4014   immutable
+tag    release_v1_0        -> 4014   IceAge will not move it
 branch lts_v1              -> 4014   what the v1-lts channel promises
 branch feat_v2_enrichment  -> 1389   v2.0.0: adds avg_order_value
 branch hotfix_bad_nulls    -> 5014   writes NULL revenue on purpose
@@ -287,7 +289,10 @@ curl -s http://127.0.0.1:18095/api/audit-events/verify
 # {"valid":true,"total_events":4,"checked_events":4,"head_hash":"1b8a…"}
 ```
 
-Editing or deleting a past event breaks the chain, and `verify` names the first broken event.
+Editing or deleting a past event breaks the chain, and `verify` names the first broken event. The
+chain is unkeyed SHA-256 with no external anchor, so someone with write access to the database can
+rewrite events and recompute the hashes after them. For evidence outside IceAge, export the events
+(`GET /api/audit-events`) and keep the `head_hash` somewhere IceAge cannot write.
 
 Refused approvals, merges and fast-forwards are recorded too, with outcome `DENIED` and the reason.
 From the run above:

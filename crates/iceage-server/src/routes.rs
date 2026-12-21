@@ -392,6 +392,7 @@ async fn healthz(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
         "db_ha_ready": state.scheduler.db_backend.ha_ready,
         "auth_mode": state.auth_config.mode.as_str(),
         "dev_mode": state.auth_config.mode != iceage_core::rbac::AuthMode::Enforced,
+        "dev_auth_network_exposed": state.auth_config.dev_auth_network_exposed,
     })))
 }
 
@@ -4602,6 +4603,7 @@ async fn auth_config_handler(State(state): State<AppState>) -> ApiResult<Json<se
         "oidc_client_id": state.auth_config.oidc_client_id,
         "github_sso_configured": state.auth_config.github_sso_configured,
         "bootstrap_admin_token_configured": state.auth_config.bootstrap_admin_token_configured,
+        "dev_auth_network_exposed": state.auth_config.dev_auth_network_exposed,
         "db_backend": state.scheduler.db_backend,
     })))
 }

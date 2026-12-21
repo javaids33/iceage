@@ -1,6 +1,9 @@
-# IceAge Compose service joining the existing `exectable_default` network
-# (MinIO, Iceberg REST site-a & site-b, and LakeSail run in `../deploy/compose.yaml`
-# and are NOT duplicated here).
+# Advanced / development only. To try IceAge, use docker-compose.quickstart.yml instead.
+#
+# This file runs IceAge alone and joins an external Docker network named `exectable_default`,
+# where MinIO, two Iceberg REST catalogs (`iceberg-rest`, `iceberg-rest-b`) and LakeSail (`sail`)
+# are expected to be running already. That stack comes from the private development repository
+# IceAge grew out of and is not published; provide your own services under those names to use it.
 #
 # Usage:
 #   docker compose -f docker-compose.yml up -d --build
@@ -25,6 +28,9 @@ services:
       # - /tmp/iceage-shared:/tmp/iceage-shared
     environment:
       ICEAGE_BIND: "0.0.0.0:18095"
+      # dev_header auth on 0.0.0.0 is refused without this opt-in. The port is published on
+      # 127.0.0.1 only. For shared use, set ICEAGE_AUTH_MODE=enforced and remove it.
+      ICEAGE_ALLOW_INSECURE_DEV_AUTH: "1"
       ICEAGE_DATA_DIR: "/var/lib/iceage"
       ICEAGE_PLUGINS_DIR: "/app/plugins"
       ICEAGE_CATALOG_A_URI: "http://iceberg-rest:8181"

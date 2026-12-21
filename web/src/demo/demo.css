@@ -28,6 +28,10 @@
   font-weight: 500;
 }
 
+.demo-banner-short {
+  display: none;
+}
+
 .demo-controls {
   display: flex;
   flex-wrap: wrap;
@@ -233,19 +237,56 @@ body .toast-stack {
 }
 
 @media (max-width: 640px) {
+  .demo-field > span {
+    white-space: nowrap;
+  }
+
   /* The app is wider than a phone. Scroll it sideways inside #root so the page itself keeps
      the phone's width and the fixed demo bar, tour panel and toasts stay on screen. */
   #root {
     overflow-x: auto;
   }
 
+  /* A short banner and one row of controls: the bar stays about 70px tall. */
   .demo-bar {
     padding: 6px 10px;
+    gap: 6px;
     font-size: 12px;
   }
 
+  .demo-banner {
+    flex: 1 1 100%;
+  }
+
+  .demo-banner-full {
+    display: none;
+  }
+
+  .demo-banner-short {
+    display: inline;
+  }
+
+  .demo-controls {
+    flex: 1 1 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 6px;
+  }
+
+  .demo-field {
+    min-width: 0;
+  }
+
   .demo-field select {
-    max-width: 170px;
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    font-size: 12px;
+  }
+
+  .demo-btn {
+    padding: 4px 8px;
+    font-size: 12px;
   }
 
   .demo-pill {
@@ -261,11 +302,31 @@ body .toast-stack {
     right: 8px;
   }
 
+  /* The tour panel docks to the bottom at a third of the screen; revealTarget() scrolls each
+     step's target into the space between the bar and the panel. */
   .demo-tour {
     left: 8px;
     right: 8px;
     bottom: 8px;
     width: auto;
-    max-height: 45vh;
+    max-height: 36vh;
+    padding: 10px 12px;
+  }
+
+  .demo-step-title {
+    font-size: 15px;
+  }
+
+  .demo-step-block {
+    margin-top: 6px;
+  }
+
+  .demo-step-nav {
+    margin-top: 8px;
+  }
+
+  /* Leave room below the app so its last rows can be scrolled above the tour panel. */
+  #root {
+    padding-bottom: 36vh;
   }
 }

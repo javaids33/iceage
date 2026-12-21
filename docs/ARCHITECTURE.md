@@ -6,7 +6,7 @@ IceAge (`iceage`) packages **Git-native Apache Iceberg CI/CD**, **Executable Ice
 
 ## 1. System Topology & Crate DAG
 
-The workspace is structured as an acyclic dependency graph of seven Rust crates plus an embedded Vite/React/TypeScript frontend (`web/dist`, compiled into the binary via `rust-embed`).
+The workspace is structured as an acyclic dependency graph of seven Rust crates (plus `iceage-playground`, a separate WebAssembly build of the review rules for the browser playground, not used by the server) and an embedded Vite/React/TypeScript frontend (`web/dist`, compiled into the binary via `rust-embed`).
 
 ```mermaid
 flowchart TD
@@ -21,7 +21,7 @@ flowchart TD
     storage --> core["iceage-core (Puffin v1, USTAR Bundles, Ed25519 Keyring, Security)"]
 
     storage --> s3["Object Storage (S3 / ADLS Gen2 / GCS / MinIO)"]
-    storage --> rest["Iceberg REST Catalogs (tested: apache/iceberg-rest-fixture site-a / site-b)"]
+    storage --> rest["Iceberg REST Catalogs (tested: apache/iceberg-rest-fixture site-a / site-b, Cloudflare Basin Catalog)"]
     exec --> sail["LakeSail Spark Connect (gRPC :50051)"]
     exec --> wasi["Wasmtime WASI Sandbox (no network, fuel + memory caps)"]
     exec --> docker["Container Polyglot Runner (Python / Node / Bash)"]
@@ -93,7 +93,8 @@ flowchart LR
 - **Scheduled runs that change nothing commit nothing.** If a scheduled build reproduces `main`
   (same columns, zero-row `EXCEPT ALL` diff), its branch is dropped and the check is recorded, so
   open PRs stay mergeable.
-- **Tags are immutable.** Re-tagging the same snapshot is a no-op; moving a tag is refused.
+- **Tags are immutable through IceAge.** Re-tagging the same snapshot is a no-op; moving a tag is
+  refused. Other catalog clients with write access can still move or drop a tag.
 
 ### Release Channels
 
@@ -150,7 +151,14 @@ Enterprise deployments layer least-privilege RBAC over the Axum REST API and CLI
 
 Identity comes from API tokens (`iceage_pat_…`) or, in the default `dev_header` mode, from
 `X-IceAge-Actor`/`X-IceAge-Role` headers that anyone can set. There is no SSO/OIDC integration in
-v0.1.0; use `ICEAGE_AUTH_MODE=enforced` with tokens for anything shared.
+v0.1; use `ICEAGE_AUTH_MODE=enforced` with tokens for anything shared. In `dev_header` mode,
+`iceage serve` refuses to start on a non-loopback bind address unless
+`ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` is set, and then logs a warning at startup and at most every
+five minutes while requests arrive.
+
+Catalog and storage-route secrets are stored in plain text in the SQLite state database. The audit
+log's SHA-256 chain is unkeyed and has no external anchor; export it and record the `head_hash`
+outside IceAge if it has to serve as evidence.
 
 Sensitive credential values are masked (`***`) in API responses and redacted from logs and webhook payloads. Outbound alert webhooks are authenticated with `X-IceAge-Signature-256` (HMAC-SHA256).
 
@@ -198,6 +206,8 @@ In keeping with strict engineering honesty, the table below separates what is **
 | **LakeSail `0.8.0` (`local-cluster`) + Direct Arrow/Parquet Parity** | **Proven** | Verified SQL builds, `EXCEPT ALL` diffs on `site-a`, and direct REST/Arrow parity without Sail on `site-b`. |
 | **Signed Puffin Bundles, Ed25519 Keyring, WASI Sandbox & Polyglot Runners** | **Proven** | Verified by `cargo test --workspace`, PyIceberg `0.12` interop invariants, and `dbt-iceage` JSON-RPC test suite. |
 | **Data PRs, Guardrails, Lifecycle Hooks, Post-Merge Rollback + Hold, Alerts** | **Proven** | Verified in unit/integration tests and live narrated walkthrough (`docs/demo/iceage-walkthrough.mp4`). |
+| **Cloudflare Basin Catalog (Iceberg REST `/v1/config` handshake + prefix) with R2 storage** | **Proven** | Run live on 21 December 2026: read, PR, row diff, merge, revert and Puffin read-back with IceAge committing itself; Sail 0.8.0 branch writes to existing tables fail on Basin. See [ADOPTING.md](ADOPTING.md). |
+| **Other engines reading IceAge tables** | **PyIceberg 0.12.0 and Spark Connect via LakeSail 0.8.0 only** | JVM Spark, Trino and other engines have not been tested with IceAge. |
 | **PostgreSQL Control Plane (`--profile ha`) & Leader Leases** | **Not yet: Postgres is probed, state stays in SQLite** | `ICEAGE_DATABASE_URL` is parsed and a connection probe runs, and `--profile ha` starts `postgres:16-alpine`. All control-plane state, including `scheduler_leases`, is still stored in the local SQLite file, so multiple replicas cannot share it yet. The next step is a Postgres implementation of `StateDb`. |
 | **AWS S3 / AWS S3 Tables (IAM STS `AssumeRole`, IRSA, KMS)** | **Configured — Awaiting Cloud Soak Test** | `object_store` AWS backend & config templates exist in `iceage.example.yaml`; **not yet soak-tested on live AWS S3 Tables**. See platform constraints below. |
 | **Azure ADLS Gen2 / Blob (Managed Identity, Key Vault)** | **Configured — Awaiting Cloud Soak Test** | `object_store` Azure backend & `abfss://` route templates exist in `iceage.example.yaml`; **not yet soak-tested on live Azure**. |

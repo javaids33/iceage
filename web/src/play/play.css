@@ -261,12 +261,134 @@ html {
   color: var(--accent-red, #b91c1c);
 }
 
+.play-banner-short {
+  display: none;
+}
+
+/* Tablets and phones: the challenges panel is a bottom sheet over the app, and the app gets
+   matching room at the bottom so its last buttons can still be scrolled above the sheet. */
 @media (max-width: 900px) {
   .play-panel {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: auto;
+    max-height: 55vh;
+    border-radius: 12px 12px 0 0;
+    border-bottom: none;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -8px 24px rgba(15, 23, 42, 0.22);
+  }
+
+  body.play-panel-open #root {
+    padding-bottom: 55vh;
+  }
+
+  .play-notices {
     left: 8px;
     right: 8px;
-    width: auto;
-    top: auto;
-    max-height: 55vh;
+    max-width: none;
+  }
+}
+
+/* Phones: a short banner and a two-row control grid, so the bar stays small and nothing is
+   wider than the screen. */
+@media (max-width: 640px) {
+  .play-field > span {
+    white-space: nowrap;
+  }
+
+  html {
+    scroll-padding-top: 104px;
+  }
+
+  .play-bar {
+    padding: 6px 10px;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .play-banner {
+    flex: 1 1 100%;
+  }
+
+  .play-banner-full {
+    display: none;
+  }
+
+  .play-banner-short {
+    display: inline;
+  }
+
+  .play-controls {
+    flex: 1 1 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      'scenario challenges reset'
+      'who who who';
+    gap: 6px;
+  }
+
+  .play-field-scenario {
+    grid-area: scenario;
+  }
+
+  .play-field-who {
+    grid-area: who;
+  }
+
+  .play-btn-challenges {
+    grid-area: challenges;
+  }
+
+  .play-btn-reset {
+    grid-area: reset;
+  }
+
+  .play-field {
+    min-width: 0;
+  }
+
+  /* "Acting as" stays visible; the scenario select names itself. */
+  .play-field-scenario > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .play-field select {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+    font-size: 12px;
+  }
+
+  .play-btn {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  /* The app header's catalog picker sizes itself to its longest option; keep it on screen. */
+  .catalog-switcher {
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .catalog-select {
+    min-width: 0;
+    max-width: calc(100vw - 96px);
+    text-overflow: ellipsis;
+  }
+
+  /* Anything else in the app that is wider than a phone scrolls inside #root, not the page. */
+  #root {
+    overflow-x: auto;
   }
 }

@@ -19,7 +19,7 @@ import {
   type PlayIdentity,
   type ScenarioId,
 } from './engine';
-import { PLAY_BANNER } from './playground';
+import { PLAY_BANNER, PLAY_BANNER_SHORT } from './playground';
 import './play.css';
 
 const CHALLENGE_HASH = /^#\/play\/challenge\/([a-z0-9-]+)/;
@@ -67,12 +67,18 @@ function refreshApp(): void {
   window.dispatchEvent(new CustomEvent('iceage:mutated', { detail: { path: 'playground', method: 'POST' } }));
 }
 
+/** Below this width the challenges panel is a bottom sheet over the app, so it starts closed. */
+const NARROW = '(max-width: 900px)';
+
 function panelOpenInitially(): boolean {
+  let saved: string | null = null;
   try {
-    return window.sessionStorage.getItem(SS_PANEL) !== 'closed';
+    saved = window.sessionStorage.getItem(SS_PANEL);
   } catch {
-    return true;
+    /* storage unavailable */
   }
+  if (saved) return saved !== 'closed';
+  return !window.matchMedia(NARROW).matches;
 }
 
 const PlayChrome: React.FC = () => {
@@ -202,10 +208,11 @@ const PlayChrome: React.FC = () => {
     <>
       <div className="play-bar" role="region" aria-label="Playground controls">
         <p className="play-banner" data-testid="play-banner">
-          {PLAY_BANNER}
+          <span className="play-banner-full">{PLAY_BANNER}</span>
+          <span className="play-banner-short">{PLAY_BANNER_SHORT}</span>
         </p>
         <div className="play-controls">
-          <label className="play-field">
+          <label className="play-field play-field-scenario">
             <span>Scenario</span>
             <select
               value={scenario}
@@ -220,7 +227,7 @@ const PlayChrome: React.FC = () => {
               ))}
             </select>
           </label>
-          <label className="play-field">
+          <label className="play-field play-field-who">
             <span>Acting as</span>
             <select
               value={subject}
@@ -239,7 +246,7 @@ const PlayChrome: React.FC = () => {
           {challenges.length > 0 && (
             <button
               type="button"
-              className="play-btn"
+              className="play-btn play-btn-challenges"
               onClick={() => setOpen((o) => !o)}
               aria-expanded={open}
               data-testid="play-challenges-toggle"
@@ -249,7 +256,7 @@ const PlayChrome: React.FC = () => {
           )}
           <button
             type="button"
-            className="play-btn"
+            className="play-btn play-btn-reset"
             disabled={!ready || busy !== null}
             onClick={() => void switchScenario(scenario)}
             data-testid="play-reset"

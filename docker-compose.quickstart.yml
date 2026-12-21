@@ -4,7 +4,14 @@
 # `exectable_default` network or parent repository required.
 #
 # Usage (default single-node SQLite control plane):
-#   docker compose -f docker-compose.quickstart.yml up -d --build
+#   docker compose -f docker-compose.quickstart.yml up -d --build   # compile IceAge from source
+#   docker compose -f docker-compose.quickstart.yml up -d           # use ghcr.io/javaids33/iceage
+#                                                                   # (pulled if not on this machine)
+#
+# Pin the published image with ICEAGE_VERSION, e.g. `ICEAGE_VERSION=0.1.0`.
+#
+# IceAge runs in dev_header auth mode here: no login, and anyone who can reach port 18095 can act
+# as any user. All ports are published on 127.0.0.1 only. Do not expose this stack to a network.
 #
 # Optional HA control-plane stack with PostgreSQL:
 #   docker compose -f docker-compose.quickstart.yml --profile ha up -d --build
@@ -208,11 +215,15 @@ services:
       retries: 20
 
   # IceAge single-binary Rust server + embedded React/TS Web UI + starter plugins.
+  # With both `image` and `build`, `up` uses the image if it is already on this machine and
+  # otherwise pulls it, building only if the pull fails; `up --build` always builds from source
+  # (and tags the result with the same image name).
   iceage:
     build:
       context: .
       dockerfile: Dockerfile
-    image: iceage:local
+    image: ghcr.io/javaids33/iceage:${ICEAGE_VERSION:-latest}
+    pull_policy: missing
     depends_on:
       iceberg-rest:
         condition: service_healthy
@@ -231,6 +242,10 @@ services:
     environment:
       <<: *s3-env
       ICEAGE_BIND: "0.0.0.0:18095"
+      # dev_header auth on 0.0.0.0 is refused unless this opt-in is set. It is needed here because
+      # the container must listen on 0.0.0.0 for the published port to work; the port is published
+      # on 127.0.0.1 only (see `ports`). For shared use, set ICEAGE_AUTH_MODE=enforced and remove it.
+      ICEAGE_ALLOW_INSECURE_DEV_AUTH: "1"
       ICEAGE_DATA_DIR: "/var/lib/iceage"
       ICEAGE_PLUGINS_DIR: "/app/plugins"
       ICEAGE_CATALOG_A_URI: "http://iceberg-rest:8181"

@@ -18,22 +18,42 @@ function refreshApp(): void {
   window.dispatchEvent(new CustomEvent('iceage:mutated', { detail: { path: 'demo', method: 'POST' } }));
 }
 
+/** The banner on phones, where the full sentence would take a third of the screen. */
+const BANNER_SHORT = 'Recorded demo: a replay of a real IceAge run. Nothing here talks to a server.';
+
 /**
- * Scrolls the element a step points at to just below the sticky demo bar, so neither the bar nor
- * the tour panel covers it. The app renders asynchronously, so wait for it to appear.
+ * Brings the element a step points at into the part of the screen that neither the sticky demo
+ * bar nor the tour panel covers. If it is already there, nothing moves, so the page does not jump
+ * and the bar does not slide over what sits above the target (the PR filter tabs, for example).
+ * `inline: 'nearest'` also scrolls #root sideways on phones, where the app is wider than the
+ * screen. The app renders asynchronously, so wait for the element to appear.
  */
 function revealTarget(selector: string): void {
   const started = Date.now();
   const tick = () => {
     const el = document.querySelector(selector);
-    if (!el) {
+    if (!(el instanceof HTMLElement)) {
       if (Date.now() - started < 5000) window.setTimeout(tick, 150);
       return;
     }
     const bar = document.querySelector('.demo-bar');
-    const offset = (bar instanceof HTMLElement ? bar.offsetHeight : 0) + 12;
-    const top = el.getBoundingClientRect().top + window.scrollY - offset;
-    window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    // Leave some context above the target (on the PR page, the filter tabs above Approve).
+    const top = (bar instanceof HTMLElement ? bar.getBoundingClientRect().bottom : 0) + Math.min(120, window.innerHeight * 0.12);
+    let bottom = 12;
+    const card = document.querySelector('.demo-tour, .demo-pill');
+    if (card instanceof HTMLElement) {
+      const c = card.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      const overlaps = c.left < r.right && c.right > r.left;
+      const fullWidth = c.width > window.innerWidth * 0.8;
+      if (overlaps || fullWidth) bottom = Math.max(12, window.innerHeight - c.top + 12);
+    }
+    el.style.scrollMarginTop = `${Math.round(top)}px`;
+    el.style.scrollMarginBottom = `${Math.round(bottom)}px`;
+    el.style.scrollMarginLeft = '12px';
+    el.style.scrollMarginRight = '12px';
+    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
   };
   window.setTimeout(tick, 250);
 }
@@ -162,11 +182,12 @@ const DemoChrome: React.FC<{ config: DemoConfig }> = ({ config }) => {
     <>
       <div className="demo-bar" role="region" aria-label="Demo controls">
         <p className="demo-banner" data-testid="demo-banner">
-          {config.banner}
+          <span className="demo-banner-full">{config.banner}</span>
+          <span className="demo-banner-short">{BANNER_SHORT}</span>
         </p>
         <div className="demo-controls">
           <label className="demo-field">
-            <span>Acting as</span>
+            <span className="demo-field-label">Acting as</span>
             <select
               value={identity}
               onChange={(e) => switchIdentity(e.target.value)}

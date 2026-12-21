@@ -24,7 +24,21 @@ pub async fn serve(
     state_db: Option<PathBuf>,
     background_interval_secs: u64,
 ) -> Result<()> {
-    let state = AppState::init(data_dir, state_db)?;
+    let addr: SocketAddr = bind.parse().map_err(|e| {
+        iceage_core::IceAgeError::InvalidInput(format!("invalid bind address {bind:?}: {e}"))
+    })?;
+    // Refuse dev_header auth on a network-reachable address unless explicitly opted in.
+    let dev_auth_exposed = iceage_core::rbac::check_dev_auth_bind(
+        iceage_core::rbac::AuthMode::from_env(),
+        &addr,
+        iceage_core::rbac::insecure_dev_auth_allowed_from_env(),
+    )?;
+
+    let mut state = AppState::init(data_dir, state_db)?;
+    state.auth_config.dev_auth_network_exposed = dev_auth_exposed;
+    if dev_auth_exposed {
+        warn_insecure_dev_auth(&addr);
+    }
     let bg = if background_interval_secs > 0 {
         Some(spawn_background_loop(
             state.clone(),
@@ -34,10 +48,12 @@ pub async fn serve(
         None
     };
 
-    let app = build_router(state);
-    let addr: SocketAddr = bind.parse().map_err(|e| {
-        iceage_core::IceAgeError::InvalidInput(format!("invalid bind address {bind:?}: {e}"))
-    })?;
+    let mut app = build_router(state);
+    if dev_auth_exposed {
+        app = app.layer(axum::middleware::from_fn(
+            warn_insecure_dev_auth_on_requests,
+        ));
+    }
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("IceAge server listening on http://{addr}");
 
@@ -51,6 +67,58 @@ pub async fn serve(
 
     res.map_err(|e| iceage_core::IceAgeError::Http(format!("server error: {e}")))?;
     Ok(())
+}
+
+fn warn_insecure_dev_auth(addr: &SocketAddr) {
+    tracing::warn!(
+        "INSECURE: dev_header auth is reachable on {addr} because {}=1 is set. Anyone who can \
+         reach this port can act as any user, including an admin, and can bypass the \
+         independent-approver rule. Use this for local evaluation only; set \
+         ICEAGE_AUTH_MODE=enforced for shared use.",
+        iceage_core::rbac::ALLOW_INSECURE_DEV_AUTH_ENV
+    );
+}
+
+/// Seconds between repeated "dev auth is exposed" warnings while requests keep arriving.
+const INSECURE_DEV_AUTH_WARN_INTERVAL_SECS: u64 = 300;
+
+static LAST_INSECURE_DEV_AUTH_WARN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// True when a warning is due: the first call, then at most once per `interval` seconds.
+fn rate_limited_warning_due(last: &std::sync::atomic::AtomicU64, now: u64, interval: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let prev = last.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < interval {
+        return false;
+    }
+    last.compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Repeats the startup warning when requests arrive, at most once every few minutes.
+async fn warn_insecure_dev_auth_on_requests(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if rate_limited_warning_due(
+        &LAST_INSECURE_DEV_AUTH_WARN,
+        now,
+        INSECURE_DEV_AUTH_WARN_INTERVAL_SECS,
+    ) {
+        tracing::warn!(
+            method = %req.method(),
+            path = %req.uri().path(),
+            "INSECURE: serving a request with dev_header auth on a network-reachable address \
+             ({}=1). Callers are not authenticated.",
+            iceage_core::rbac::ALLOW_INSECURE_DEV_AUTH_ENV
+        );
+    }
+    next.run(req).await
 }
 
 async fn shutdown_signal() {
@@ -70,6 +138,35 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn insecure_dev_auth_request_warning_is_rate_limited() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        assert!(rate_limited_warning_due(&last, 1_000, 300));
+        assert!(!rate_limited_warning_due(&last, 1_001, 300));
+        assert!(!rate_limited_warning_due(&last, 1_299, 300));
+        assert!(rate_limited_warning_due(&last, 1_300, 300));
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_dev_auth_on_non_loopback_bind() {
+        // Only meaningful when the test environment has not opted in or switched modes.
+        if std::env::var(iceage_core::rbac::ALLOW_INSECURE_DEV_AUTH_ENV).is_ok()
+            || std::env::var("ICEAGE_AUTH_MODE").is_ok()
+        {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let err = serve("0.0.0.0:0", tmp.path().to_path_buf(), None, 0)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("refusing to start"), "{msg}");
+        assert!(
+            msg.contains(iceage_core::rbac::ALLOW_INSECURE_DEV_AUTH_ENV),
+            "{msg}"
+        );
+    }
 
     async fn spawn_test_server() -> (String, AppState, TempDir) {
         let tmp = TempDir::new().unwrap();
@@ -97,7 +194,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hz["status"], "ok");
-        assert_eq!(hz["version"], "0.1.0");
+        assert_eq!(hz["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(hz["catalogs_count"], 2);
         assert_eq!(hz["active_catalog"], "site-a");
         assert!(hz["runtimes"]["wasm"].as_bool().unwrap());

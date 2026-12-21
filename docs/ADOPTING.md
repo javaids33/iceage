@@ -4,6 +4,8 @@ You do not have to create tables through IceAge. Point IceAge at the Iceberg RES
 already use and it reads the history that is already in the table metadata. The first PR you merge
 attaches the code that builds the table; from then on, every commit IceAge makes carries its code.
 
+Before you point IceAge at a catalog other people use, read [Access and secrets](#access-and-secrets).
+
 Everything below was run on 21 December 2026 against the quickstart stack (MinIO, Apache Iceberg
 REST fixture 1.10.1, LakeSail 0.8.0, IceAge v0.1.0 at `http://127.0.0.1:18095`) with the demo
 seeded, so `raw.orders` exists. The table was created by PyIceberg 0.12.0, with no IceAge involved.
@@ -144,8 +146,11 @@ $ python read_spark.py      # pyspark-client 4.1.4 -> LakeSail 0.8.0
 ```
 
 PyIceberg loads the table even though snapshots in its history carry IceAge code in Puffin files,
-because IceAge does not list its blob type in the table metadata (see the parent repo's
-`docs/INTEROP.md`). In the Docker run, PyIceberg also read the table while `main` pointed at an
+because IceAge does not list its blob type in the table metadata: only the Puffin file's footer
+names the code blob. In an earlier measurement (19 December 2026, a fresh table per case), stock PyIceberg 0.12.0 loaded a table whose code blob was named only in the Puffin footer,
+and failed to load the same table when `metadata.json` also listed the blob. The fix is merged
+upstream as [apache/iceberg-python#4936](https://github.com/apache/iceberg-python/pull/4936); until a
+PyIceberg release carries it, IceAge keeps the blob footer-only. In the Docker run, PyIceberg also read the table while `main` pointed at an
 IceAge snapshot and saw its `table-code.sha256` summary property.
 
 ## Connecting to a hosted Iceberg REST catalog
@@ -278,9 +283,37 @@ Limits:
 - Sail logged "advertises vended storage credentials, which is not implemented yet" for every Basin
   table, and used the S3 credentials from its environment instead.
 - IceAge stores the catalog token and the route secret in its SQLite state database in plain text,
-  as it does for every catalog and route. API responses mask them.
+  as it does for every catalog and route. API responses mask them. See
+  [Access and secrets](#access-and-secrets) for how to protect them.
 - When a PR build fails after Sail has created the PR branch, the branch is left on the table
   (`pr_5` here; removed by hand).
+
+## Access and secrets
+
+- **Dev mode is for local evaluation only.** In the default `ICEAGE_AUTH_MODE=dev_header` there is
+  no login: a request without credentials runs as an admin, and the `X-IceAge-Actor` and
+  `X-IceAge-Role` headers let a caller claim any name and role. Anyone who can reach the port can
+  act as anyone, including approving their own PR under another name. The curl examples above use
+  that mode.
+- **For shared use, run `ICEAGE_AUTH_MODE=enforced`.** Every API call then needs
+  `Authorization: Bearer` with an IceAge API token (`iceage_pat_…`, created under
+  `/api/auth/tokens`, each with a role) or the `ICEAGE_BOOTSTRAP_ADMIN_TOKEN` value, and approvals
+  are recorded under the token's identity. These are the only two modes: OIDC settings are read
+  and shown, but OIDC tokens are not verified in v0.1.
+- **IceAge refuses to start in dev mode on a non-loopback address** (such as `0.0.0.0`, which the
+  Docker image uses). Set `ICEAGE_AUTH_MODE=enforced`, bind to `127.0.0.1`, or, for local
+  evaluation only, set `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1`; with that opt-in IceAge logs a warning at
+  startup and again at most every five minutes while requests arrive. The quickstart compose file
+  sets the opt-in and publishes its ports on `127.0.0.1` only.
+- **Catalog and route secrets are plain text in SQLite** (`$ICEAGE_DATA_DIR/.iceage/state.db`).
+  Restrict that file and its volume to the IceAge user, keep it out of shared disks and unencrypted
+  backups, give IceAge catalog and storage credentials scoped to the tables it manages, and rotate
+  them if the file is exposed.
+- **The audit log is an unkeyed SHA-256 chain with no external anchor.** Someone who can write the
+  database can rewrite it and recompute the hashes. Export it (`GET /api/audit-events`) and record
+  the `head_hash` from `GET /api/audit-events/verify` somewhere IceAge cannot write.
+- **v0.1 supports a single IceAge instance.** All state, including the scheduler lease, is in that
+  one SQLite file.
 
 ## Scripts
 
@@ -314,5 +347,6 @@ spark = SparkSession.builder.remote("sc://localhost:50051").getOrCreate()
 spark.sql("SELECT * FROM legacy.orders_daily ORDER BY day").show()
 ```
 
-The scripts ran in the parent repo's `exectable-demo` image (PyIceberg 0.12.0) and inside the
-quickstart `sail` container (pyspark-client 4.1.4), both on the `iceage-quickstart_default` network.
+The PyIceberg scripts ran in a Python container with PyIceberg 0.12.0, and `read_spark.py` inside
+the quickstart `sail` container (pyspark-client 4.1.4), both on the `iceage-quickstart_default`
+network. Only these two readers were tried; JVM Spark and Trino have not been tested with IceAge.

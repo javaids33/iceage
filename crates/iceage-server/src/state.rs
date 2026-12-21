@@ -69,6 +69,10 @@ pub struct AuthConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_client_id: Option<String>,
     pub bootstrap_admin_token_configured: bool,
+    /// Set by `serve` when `dev_header` auth runs on a non-loopback address with
+    /// `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1`: anyone who can reach the port can act as anyone.
+    #[serde(default)]
+    pub dev_auth_network_exposed: bool,
 }
 
 impl AuthConfig {
@@ -97,6 +101,7 @@ impl AuthConfig {
             github_sso_configured: github_client_id.is_some(),
             github_client_id,
             bootstrap_admin_token_configured,
+            dev_auth_network_exposed: false,
         }
     }
 }

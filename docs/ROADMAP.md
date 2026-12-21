@@ -191,17 +191,21 @@ audit).
 
 ## 2. Production-readiness gaps
 
-These are the things that stop IceAge v0.1.0 from being run as a shared production service today.
+These are the things that stop IceAge v0.1 from being run as a shared production service today.
 
 - **No SSO.** OIDC settings are read from the environment and reported by the API, but OIDC tokens are
   not verified. Authentication today is personal access tokens (`iceage_pat_…`) and, in dev mode,
-  identity headers.
+  identity headers that anyone can set. Since v0.1.1, dev mode refuses to start on a non-loopback
+  address unless `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` is set.
 - **No TLS in the binary.** TLS must be terminated by a reverse proxy in front of IceAge.
 - **Single replica only.** All state, including the scheduler lease, is in one SQLite file.
   `ICEAGE_DATABASE_URL` is only parsed and probed. High availability needs a Postgres
   implementation of the state store (`StateDb`). Until then, run exactly one replica.
-- **Not tested on AWS.** Only MinIO, the Iceberg REST fixture and LakeSail 0.8.0 have been tested.
-  No soak test has been run on AWS S3 Tables or Glue, Azure or GCP.
+- **Not tested on AWS.** Only MinIO, the Iceberg REST fixture, LakeSail 0.8.0 and Cloudflare Basin
+  Catalog with R2 have been tested. No soak test has been run on AWS S3 Tables or Glue, Azure or GCP.
+- **Secrets and audit at rest.** Catalog and route secrets are stored in plain text in the SQLite
+  state database, and the audit hash chain is unkeyed with no external anchor, so anyone who can
+  write that file can rewrite it.
 - **Cloud KMS signing not implemented.** `aws_kms` and `gcp_kms` are listed as key providers but have
   no signer. The HashiCorp Vault transit signer is implemented but has not been run against a live
   Vault.
@@ -236,8 +240,8 @@ whole catalog; every Iceberg transaction becomes a Nessie commit, and branches c
 cherry-picked ([Iceberg docs](https://iceberg.apache.org/docs/1.9.0/nessie/)). Work on a branch
 merged into `main` gives what the page calls loosely coupled transactions across tables, and the
 page notes this is not a true multi-table transaction. Nessie's catalog-level commits are the
-cleaner answer to IceAge's multi-table merge gap (section 2). IceAge works with any Iceberg REST
-catalog and uses per-table refs instead, and adds the code, review and release layer on top.
+cleaner answer to IceAge's multi-table merge gap (section 2). IceAge speaks the Iceberg REST
+API (tested with the Apache REST fixture and Cloudflare Basin Catalog) and uses per-table refs instead, and adds the code, review and release layer on top.
 
 **dbt.** dbt model contracts check column names and types, and model versions let a producer ship
 a breaking change as a new version while consumers pin `ref('model', v=1)`; `latest_version`

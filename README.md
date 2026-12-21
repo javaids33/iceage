@@ -4,15 +4,15 @@
 
 # IceAge (`iceage`)
 
-**Commit history, branches, data pull requests, CI checks, LTS releases and rollbacks for Apache Iceberg tables, in one Rust binary with a web UI.**
+**Commit history, branches, data pull requests, CI checks, LTS releases and rollbacks for Apache Iceberg™ tables, in one Rust binary with a web UI.**
 
 ## Why IceAge exists
 
-IceAge is an open-source bid to become the git manager for Apache Iceberg™: the place where Iceberg tables get commit history, branches, pull requests, CI, releases and rollbacks, the way code has them in git.
+IceAge is an open-source bid to become the git manager for Apache Iceberg: the place where Iceberg tables get commit history, branches, pull requests, CI, releases and rollbacks, the way code has them in git.
 
 It is an independent project. It is not part of, or endorsed by, the Apache Software Foundation or the Apache Iceberg project. Fixes found along the way go upstream: [apache/iceberg-python#4936](https://github.com/apache/iceberg-python/pull/4936) and [lakehq/sail#3374](https://github.com/lakehq/sail/pull/3374) are merged, and [apache/iceberg#19609](https://github.com/apache/iceberg/pull/19609) is in review. Any shared convention IceAge relies on, such as a standard blob type for a table's code, will be proposed on the Iceberg dev list rather than assumed.
 
-What v0.1.0 does, all of it run against MinIO, two Iceberg REST catalogs and LakeSail 0.8.0:
+What v0.1 does, all of it run against MinIO, two Iceberg REST catalogs and LakeSail 0.8.0:
 
 - **Code travels with the data.** Each table snapshot can carry the signed code that built it
   (an Ed25519-signed bundle in a Puffin file), so you can see, diff and re-run what produced any
@@ -61,24 +61,63 @@ automatic reader capture, multi-replica HA, SSO, AWS).
 
 ---
 
-## Try it in one command
+## Install
+
+- **Container image:** `ghcr.io/javaids33/iceage` (tags `latest`, `0`, `0.1`, `0.1.0`), public, no
+  login needed: `docker pull ghcr.io/javaids33/iceage:latest`. From 0.1.1, the image run on its own
+  needs an auth setting before it starts (see [Security Model](#security-model)); the quickstart
+  below sets it.
+- **Binaries:** binaries for each release are attached on the
+  [Releases page](https://github.com/javaids33/iceage/releases).
+- **From source:** see [Build and run from source](#2-build-and-run-from-source).
+
+## Try it
+
+Prerequisites: Docker with Compose v2.
 
 ```bash
+git clone https://github.com/javaids33/iceage && cd iceage
 docker compose -f docker-compose.quickstart.yml up -d --build
 docker compose -f docker-compose.quickstart.yml exec iceage iceage demo seed-multibranch
 # open http://127.0.0.1:18095
 ```
 
-This brings up MinIO, two Iceberg REST catalogs, LakeSail and IceAge, then seeds one table with
-`main`, an LTS branch, a release tag, a feature PR that is approved and ready to merge, and a hotfix
-PR whose checks fail. Running the seed again resets the demo to the same state.
-[docs/QUICKSTART.md](docs/QUICKSTART.md) has the details.
+The first `up -d --build` compiles the Rust binary and the web UI inside Docker and takes several
+minutes. Later runs reuse the build cache.
+
+**Skip the build:** run `docker compose -f docker-compose.quickstart.yml up -d` without `--build`.
+Compose then uses the published `ghcr.io/javaids33/iceage:latest` image instead of compiling
+IceAge; set `ICEAGE_VERSION=0.1.0` to pin a release. If an image with that name is already on your
+machine (including one you built with `--build`), Compose uses it; otherwise it pulls it. The small
+LakeSail image is still built locally (it installs `pysail` with pip).
+
+The stack is MinIO, two Iceberg REST catalogs, LakeSail and IceAge, all published on `127.0.0.1`
+only, with no login (dev mode; see [Security Model](#security-model)). The seed step creates one
+table with `main`, an LTS branch, a release tag, a feature PR that is approved and ready to merge,
+and a hotfix PR whose checks fail. Running the seed again resets the demo to the same state.
+Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding.
+
+**What to try next**
+
+- Open **Pull Requests**: try to merge PR #2 and see it refused because its `not_null(revenue)`
+  check fails, then merge PR #1.
+- Open **Commits & Branches** and revert `mart.orders_revenue`; the reason you give goes into the
+  audit log.
+- Follow [docs/BRANCHES_AND_RELEASES.md](docs/BRANCHES_AND_RELEASES.md) for review, merge, LTS
+  backport and restore, step by step, with the Iceberg refs at each step.
+- Point IceAge at a table you already have: [docs/ADOPTING.md](docs/ADOPTING.md).
+- [docs/QUICKSTART.md](docs/QUICKSTART.md) has the endpoints, the LTS channels and GitOps.
 
 ## Branches, LTS releases and enterprise controls
 
-- **Works on tables you already have.** Point IceAge at your Iceberg REST catalog: existing
-  snapshots show up as history with no import step, and the first merged PR attaches the code.
-  [docs/ADOPTING.md](docs/ADOPTING.md) has the measured run, including what it does not do.
+- **Works on tables you already have.** IceAge speaks the Iceberg REST catalog API (including the
+  `/v1/config` handshake and catalog prefix); it has been tested with the Apache Iceberg REST
+  fixture and Cloudflare Basin Catalog. Existing snapshots show up as history with no import step,
+  and the first merged PR attaches the code. [docs/ADOPTING.md](docs/ADOPTING.md) has the measured
+  runs, including what they do not do.
+- **Other engines keep reading.** Tested readers: PyIceberg 0.12.0, and Spark Connect
+  (`pyspark-client` 4.1.4) through LakeSail 0.8.0. JVM Spark, Trino and other engines have not been
+  tested with IceAge.
 - **Branches and merges you can see.** [docs/BRANCHES_AND_RELEASES.md](docs/BRANCHES_AND_RELEASES.md)
   walks one table through review, merge, LTS backport and restore, and shows the Iceberg refs and
   snapshots at every step.
@@ -86,18 +125,21 @@ PR whose checks fail. Running the seed again resets the demo to the same state.
   `v1-lts`. That is a view over the latest data, limited to the v1 columns, or an Iceberg branch
   that backports write onto with only the v1 columns. You register the readers of a channel (or a
   reader names itself with the `X-IceAge-Consumer` header); IceAge does not discover them on its
-  own. `retire` refuses while a registered reader is still on the channel. Sunset policies warn or
-  refuse new registrations; they do not block reads at the query engine.
+  own, so a reader nobody registered is invisible to it. `retire` refuses while a registered reader
+  is still on the channel. Sunset policies warn or refuse new registrations; they do not block reads
+  at the query engine.
+- **Tags.** IceAge refuses to move an existing tag. That holds only for changes made through IceAge:
+  any client with write access to the catalog can still move or drop a tag.
 - **Deployment as a git branch.** `iceage gitops export` writes catalogs, routes, guardrails,
   workflows, channels, role bindings and public keys to a branch, with secrets replaced by
   placeholders. `iceage gitops import --dry-run` previews a restore.
 - **Access control and audit.** Roles (Viewer, Engineer, Approver, Admin), API tokens, an optional
   bootstrap admin token, `ICEAGE_AUTH_MODE=enforced`, independent-approver guardrails, and a SHA-256
   hash-chained audit log with `/api/audit-events/verify`.
-- **HA groundwork, not HA yet.** The scheduler takes a leader lease with a fencing token, so only one
+- **Single instance in v0.1.** The scheduler takes a leader lease with a fencing token, so only one
   process fires cron jobs. `ICEAGE_DATABASE_URL` is parsed and probed (`--profile ha` starts
-  Postgres), but all state, including the lease, is still stored in SQLite. Running more than one
-  replica is not supported yet.
+  Postgres), but all state, including the lease, is still stored in SQLite. Run exactly one IceAge
+  instance; more than one replica is not supported.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) separates what has been run from what is still
 design. Real AWS (S3 Tables, Glue) has not been tested.
@@ -124,7 +166,7 @@ design. Real AWS (S3 Tables, Glue) has not been tested.
         |                               |                               |
         +---------------+---------------+-------------------------------+
                         |
-          Live Stack (`exectable_default`)
+          Quickstart stack (`docker-compose.quickstart.yml`)
           - Catalog A (`site-a`): http://127.0.0.1:18181 -> s3://warehouse/
           - Catalog B (`site-b`): http://127.0.0.1:18182 -> s3://othersite/
           - MinIO Object Store:   http://127.0.0.1:19000
@@ -141,26 +183,28 @@ design. Real AWS (S3 Tables, Glue) has not been tested.
 | `iceage-cicd` | Declarative YAML workflows/actions, branch-protection guardrails, lifecycle hooks (`pre-build`, `pre-merge`, `post-merge` with rollback + hold), alert inbox + HMAC webhooks, data PRs, scheduler, LTS channels, 1-commit revert, `v1`/`v2` migrations |
 | `iceage-ops` | Built-in connectors (`object_store`, Postgres, MySQL, HTTP API) with downstream DAG triggering, 0–100 Asset Health scoring, `PluginRegistry` (`cli_jsonrpc`, `wasi`, `http`) |
 | `iceage-server` | Axum REST API (`:18095`), `rust-embed` React/Vite/TS SPA, background cron & health loop |
-| `iceage-cli` | `iceage` CLI binary (`15` subcommands, `--json`, `--state-db`, `--api-url`) |
+| `iceage-cli` | `iceage` CLI binary (subcommands below, `--json`, `--state-db`, `--api-url`) |
+| `iceage-playground` | The browser playground: IceAge's review rules over in-memory SQL tables, compiled to WebAssembly. Not part of the server |
 
 ---
 
 ## Quickstart
 
-### 1. Run via Docker Compose (Joining `exectable_default`)
+### 1. Docker Compose
 
-Make sure the parent demo stack (`../deploy/compose.yaml`) is running so the external `exectable_default` network, MinIO, Iceberg REST (`site-a`, `site-b`), and LakeSail are live:
+Use `docker-compose.quickstart.yml`, as in [Try it](#try-it). It is self-contained: MinIO, both
+Iceberg REST catalogs, LakeSail and IceAge, with nothing else to start first.
 
-```bash
-cd iceage
-docker compose -f docker-compose.yml up -d --build
-```
+To run Python, Node and Bash transforms in the container sandbox (`--network=none --read-only
+--cap-drop=ALL`) instead of `dev_fallback`, uncomment the `/var/run/docker.sock` and shared temp
+volume mounts in the compose file and set `ICEAGE_SHARED_TMP_DIR`. Mounting the Docker socket
+gives the IceAge container control of the host's Docker daemon.
 
-Open the Web UI at **http://127.0.0.1:18095**.
+> **Advanced / development:** `docker-compose.yml` runs IceAge alone and joins an external Docker
+> network named `exectable_default` from the private development stack IceAge grew out of. It is
+> not needed to evaluate IceAge.
 
-`iceage/docker-compose.yml` joins `exectable_default` without duplicating MinIO, Iceberg REST, or LakeSail. To enable container-isolated (`--network=none --read-only --cap-drop=ALL`) polyglot execution from inside the IceAge container, uncomment the `/var/run/docker.sock` and shared temp volume mounts in `docker-compose.yml`.
-
-### 2. Build & Run Locally from Source
+### 2. Build and run from source
 
 Prerequisites: **Rust (stable)**, **Node.js 20+**, and `protoc` (Protocol Buffers compiler).
 
@@ -176,6 +220,9 @@ cargo build --release
 # 3. Start IceAge (connects to local stack defaults: 18181, 18182, 19000, 15051)
 ./target/release/iceage serve --bind 127.0.0.1:18095
 ```
+
+The defaults below are the ports the quickstart stack publishes, so a source build can run against
+it (stop the stack's `iceage` service first, or pick another `--bind` port).
 
 Default host endpoints (overridable via `ICEAGE_CATALOG_A_URI`, `ICEAGE_CATALOG_B_URI`, `ICEAGE_S3_ENDPOINT`, `ICEAGE_SAIL_REMOTE`, or `EXT_*` env vars, or `iceage.yaml`):
 - `site-a`: `http://127.0.0.1:18181` (`s3://warehouse/`, LakeSail `sc://127.0.0.1:15051`)
@@ -234,13 +281,47 @@ All credential fields (`secret_access_key`, `client_secret`, `sa_key_json`, webh
 3. **Execution Sandboxes:**
    - **WASI (`wasmtime`):** Zero network, no host env vars, read-only `/in` Arrow IPC directory, deterministic fuel limit, and `512 MiB` memory cap.
    - **Polyglot (`python`, `node`, `bash`):** Container-isolated via `docker run --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=64`. When Docker is unavailable and `allow_dev_fallback` is enabled, IceAge runs an explicitly flagged `dev_fallback` mode with cleared host environment and surfaces a warning badge in logs and UI.
+   - **The quickstart uses `dev_fallback`** (`ICEAGE_POLYGLOT_SANDBOX=dev_fallback`): scripts run as
+     ordinary processes inside the IceAge container, without the container sandbox. The container
+     sandbox needs the Docker socket mounted into IceAge (see [Docker Compose](#1-docker-compose)).
 4. **Post-Merge Rollback:**
    - If a `critical: true` `post-merge` hook or manifest `after` rule fails, IceAge rolls each PR target back to its pre-merge snapshot, sets `table-code.hold=true` to pause cron overwrites, and emits a critical alert + webhook. Each table is a separate Iceberg commit: a multi-table merge or rollback is not atomic across tables.
 
-5. **Access Control & Audit:**
-   - API tokens (`iceage_pat_…`, stored as SHA-256 hashes) carry a role. With `ICEAGE_AUTH_MODE=enforced`, every request needs one.
-   - An approval is recorded under the caller's authenticated identity. With `require_independent_approver`, a PR's author cannot approve it.
-   - State-changing calls append to a SHA-256 hash-chained audit log. `GET /api/audit-events/verify` finds the first altered event.
+5. **Authentication modes (`ICEAGE_AUTH_MODE`):**
+   - **`dev_header` (the default) is for local evaluation only.** There is no login: a request with
+     no credentials runs as `local-dev` with the Admin role, and the `X-IceAge-Actor` and
+     `X-IceAge-Role` headers let a caller claim any name and role. Anyone who can reach the port can
+     act as anyone, including approving a PR under another person's name, which defeats
+     `require_independent_approver`.
+   - **`enforced` is for shared use.** Every `/api/*` request except `/api/healthz` and
+     `/api/auth/config` needs `Authorization: Bearer` with an API token (`iceage_pat_…`, stored as a
+     SHA-256 hash and carrying a role) or the `ICEAGE_BOOTSTRAP_ADMIN_TOKEN` value. Approvals are
+     recorded under the token's identity. Create the first token with the bootstrap token, then
+     remove it.
+   - These are the only two modes. OIDC and GitHub settings (`ICEAGE_OIDC_*`,
+     `ICEAGE_GITHUB_CLIENT_ID`) are read and shown by the API, but IceAge does not verify OIDC tokens
+     in v0.1. There is no TLS in the binary; put a TLS-terminating proxy in front.
+   - **Startup check:** with `dev_header`, `iceage serve` refuses to start on a non-loopback address
+     (for example `0.0.0.0`, which the Docker image uses) and says why. Set
+     `ICEAGE_AUTH_MODE=enforced`, bind to `127.0.0.1`, or, for local evaluation only, set
+     `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1`. With that opt-in the server logs a warning at startup and
+     again at most every five minutes while requests arrive. The quickstart compose file sets the
+     opt-in and publishes every port on `127.0.0.1` only.
+6. **Secrets at rest:**
+   - Catalog credentials (bearer tokens, OAuth client secrets) and storage-route secrets are stored
+     in plain text in the SQLite state database (`$ICEAGE_DATA_DIR/.iceage/state.db`). API responses
+     mask them and logs redact them, but anyone who can read that file can read them. Restrict the
+     file and its volume to the IceAge user, keep it off shared disks and out of unencrypted
+     backups, and prefer workload identity (IAM roles, managed identity) over static keys where the
+     route supports it.
+7. **Audit log:**
+   - State-changing calls, and refused approvals and merges, append to a SHA-256 hash chain.
+     `GET /api/audit-events/verify` finds the first event that no longer matches the chain.
+   - The chain is unkeyed and has no external anchor: someone with write access to the database can
+     rewrite events and recompute every hash after them, and `verify` will still pass. For evidence
+     outside IceAge, export the log regularly (`GET /api/audit-events?limit=1000`, which includes
+     each event's `prev_hash` and `event_hash`) and record the `head_hash` from `verify` somewhere
+     IceAge cannot write.
 
 ---
 

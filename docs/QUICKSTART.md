@@ -1,4 +1,4 @@
-# IceAge Quickstart (v0.1.0)
+# IceAge Quickstart (v0.1)
 
 Stand up a complete, self-contained **IceAge** stack locally — MinIO object storage (`s3://warehouse/`, `s3://othersite/`, `s3://jobs/`), two independent Apache Iceberg REST catalogs (`site-a` and `site-b`), a LakeSail Spark Connect compute server, and the single-binary IceAge server with its embedded React Web UI — in one command, with zero external networks or cloud accounts required.
 
@@ -11,6 +11,18 @@ Prerequisites: **Docker** with Compose v2 (`docker compose version`).
 ```bash
 docker compose -f docker-compose.quickstart.yml up -d --build
 ```
+
+The first build compiles the Rust binary and the web UI inside Docker and takes several minutes.
+To skip it, leave out `--build`: Compose then uses the published
+`ghcr.io/javaids33/iceage:${ICEAGE_VERSION:-latest}` image, pulling it if it is not already on your
+machine (set `ICEAGE_VERSION=0.1.0` to pin a release), and only builds the small LakeSail image.
+
+> **Dev mode, local only.** The stack runs IceAge with `ICEAGE_AUTH_MODE=dev_header`: no login, and
+> anyone who can reach port 18095 can act as any user. IceAge refuses to start that way on a
+> non-loopback address unless `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` is set; the compose file sets it
+> because the container listens on `0.0.0.0`, and publishes every port on `127.0.0.1` only. Python,
+> Node and Bash transforms run in `dev_fallback` mode (no container sandbox) unless you mount the
+> Docker socket. See the README's Security Model before exposing anything.
 
 > **Note:** Do not pass `--no-deps` when starting or restarting services; letting Compose manage dependencies ensures `minio-init` creates the buckets before `iceberg-rest` and `sail` connect.
 
@@ -170,7 +182,7 @@ iceage gitops import --dir ./restore
 
 ## 5. Optional: PostgreSQL connection probe (not HA)
 
-`docker-compose.quickstart.yml` runs IceAge with its embedded SQLite store (`/var/lib/iceage/.iceage/state.db`). v0.1.0 keeps **all** state in SQLite, including the scheduler lease, so run exactly one IceAge replica. The `ha` profile only starts PostgreSQL so you can check that `ICEAGE_DATABASE_URL` parses and connects; nothing is stored there yet:
+`docker-compose.quickstart.yml` runs IceAge with its embedded SQLite store (`/var/lib/iceage/.iceage/state.db`). v0.1 keeps **all** state in SQLite, including the scheduler lease, so run exactly one IceAge replica. The `ha` profile only starts PostgreSQL so you can check that `ICEAGE_DATABASE_URL` parses and connects; nothing is stored there yet:
 
 ```bash
 ICEAGE_HA_ENABLED=true \

@@ -113,6 +113,52 @@ impl AuthMode {
     }
 }
 
+/// Opt-in that lets `dev_header` auth run on a non-loopback bind address. Without it,
+/// `iceage serve` refuses to start in that configuration.
+pub const ALLOW_INSECURE_DEV_AUTH_ENV: &str = "ICEAGE_ALLOW_INSECURE_DEV_AUTH";
+
+/// Reads [`ALLOW_INSECURE_DEV_AUTH_ENV`]; `1`, `true`, `yes` and `on` (any case) opt in.
+pub fn insecure_dev_auth_allowed_from_env() -> bool {
+    std::env::var(ALLOW_INSECURE_DEV_AUTH_ENV)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Whether the server may start with this auth mode on this address.
+///
+/// `dev_header` trusts whatever identity the caller claims (no headers means local-dev Admin,
+/// and `X-IceAge-Actor`/`X-IceAge-Role` name anyone), so it is only safe when nothing but this
+/// machine can connect. On a non-loopback address (including `0.0.0.0` and `::`) it is refused
+/// unless `allow_insecure` is set.
+///
+/// Returns `Ok(true)` when dev auth is reachable from the network with the opt-in set (the
+/// caller should warn loudly), `Ok(false)` when there is nothing to warn about, and
+/// `Err(IceAgeError::Security)` when the server must not start.
+pub fn check_dev_auth_bind(
+    mode: AuthMode,
+    addr: &std::net::SocketAddr,
+    allow_insecure: bool,
+) -> Result<bool> {
+    if mode != AuthMode::DevHeader || addr.ip().is_loopback() {
+        return Ok(false);
+    }
+    if allow_insecure {
+        return Ok(true);
+    }
+    Err(IceAgeError::Security(format!(
+        "refusing to start: ICEAGE_AUTH_MODE=dev_header (the default) on non-loopback address {addr}. \
+         In dev_header mode anyone who can reach the port can act as any user, including an admin, \
+         and can bypass the independent-approver rule. Either bind to loopback \
+         (--bind 127.0.0.1:18095), set ICEAGE_AUTH_MODE=enforced and use API tokens, or, for local \
+         evaluation only, set {ALLOW_INSECURE_DEV_AUTH_ENV}=1"
+    )))
+}
+
 /// Authenticated caller identity extracted by `iceage-server::auth`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorContext {
@@ -171,5 +217,27 @@ mod tests {
         assert_eq!(Role::parse("APPROVER").unwrap(), Role::Approver);
         assert_eq!(Role::parse("viewer").unwrap(), Role::Viewer);
         assert!(Role::parse("superuser").is_err());
+    }
+
+    #[test]
+    fn dev_auth_refused_on_non_loopback_bind_without_opt_in() {
+        let any_v4: std::net::SocketAddr = "0.0.0.0:18095".parse().unwrap();
+        let any_v6: std::net::SocketAddr = "[::]:18095".parse().unwrap();
+        let lan: std::net::SocketAddr = "192.168.1.20:18095".parse().unwrap();
+        let loop_v4: std::net::SocketAddr = "127.0.0.1:18095".parse().unwrap();
+        let loop_v6: std::net::SocketAddr = "[::1]:18095".parse().unwrap();
+
+        for addr in [any_v4, any_v6, lan] {
+            let err = check_dev_auth_bind(AuthMode::DevHeader, &addr, false).unwrap_err();
+            assert!(matches!(err, IceAgeError::Security(_)), "{addr}: {err}");
+            assert!(err.to_string().contains(ALLOW_INSECURE_DEV_AUTH_ENV));
+            // Opt-in starts, but flags the exposure so the server warns.
+            assert!(check_dev_auth_bind(AuthMode::DevHeader, &addr, true).unwrap());
+            // Enforced mode is fine anywhere.
+            assert!(!check_dev_auth_bind(AuthMode::Enforced, &addr, false).unwrap());
+        }
+        for addr in [loop_v4, loop_v6] {
+            assert!(!check_dev_auth_bind(AuthMode::DevHeader, &addr, false).unwrap());
+        }
     }
 }

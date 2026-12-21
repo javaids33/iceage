@@ -53,6 +53,10 @@ COPY plugins ./plugins
 RUN chmod +x /app/plugins/dbt-iceage/run.py \
     && mkdir -p /var/lib/iceage
 
+# The container listens on all interfaces so a published port can reach it. With the default
+# ICEAGE_AUTH_MODE=dev_header, `iceage serve` refuses to start on a non-loopback address: set
+# ICEAGE_AUTH_MODE=enforced (API tokens) for shared use, or ICEAGE_ALLOW_INSECURE_DEV_AUTH=1 for
+# local evaluation with the port published on 127.0.0.1 only.
 ENV ICEAGE_BIND=0.0.0.0:18095
 ENV ICEAGE_DATA_DIR=/var/lib/iceage
 ENV ICEAGE_PLUGINS_DIR=/app/plugins

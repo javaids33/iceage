@@ -1,7 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-12-21
 
+### Security
+
+- **Dev auth is refused on network-reachable addresses.** With `ICEAGE_AUTH_MODE=dev_header` (the
+  default), any caller can act as any user, so `iceage serve` now refuses to start when the bind
+  address is not loopback (for example `0.0.0.0`, which the Docker image uses) and says how to fix
+  it. Set `ICEAGE_AUTH_MODE=enforced` and use API tokens, bind to `127.0.0.1`, or, for local
+  evaluation only, set `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1`. With the opt-in the server logs a warning
+  at startup and again at most every five minutes while requests arrive, and `/api/healthz` and
+  `/api/auth/config` report `dev_auth_network_exposed: true`. Both compose files set the opt-in and
+  publish ports on `127.0.0.1` only. **Upgrading:** a `docker run` of the image without one of these
+  settings no longer starts.
+- The README and `docs/ADOPTING.md` now state that catalog and route secrets are stored in plain
+  text in SQLite, that the audit hash chain is unkeyed with no external anchor, and that the
+  quickstart runs polyglot transforms in `dev_fallback` mode.
+
+### Added
+
+- **Iceberg REST config handshake and catalog prefix.** IceAge calls `GET /v1/config?warehouse=…`
+  once per catalog, merges `defaults`, its own settings and `overrides`, and sends every request to
+  `{uri}/v1/{prefix}/…`. Catalogs that answer `/v1/config` with 400, 404, 405 or 501 keep working
+  without a prefix. Tested live on Cloudflare R2 with Basin Catalog: reads, PR, row diff, merge,
+  revert and Puffin read-back with IceAge committing itself. Sail 0.8.0 branch writes to existing
+  tables fail on Basin; see [docs/ADOPTING.md](docs/ADOPTING.md).
+- **In-browser playground** at `/play/` on the landing site. `iceage-playground` is a
+  Rust→WebAssembly model of IceAge's review rules (PRs, guardrails, approvals, signing, lineage and
+  the audit chain, the same Rust code the server uses) over in-memory SQL tables (GlueSQL). It is
+  not the storage stack: no Iceberg metadata, Parquet, object storage or LakeSail. State stays in
+  the visitor's browser tab.
 - **Recorded replay demo** at `/demo/` on the landing site. It is the real web UI built with
   `npm run build:demo` (Vite mode `demo`, base `/demo/`, output `site/demo/`), whose API client
   answers from `web/src/demo/recording.json` instead of a server. `scripts/record-demo.py` writes

@@ -1,6 +1,6 @@
 /**
  * The playground flavour of the demo layer: a `DemoConfig` whose transport answers every API
- * call with the in-browser engine (`crates/iceage-playground` compiled to WebAssembly) instead of
+ * call with the in-browser model of IceAge's rules (`crates/iceage-playground`, Rust compiled to WebAssembly) instead of
  * a server or a recording.
  */
 import type { DemoConfig, Transport } from '../demo/transport';
@@ -8,7 +8,10 @@ import { notice } from '../demo/transport';
 import { call, currentScenario, currentSubject, resetTo } from './engine';
 
 export const PLAY_BANNER =
-  "Playground: IceAge's real review rules running in your browser via WebAssembly. Your changes stay in this tab; nobody else can see or change them. Storage is simulated in memory (no Iceberg files).";
+  "Playground: the real IceAge interface, running a Rust→WebAssembly model of IceAge's review rules in your browser (in-memory SQL, no Iceberg files). Your changes stay in this tab; nobody else can see or change them.";
+
+/** The banner on phones, where the full sentence would take a third of the screen. */
+export const PLAY_BANNER_SHORT = "Playground: a WebAssembly model of IceAge's rules, in this tab only. No Iceberg files.";
 
 /**
  * The `actor` argument is ignored on purpose: the playground keeps "Acting as" per tab

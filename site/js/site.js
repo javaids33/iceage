@@ -218,6 +218,70 @@
     sync();
   }
 
+  /* ---------- Tour videos: open in a large dialog ---------- */
+  var lb = document.getElementById("tour-lightbox");
+  if (lb && typeof lb.showModal === "function") {
+    var lbVideo = lb.querySelector(".lightbox__video");
+    var lbTitle = lb.querySelector(".lightbox__title");
+    var lbClose = lb.querySelector(".lightbox__close");
+    var lbTrigger = null;
+
+    var openLightbox = function (video, title, trigger) {
+      lbTrigger = trigger;
+      lbTitle.textContent = title;
+      lbVideo.poster = video.getAttribute("poster") || "";
+      Array.prototype.forEach.call(video.querySelectorAll("source, track"), function (n) {
+        lbVideo.appendChild(n.cloneNode(true));
+      });
+      lbVideo.load();
+      document.documentElement.classList.add("has-lightbox");
+      lb.showModal();
+      lbClose.focus();
+      var playing = lbVideo.play();
+      if (playing && typeof playing.catch === "function") playing.catch(function () {});
+    };
+
+    lbClose.addEventListener("click", function () { lb.close(); });
+    // Keep Tab inside the dialog: the guards at either end send focus round to the other end,
+    // so Tab still walks through the video's own controls on the way.
+    Array.prototype.forEach.call(lb.querySelectorAll(".lightbox__guard"), function (g) {
+      g.addEventListener("focus", function () {
+        if (g.getAttribute("data-guard") === "end") lbClose.focus(); else lbVideo.focus();
+      });
+    });
+    // A click on the backdrop lands on the dialog itself; the content sits in .lightbox__inner.
+    lb.addEventListener("click", function (e) { if (e.target === lb) lb.close(); });
+    // Esc fires "cancel" and then closes the dialog natively.
+    lb.addEventListener("close", function () {
+      lbVideo.pause();
+      while (lbVideo.firstChild) lbVideo.removeChild(lbVideo.firstChild);
+      lbVideo.removeAttribute("poster");
+      lbVideo.load();
+      document.documentElement.classList.remove("has-lightbox");
+      if (lbTrigger) lbTrigger.focus();
+      lbTrigger = null;
+    });
+
+    Array.prototype.forEach.call(document.querySelectorAll(".tour__thumb"), function (thumb) {
+      var video = thumb.querySelector("video");
+      var card = thumb.closest(".tour");
+      var heading = card ? card.querySelector("h4") : null;
+      if (!video || !heading) return;
+      var title = heading.textContent.trim();
+      // The poster becomes a button that opens the large view; the small inline player goes away.
+      video.controls = false;
+      video.tabIndex = -1;
+      video.setAttribute("aria-hidden", "true");
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tour__expand";
+      btn.setAttribute("aria-haspopup", "dialog");
+      btn.innerHTML = '<span class="tour__play" aria-hidden="true"></span><span class="tour__expand-chip">Expand<span class="visually-hidden"> video: ' + title.replace(/[<>&"]/g, "") + "</span></span>";
+      btn.addEventListener("click", function () { openLightbox(video, title, btn); });
+      thumb.appendChild(btn);
+    });
+  }
+
   /* ---------- Release walkthrough ---------- */
   var tabs = Array.prototype.slice.call(document.querySelectorAll('.walk__tabs [role="tab"]'));
   var panel = document.getElementById("walk-panel");
@@ -253,7 +317,7 @@
         "$ iceage demo seed-multibranch",
         "",
         "branch main                -> 7725   v1.0.0: day, orders, revenue",
-        "tag    release_v1_0        -> 7725   frozen forever",
+        "tag    release_v1_0        -> 7725   the v1.0.0 release",
         "branch lts_v1              -> 7725   what the v1-lts channel promises",
         "branch feat_v2_enrichment  -> 8162   v2.0.0: adds avg_order_value",
         "branch hotfix_bad_nulls    -> 0507   writes NULL revenue on purpose",
