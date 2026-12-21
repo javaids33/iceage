@@ -1,0 +1,14 @@
+{
+  "action": "notify",
+  "name": "merged message reaches the webhook",
+  "context": {
+    "hook_point": "post-merge",
+    "event": "pr.merged",
+    "catalog_id": "site-a",
+    "targets": "plugins_demo.orders",
+    "branch": "main",
+    "summary": "PR #3 \"fix revenue\" by alice merged: plugins_demo.orders"
+  },
+  "secrets": {"SLACK_WEBHOOK_URL": "{{capture_url}}/services/T000/B000/XXXXXXXX"},
+  "expect": {"status": "passed", "body_has": ["text", "blocks"]}
+}

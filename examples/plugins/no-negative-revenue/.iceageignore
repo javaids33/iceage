@@ -1,0 +1,6 @@
+# Only the manifest, the built module, fixtures and docs go into the release package.
+src
+Cargo.toml
+Cargo.lock
+build.sh
+.gitignore

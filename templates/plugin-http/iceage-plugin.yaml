@@ -1,0 +1,26 @@
+# IceAge plugin manifest, contract api_version 1, for a service you run yourself.
+# IceAge POSTs one JSON-RPC 2.0 request per call to `entrypoint` and expects a JSON-RPC response.
+api_version: 1
+id: my-http-check
+name: My HTTP Check
+version: 0.1.0
+description: A quality check served over HTTP.
+kind: http
+entrypoint: http://127.0.0.1:8787/rpc     # your service; use https:// in production
+license: Apache-2.0
+capabilities: [quality_check]
+permissions:
+  network: ["127.0.0.1:8787"]             # must cover the entrypoint host; nothing else is reachable
+  secrets: [MY_SERVICE_TOKEN]             # optional; sent only where the manifest uses it
+  hooks: [pre-merge]
+  filesystem: none
+http:
+  protocol: jsonrpc
+  headers:
+    Authorization: "Bearer ${secret:MY_SERVICE_TOKEN}"
+actions:
+  - name: check
+    inputs_schema:
+      min_rows: integer
+  - name: health_check
+    inputs_schema: {}

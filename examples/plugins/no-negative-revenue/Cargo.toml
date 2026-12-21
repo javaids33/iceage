@@ -1,0 +1,19 @@
+[package]
+name = "no-negative-revenue"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "IceAge WASI quality-check plugin: no negative revenue, row count within N% of main"
+publish = false
+
+# Stand-alone crate (its own repo in real life), not a member of the IceAge workspace.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

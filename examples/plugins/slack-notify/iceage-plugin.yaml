@@ -1,0 +1,40 @@
+# A plugin with no code: IceAge renders the body below and POSTs it to the webhook URL the
+# operator stores in ICEAGE_SECRET_SLACK_WEBHOOK_URL. Works with Slack incoming webhooks and
+# Slack-compatible endpoints (Mattermost, Rocket.Chat, Discord's /slack suffix).
+api_version: 1
+id: slack-notify
+name: Slack Notifier
+version: 0.1.0
+description: Posts a Slack message when a Data PR is blocked, merged or reverted.
+kind: http
+entrypoint: "${secret:SLACK_WEBHOOK_URL}"
+license: Apache-2.0
+capabilities:
+  - workflow_action
+permissions:
+  # Only the host of the URL the operator puts in the secret; the plugin cannot choose a host.
+  network: ["secret:SLACK_WEBHOOK_URL"]
+  secrets: [SLACK_WEBHOOK_URL]
+  hooks: [merge-blocked, post-merge, post-rollback]
+  filesystem: none
+http:
+  protocol: webhook
+  method: POST
+  body:
+    text: "IceAge: {{context.summary}}"
+    blocks:
+      - type: section
+        text:
+          type: mrkdwn
+          text: "*{{context.event}}* · catalog `{{context.catalog_id}}`\n{{context.summary}}"
+      - type: context
+        elements:
+          - type: mrkdwn
+            text: "tables: {{context.targets}} · branch: {{context.branch}} · {{now}}"
+actions:
+  - name: notify
+    description: Send the message for the hook event that triggered it
+    inputs_schema: {}
+  - name: health_check
+    description: Checks the webhook URL secret is set and its host is allowed; sends nothing
+    inputs_schema: {}

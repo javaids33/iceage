@@ -1,0 +1,1 @@
+{"action": "health_check", "inputs": {"project_dir": "sample_project"}, "expect": {"status": "passed"}}

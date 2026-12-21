@@ -1,0 +1,7 @@
+{
+  "action": "compile_and_test",
+  "name": "sample project compiles and its schema tests pass statically",
+  "inputs": {"project_dir": "sample_project", "target_profile": "iceage_lakesail", "use_dbt_cli": false},
+  "context": {"table": "mart.orders_summary"},
+  "expect": {"status": "passed"}
+}

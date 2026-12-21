@@ -38,6 +38,8 @@ use iceage_ops::integrations::{
     list_integration_runs, list_integrations, run_integration, upsert_integration,
     IntegrationExecContext, UpsertIntegrationRequest,
 };
+use iceage_ops::plugin_conformance::{run_conformance, ConformanceOptions};
+use iceage_ops::plugin_install::{generate_publisher_key, pack_plugin, AuditActor, InstallOptions};
 use iceage_server::AppState;
 use iceage_storage::dag::reconstruct_table_dag;
 use iceage_storage::iceberg::{find_code, scan_table};
@@ -1181,11 +1183,16 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 print_out(cli.json, &list, || {
                     for p in list.as_array().into_iter().flatten() {
                         println!(
-                            "{} v{} ({}) enabled={}",
+                            "{} v{} ({}) enabled={} {}",
                             p["id"].as_str().unwrap_or(""),
                             p["version"].as_str().unwrap_or(""),
                             p["kind"].as_str().unwrap_or(""),
                             p["enabled"],
+                            if p["pin"].is_null() && p["api_version"].as_u64().unwrap_or(0) == 0 {
+                                "[local, legacy manifest]".to_string()
+                            } else {
+                                pin_label(&p["pin"])
+                            },
                         );
                     }
                 });
@@ -1256,6 +1263,75 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 });
                 Ok(true)
             }
+            PluginCommands::Install {
+                source,
+                approve,
+                sha256,
+                digest,
+                publisher_key,
+                require_signed,
+            } => {
+                let res = api
+                    .post(
+                        "/api/plugins/install",
+                        json!({
+                            "source": source,
+                            "approve": approve,
+                            "sha256": sha256,
+                            "expect_digest": digest,
+                            "publisher_key": publisher_key,
+                            "require_signed": require_signed,
+                        }),
+                    )
+                    .await?;
+                print_out(cli.json, &res, || print_install_outcome(&res));
+                exit_if_not_applied(&res);
+                Ok(true)
+            }
+            PluginCommands::Update {
+                id,
+                to,
+                yes,
+                approve,
+                allow_publisher_change,
+            } => {
+                let res = match to {
+                    None => api.get(&format!("/api/plugins/{id}/updates")).await?,
+                    Some(tag) => {
+                        api.post(
+                            &format!("/api/plugins/{id}/updates"),
+                            json!({
+                                "to": tag,
+                                "confirm": yes,
+                                "approve": approve,
+                                "allow_publisher_change": allow_publisher_change,
+                            }),
+                        )
+                        .await?
+                    }
+                };
+                print_out(cli.json, &res, || {
+                    if to.is_none() {
+                        print_update_check(&res)
+                    } else {
+                        print_install_outcome(&res)
+                    }
+                });
+                exit_if_not_applied(&res);
+                Ok(true)
+            }
+            PluginCommands::Remove { id, force } => {
+                let res = api.del(&format!("/api/plugins/{id}?force={force}")).await?;
+                print_out(cli.json, &res, || {
+                    println!("Removed plugin {id}");
+                });
+                Ok(true)
+            }
+            PluginCommands::Test { .. }
+            | PluginCommands::Pack { .. }
+            | PluginCommands::Keygen { .. }
+            | PluginCommands::Digest { .. }
+            | PluginCommands::Search { .. } => Ok(false),
         },
         Commands::Channels { action } => match action {
             ChannelCommands::List { asset } => {
@@ -2696,6 +2772,9 @@ async fn cmd_hooks(state: &AppState, cli: &Cli, action: &HookCommands) -> Result
             critical,
             timeout,
         } => {
+            if kind == "plugin" {
+                iceage_ops::plugins::check_plugin_hook_permission(&state.plugins, point, command)?;
+            }
             let h = state.hooks.upsert_hook(UpsertHookRequest {
                 id: None,
                 name: name.clone(),
@@ -2946,9 +3025,20 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
             let val = serde_json::to_value(&list)?;
             print_out(cli.json, &val, || {
                 for p in &list {
+                    let pin = serde_json::to_value(&p.pin).unwrap_or(Value::Null);
                     println!(
-                        "{} v{} ({:?}) enabled={}",
-                        p.id, p.version, p.kind, p.enabled
+                        "{} v{} ({}) enabled={} {}",
+                        p.id,
+                        p.version,
+                        iceage_ops::plugins::kind_to_db_str(&p.kind),
+                        p.enabled,
+                        if p.pin.is_some() {
+                            pin_label(&pin)
+                        } else if p.api_version == 0 {
+                            "[local, legacy manifest]".to_string()
+                        } else {
+                            "[local]".to_string()
+                        }
                     );
                 }
             });
@@ -3002,8 +3092,308 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
                 }
             });
         }
+        PluginCommands::Install {
+            source,
+            approve,
+            sha256,
+            digest,
+            publisher_key,
+            require_signed,
+        } => {
+            let out = state
+                .plugin_installer
+                .install(
+                    source,
+                    InstallOptions {
+                        approve: *approve,
+                        sha256: sha256.clone(),
+                        expect_digest: digest.clone(),
+                        publisher_key: publisher_key.clone(),
+                        require_signed: *require_signed,
+                        allow_publisher_change: false,
+                    },
+                    &AuditActor::local_cli(),
+                )
+                .await?;
+            let val = serde_json::to_value(&out)?;
+            print_out(cli.json, &val, || print_install_outcome(&val));
+            exit_if_not_applied(&val);
+        }
+        PluginCommands::Update {
+            id,
+            to,
+            yes,
+            approve,
+            allow_publisher_change,
+        } => match to {
+            None => {
+                let chk = state.plugin_installer.check_updates(id).await?;
+                let val = serde_json::to_value(&chk)?;
+                print_out(cli.json, &val, || print_update_check(&val));
+            }
+            Some(tag) => {
+                let out = state
+                    .plugin_installer
+                    .update(
+                        id,
+                        tag,
+                        *yes,
+                        InstallOptions {
+                            approve: *approve,
+                            allow_publisher_change: *allow_publisher_change,
+                            ..Default::default()
+                        },
+                        &AuditActor::local_cli(),
+                    )
+                    .await?;
+                let val = serde_json::to_value(&out)?;
+                print_out(cli.json, &val, || print_install_outcome(&val));
+                exit_if_not_applied(&val);
+            }
+        },
+        PluginCommands::Remove { id, force } => {
+            let out = state
+                .plugin_installer
+                .remove(id, *force, &AuditActor::local_cli())?;
+            let val = serde_json::to_value(&out)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Removed plugin {} (store dir deleted: {})",
+                    out.plugin_id, out.store_dir_deleted
+                );
+                for h in &out.disabled_hooks {
+                    println!("  disabled hook {h}");
+                }
+            });
+        }
+        PluginCommands::Test {
+            dir,
+            strict,
+            fixtures,
+        } => {
+            let rep = run_conformance(
+                dir,
+                &ConformanceOptions {
+                    strict: *strict,
+                    fixtures_dir: fixtures.clone(),
+                },
+            )
+            .await?;
+            let val = serde_json::to_value(&rep)?;
+            print_out(cli.json, &val, || {
+                println!("Conformance: {} ({})", rep.plugin_id, rep.dir);
+                for s in &rep.steps {
+                    let mark = match s.result.as_str() {
+                        "pass" => "PASS",
+                        "fail" => "FAIL",
+                        _ => "SKIP",
+                    };
+                    if s.detail.is_empty() {
+                        println!("  {mark}  {}", s.name);
+                    } else {
+                        println!("  {mark}  {} — {}", s.name, s.detail);
+                    }
+                }
+                for c in &rep.captured {
+                    println!(
+                        "  captured {} body: {}",
+                        c["method"].as_str().unwrap_or(""),
+                        serde_json::to_string(&c["body"]).unwrap_or_default()
+                    );
+                }
+                println!(
+                    "{}",
+                    if rep.passed {
+                        "RESULT: conformant"
+                    } else {
+                        "RESULT: NOT conformant"
+                    }
+                );
+            });
+            if !rep.passed {
+                return Err(anyhow!("plugin {} is not conformant", rep.plugin_id));
+            }
+        }
+        PluginCommands::Pack {
+            dir,
+            out,
+            signing_key_file,
+        } => {
+            let key = match signing_key_file {
+                Some(p) => Some(std::fs::read_to_string(p)?.trim().to_string()),
+                None => None,
+            };
+            let res = pack_plugin(dir, out, key.as_deref())?;
+            let val = serde_json::to_value(&res)?;
+            print_out(cli.json, &val, || {
+                println!("Packed {} {}", res.plugin_id, res.version);
+                println!("  archive  {}", res.archive);
+                println!("  sha256   {}", res.archive_sha256);
+                println!("  digest   {}", res.digest);
+                println!("  signed   {}", res.signed);
+                println!("  sums     {}", res.sha256sums);
+            });
+        }
+        PluginCommands::Keygen { out } => {
+            if out.exists() {
+                return Err(anyhow!(
+                    "{} already exists; refusing to overwrite a key",
+                    out.display()
+                ));
+            }
+            let (private_hex, public_hex) = generate_publisher_key();
+            std::fs::write(out, &private_hex)?;
+            let val = json!({ "private_key_file": out, "public_key": public_hex });
+            print_out(cli.json, &val, || {
+                println!(
+                    "Private key written to {} (keep it secret; store it as a CI secret)",
+                    out.display()
+                );
+                println!("Add to iceage-plugin.yaml:\n  publisher:\n    name: <you>\n    key: {public_hex}");
+            });
+        }
+        PluginCommands::Digest { dir } => {
+            let d = iceage_ops::plugins::compute_tree_digest(dir)?;
+            print_out(cli.json, &json!({ "digest": d }), || println!("{d}"));
+        }
+        PluginCommands::Search { query } => {
+            let idx = state.plugin_installer.load_index().await?;
+            let q = query.as_deref().unwrap_or("").to_ascii_lowercase();
+            let hits: Vec<_> = idx
+                .plugins
+                .iter()
+                .filter(|e| {
+                    q.is_empty()
+                        || e.id.to_ascii_lowercase().contains(&q)
+                        || e.description.to_ascii_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            let val = serde_json::to_value(&hits)?;
+            print_out(cli.json, &val, || {
+                for e in &hits {
+                    println!(
+                        "{:<28} {:<10} {:<12} {}  ({})",
+                        e.id,
+                        e.tier,
+                        e.kind,
+                        e.description,
+                        e.source_at(&e.latest)
+                    );
+                }
+            });
+        }
     }
     Ok(())
+}
+
+fn pin_label(pin: &Value) -> String {
+    if pin.is_null() {
+        return "[local]".into();
+    }
+    format!(
+        "[{} {} {}{}]",
+        pin["source"].as_str().unwrap_or(""),
+        pin["digest"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(19)
+            .collect::<String>(),
+        if pin["signature_verified"].as_bool().unwrap_or(false) {
+            "signed"
+        } else {
+            "unsigned"
+        },
+        if pin["publisher_trusted"].as_bool().unwrap_or(false) {
+            ", trusted publisher"
+        } else {
+            ""
+        }
+    )
+}
+
+/// `install` without `--approve` and `update --to` without `--yes` only show a plan. Exit 2 so
+/// scripts cannot mistake the plan for an install.
+fn exit_if_not_applied(v: &Value) {
+    if matches!(
+        v["status"].as_str(),
+        Some("approval_required") | Some("confirmation_required")
+    ) {
+        std::process::exit(2);
+    }
+}
+
+fn print_install_outcome(v: &Value) {
+    let plan = &v["plan"];
+    println!("{}", v["message"].as_str().unwrap_or(""));
+    println!(
+        "  plugin     {} {} ({})",
+        plan["plugin_id"].as_str().unwrap_or(""),
+        plan["manifest_version"].as_str().unwrap_or(""),
+        plan["kind"].as_str().unwrap_or("")
+    );
+    println!("  source     {}", plan["source"].as_str().unwrap_or(""));
+    println!("  digest     {}", plan["digest"].as_str().unwrap_or(""));
+    if let Some(a) = plan["archive_sha256"].as_str() {
+        println!("  archive    sha256 {a} (checked)");
+    }
+    if let Some(c) = plan["commit"].as_str() {
+        println!("  commit     {c}");
+    }
+    let publisher = &plan["publisher"];
+    println!(
+        "  publisher  {} — signature {}{}",
+        publisher["name"].as_str().unwrap_or("(none)"),
+        plan["signature"].as_str().unwrap_or(""),
+        if plan["publisher_trusted"].as_bool().unwrap_or(false) {
+            ", key trusted in keyring"
+        } else {
+            ""
+        }
+    );
+    println!("  permissions requested:");
+    for l in plan["permission_lines"].as_array().into_iter().flatten() {
+        println!("    {}", l.as_str().unwrap_or(""));
+    }
+    if let Some(added) = plan.get("added_permissions").filter(|a| !a.is_null()) {
+        println!("  new since the installed version (needs --approve):");
+        if let Ok(p) =
+            serde_json::from_value::<iceage_core::plugin::PluginPermissions>(added.clone())
+        {
+            for l in p.summary_lines() {
+                println!("    {l}");
+            }
+        }
+    }
+    for w in plan["warnings"].as_array().into_iter().flatten() {
+        println!("  warning: {}", w.as_str().unwrap_or(""));
+    }
+}
+
+fn print_update_check(v: &Value) {
+    println!(
+        "{} installed {} from {}",
+        v["plugin_id"].as_str().unwrap_or(""),
+        v["current"].as_str().unwrap_or(""),
+        v["source"].as_str().unwrap_or("")
+    );
+    let newer: Vec<&str> = v["newer"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str())
+        .collect();
+    if newer.is_empty() {
+        println!("  up to date");
+    } else {
+        println!("  newer: {}", newer.join(", "));
+        println!(
+            "  apply with: iceage plugins update {} --to {} --yes",
+            v["plugin_id"].as_str().unwrap_or(""),
+            newer.last().unwrap()
+        );
+    }
 }
 
 async fn cmd_channels(state: &AppState, cli: &Cli, action: &ChannelCommands) -> Result<()> {
@@ -3353,7 +3743,16 @@ async fn cmd_gitops(state: &AppState, cli: &Cli, action: &GitopsCommands) -> Res
                 let repo_path = resolve_local_gitops_repo_path(state, repo_spec).await?;
                 load_bundle_from_git_branch(&repo_path, git_ref, subpath.as_deref()).await?
             };
-            let res = apply_gitops_import(&state.db, &files, &BTreeMap::new(), *dry_run)?;
+            let mut res = apply_gitops_import(&state.db, &files, &BTreeMap::new(), *dry_run)?;
+            if !*dry_run {
+                let pins = iceage_ops::gitops::plugin_pins_from_files(&files)?;
+                if !pins.is_empty() {
+                    res.plugin_restores = state
+                        .plugin_installer
+                        .restore_pins(&pins, &AuditActor::local_cli())
+                        .await;
+                }
+            }
             let val = serde_json::to_value(&res)?;
             print_out(cli.json, &val, || {
                 println!(

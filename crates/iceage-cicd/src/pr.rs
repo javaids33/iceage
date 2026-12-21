@@ -1064,6 +1064,23 @@ pub async fn close_pr(
     Ok(pr)
 }
 
+async fn notify_merge_blocked(
+    ctx: &CicdContext<'_>,
+    hook_ctx: &HookContext<'_>,
+    blocked_by: &str,
+    reason: &str,
+) {
+    let mut extra = BTreeMap::new();
+    extra.insert("blocked_by".to_string(), blocked_by.to_string());
+    extra.insert(
+        "reason".to_string(),
+        reason.chars().take(1000).collect::<String>(),
+    );
+    ctx.hooks
+        .notify_hooks("merge-blocked", hook_ctx, &extra)
+        .await;
+}
+
 pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequestRecord> {
     let mut pr = load_pr(&ctx.db, id_or_num)?;
     if !is_open_status(&pr.status) {
@@ -1147,16 +1164,6 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         },
     )?;
 
-    if !report.passed {
-        let msgs: Vec<String> = report
-            .violations
-            .iter()
-            .map(|v| v.message.clone())
-            .collect();
-        return Err(IceAgeError::GuardrailBlocked(msgs));
-    }
-
-    // 4. Run pre-merge hooks
     let hook_ctx = HookContext {
         context_id: &pr.id,
         catalog_id: ctx.catalog_id,
@@ -1165,7 +1172,28 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         sail: ctx.sail,
         plugins: ctx.plugins.clone(),
     };
-    ctx.hooks.run_hooks("pre-merge", &hook_ctx).await?;
+
+    if !report.passed {
+        let msgs: Vec<String> = report
+            .violations
+            .iter()
+            .map(|v| v.message.clone())
+            .collect();
+        notify_merge_blocked(ctx, &hook_ctx, "guardrails", &msgs.join("; ")).await;
+        return Err(IceAgeError::GuardrailBlocked(msgs));
+    }
+
+    // 4. Run pre-merge hooks (a critical failure blocks the merge and fires `merge-blocked`)
+    if let Err(e) = ctx.hooks.run_hooks("pre-merge", &hook_ctx).await {
+        let (by, reason) = match &e {
+            IceAgeError::HookFailed { hook, message, .. } => {
+                (format!("pre-merge hook {hook}"), message.clone())
+            }
+            other => ("pre-merge hooks".to_string(), other.to_string()),
+        };
+        notify_merge_blocked(ctx, &hook_ctx, &by, &reason).await;
+        return Err(e);
+    }
 
     // 5. Fast-forward `main` on all targets (keep ephemeral branch until post-merge succeeds)
     let bridge = ctx.bridge();

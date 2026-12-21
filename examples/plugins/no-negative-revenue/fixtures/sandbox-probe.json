@@ -1,0 +1,6 @@
+{
+  "action": "sandbox_probe",
+  "name": "network, host files and writes are denied",
+  "inputs": {"data": {"rows": [{"order_id": 1, "revenue": 1}]}},
+  "expect": {"status": "passed"}
+}

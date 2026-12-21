@@ -1,0 +1,6 @@
+# Release packages carry the manifest, the built module, fixtures and docs only.
+src
+Cargo.toml
+Cargo.lock
+.github
+publisher.key

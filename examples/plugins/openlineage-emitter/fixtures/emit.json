@@ -1,0 +1,15 @@
+{
+  "action": "emit",
+  "name": "RunEvent reaches the endpoint",
+  "context": {
+    "hook_point": "post-merge",
+    "event": "pr.merged",
+    "catalog_id": "site-a",
+    "context_id": "8d1c0b52-0000-4000-8000-000000000001",
+    "targets": "plugins_demo.orders,plugins_demo.orders_daily",
+    "branch": "main",
+    "pr_number": "3"
+  },
+  "secrets": {"OPENLINEAGE_URL": "{{capture_url}}/api/v1/lineage"},
+  "expect": {"status": "passed", "body_has": ["eventType", "eventTime", "run", "job", "outputs", "producer", "schemaURL"]}
+}

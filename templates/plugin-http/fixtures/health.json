@@ -1,0 +1,1 @@
+{"action": "health_check", "secrets": {"MY_SERVICE_TOKEN": "dev"}, "expect": {"status": "passed"}}
