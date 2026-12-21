@@ -828,6 +828,11 @@ impl PluginRegistry {
                     c.env(key, val);
                 }
             }
+            // `docker run -e NAME` (no value) copies NAME from this process's environment, so
+            // secret values reach the container without appearing in the argument list.
+            for (k, v) in secrets {
+                c.env(k, v);
+            }
             c
         } else {
             let (program, args) = resolve_cli_invocation(&entry_path)?;

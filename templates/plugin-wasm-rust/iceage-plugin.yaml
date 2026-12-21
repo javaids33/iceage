@@ -1,0 +1,29 @@
+# IceAge plugin manifest, contract api_version 1 (see docs/PLUGINS.md in the IceAge repo).
+api_version: 1
+id: my-iceage-check                 # a-z 0-9 - _ . ; unique in the registry
+name: My IceAge Check
+version: 0.1.0                      # bump with every release tag (v0.1.0 -> version 0.1.0)
+description: Fails a Data PR when a required column has NULLs.
+kind: wasi
+entrypoint: ./plugin.wasm
+license: Apache-2.0
+capabilities: [quality_check]
+# publisher:                        # add after `iceage plugins keygen --out publisher.key`
+#   name: Your Name
+#   key: <public key hex>
+permissions:
+  network: []                       # WASI modules have no network
+  secrets: []
+  hooks: [pre-merge]                # where operators may attach it
+  filesystem: read_only_inputs      # data rows arrive as read-only files under /inputs
+data:
+  - name: rows
+    sql: "SELECT * FROM {{table}}"  # {{table}} = the PR branch; {{main_table}} = main
+    limit: 50000
+actions:
+  - name: check
+    description: Fail when `column` has NULLs
+    inputs_schema:
+      column: string
+  - name: health_check
+    inputs_schema: {}

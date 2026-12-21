@@ -1,0 +1,6 @@
+{
+  "action": "run_model_pr",
+  "name": "packages a Data PR manifest patch",
+  "inputs": {"project_dir": "sample_project", "select": "mart_orders_summary", "target_table": "mart.orders_summary", "schedule": "*/15 * * * *"},
+  "expect": {"status": "passed"}
+}

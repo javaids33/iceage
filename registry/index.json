@@ -1,0 +1,46 @@
+{
+  "$comment": "IceAge plugin registry. Each entry points at a plugin its author maintains in their own repo. Add yours by pull request (see registry/README.md). Entries whose source is javaids33/iceage resolve once that repo publishes the tag in 'latest'.",
+  "version": 1,
+  "plugins": [
+    {
+      "id": "dbt-iceage",
+      "source": "github:javaids33/iceage#plugins/dbt-iceage",
+      "latest": "v0.2.0",
+      "tier": "community",
+      "kind": "cli_jsonrpc",
+      "description": "Run dbt models and schema tests; package compiled SQL, lineage and gates into Data PRs",
+      "capabilities": ["workflow_action", "quality_check", "table_transform"],
+      "homepage": "https://github.com/javaids33/iceage/tree/main/plugins/dbt-iceage"
+    },
+    {
+      "id": "no-negative-revenue",
+      "source": "github:javaids33/iceage#examples/plugins/no-negative-revenue",
+      "latest": "v0.2.0",
+      "tier": "community",
+      "kind": "wasi",
+      "description": "Pre-merge WASI gate: no negative revenue, row count within N% of main",
+      "capabilities": ["quality_check"],
+      "homepage": "https://github.com/javaids33/iceage/tree/main/examples/plugins/no-negative-revenue"
+    },
+    {
+      "id": "slack-notify",
+      "source": "github:javaids33/iceage#examples/plugins/slack-notify",
+      "latest": "v0.2.0",
+      "tier": "community",
+      "kind": "http",
+      "description": "Slack (or Slack-compatible) message when a Data PR is blocked, merged or reverted",
+      "capabilities": ["workflow_action"],
+      "homepage": "https://github.com/javaids33/iceage/tree/main/examples/plugins/slack-notify"
+    },
+    {
+      "id": "openlineage-emitter",
+      "source": "github:javaids33/iceage#examples/plugins/openlineage-emitter",
+      "latest": "v0.2.0",
+      "tier": "community",
+      "kind": "http",
+      "description": "OpenLineage RunEvent for every merged or reverted Data PR (Marquez, DataHub, OpenMetadata)",
+      "capabilities": ["workflow_action"],
+      "homepage": "https://github.com/javaids33/iceage/tree/main/examples/plugins/openlineage-emitter"
+    }
+  ]
+}

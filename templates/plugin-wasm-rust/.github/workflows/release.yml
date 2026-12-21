@@ -1,0 +1,41 @@
+# Publish a release IceAge can install with `iceage plugins install github:<you>/<repo>@<tag>`.
+# Push a tag like v0.1.0 (matching `version:` in iceage-plugin.yaml) to run it.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      ICEAGE_VERSION: ""   # empty = latest IceAge release; pin it for reproducible builds
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - name: Build the module
+        run: ./build.sh
+      - name: Get the iceage CLI
+        run: |
+          gh release download $ICEAGE_VERSION --repo javaids33/iceage \
+            --pattern 'iceage-*-x86_64-unknown-linux-gnu.tar.gz' --dir /tmp/iceage
+          tar -xzf /tmp/iceage/*.tar.gz -C /tmp/iceage
+          echo "$(dirname $(find /tmp/iceage -type f -name iceage | head -1))" >> "$GITHUB_PATH"
+      - name: Conformance test
+        run: iceage plugins test . --strict
+      - name: Pack (and sign when PUBLISHER_KEY is set)
+        env:
+          PUBLISHER_KEY: ${{ secrets.ICEAGE_PUBLISHER_KEY }}
+        run: |
+          if [ -n "$PUBLISHER_KEY" ]; then
+            printf '%s' "$PUBLISHER_KEY" > /tmp/publisher.key
+            iceage plugins pack . --out dist --signing-key-file /tmp/publisher.key
+          else
+            iceage plugins pack . --out dist
+          fi
+      - name: Publish release assets
+        run: gh release create "$GITHUB_REF_NAME" dist/*.iceage-plugin.tar.gz dist/SHA256SUMS --title "$GITHUB_REF_NAME" --generate-notes

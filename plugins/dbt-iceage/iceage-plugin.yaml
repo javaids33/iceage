@@ -1,13 +1,23 @@
+api_version: 1
 id: dbt-iceage
 name: dbt Adapter for IceAge
 version: 0.1.0
 description: Run dbt models and schema tests and register compiled SQL, lineage, and gates into IceAge Data PRs
 kind: cli_jsonrpc
 entrypoint: ./run.py
+license: Apache-2.0
 capabilities:
   - workflow_action
   - quality_check
   - table_transform
+# cli_jsonrpc runs Python on the IceAge host. IceAge passes it a minimal environment and only
+# the secrets listed here; network and filesystem are not sandboxed unless the operator sets
+# ICEAGE_PLUGIN_SANDBOX=docker.
+permissions:
+  network: []
+  secrets: []
+  hooks: [pre-build, pre-merge]
+  filesystem: none
 actions:
   - name: compile_and_test
     description: Compile dbt project models and evaluate dbt schema tests against LakeSail/Iceberg or static/sample validation

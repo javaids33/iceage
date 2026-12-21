@@ -1,0 +1,1 @@
+{"action": "check", "name": "no nulls", "inputs": {"column": "id", "data": {"rows": [{"id": 1}, {"id": 2}]}}, "expect": {"status": "passed"}}

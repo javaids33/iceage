@@ -494,8 +494,23 @@ pub async fn run_conformance(dir: &Path, opts: &ConformanceOptions) -> Result<Co
                     .join(", ")
             })
             .unwrap_or_default();
+        let first_log: String = v["result"]["logs"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|l| l.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(240)
+            .collect();
         if problems.is_empty() {
-            steps.push(label, "pass", format!("status {status}; checks: {checks}"));
+            let mut detail = format!("status {status}");
+            if !checks.is_empty() {
+                detail.push_str(&format!("; checks: {checks}"));
+            }
+            if !first_log.is_empty() {
+                detail.push_str(&format!("; log: {first_log}"));
+            }
+            steps.push(label, "pass", detail);
         } else {
             steps.push(label, "fail", problems.join("; "));
         }

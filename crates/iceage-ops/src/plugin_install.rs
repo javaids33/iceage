@@ -1949,6 +1949,15 @@ mod tests {
     }
 
     #[test]
+    fn registry_index_is_valid() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry/index.json");
+        let idx: RegistryIndex =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(idx.version, 1);
+        validate_index(&idx).unwrap();
+    }
+
+    #[test]
     fn registry_entry_source_at_keeps_subdir() {
         let e = RegistryEntry {
             id: "x".into(),

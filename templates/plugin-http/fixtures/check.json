@@ -1,0 +1,1 @@
+{"action": "check", "name": "enough rows", "inputs": {"min_rows": 2, "data": {"rows": [{"a": 1}, {"a": 2}]}}, "secrets": {"MY_SERVICE_TOKEN": "dev"}, "expect": {"status": "passed"}}
