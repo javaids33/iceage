@@ -42,6 +42,7 @@ SAIL_CATALOG__LIST=[{type="iceberg-rest", name="lake", uri="http://host.docker.i
 | `redirect`: `INSERT` succeeds for the client; `main` unchanged; `ext_731cd96c` created; PR #3 opened | Sail | Pass. The writer is recorded as `local-dev`, because Sail sent no identity |
 | `INSERT INTO t.branch_x` before the branch exists | Sail | Fails as Iceberg specifies ("Cannot use branch (does not exist)") |
 | `enforce`: `ALTER TABLE ... CREATE BRANCH audit_sail` + `INSERT INTO interop.orders.branch_audit_sail` pass; PR #4 from the branch | Sail | Pass |
+| A path with `..` segments (`curl --path-as-is .../iceberg/v1/site-a/../../v1/config`) is refused with 400 before anything is forwarded | curl | Pass. Added after the main run; the PyIceberg and Sail scripts were re-run with this build and gave the same results (PRs #5–#7) |
 | `cargo test --workspace` | — | Pass: 120 passed, 0 failed, 2 ignored (pre-existing) |
 
 ### Not run
