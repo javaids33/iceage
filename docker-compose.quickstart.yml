@@ -252,6 +252,8 @@ services:
       ICEAGE_CATALOG_B_URI: "http://iceberg-rest-b:8181"
       ICEAGE_S3_ENDPOINT: "http://minio:9000"
       ICEAGE_SAIL_REMOTE: "sc://sail:50051"
+      # Explicit opt-in: without Docker, Python/Node/Bash transforms run as subprocesses of IceAge
+      # (no container sandbox). IceAge refuses such runs unless this is set. Local evaluation only.
       ICEAGE_POLYGLOT_SANDBOX: "${ICEAGE_POLYGLOT_SANDBOX:-dev_fallback}"
       # Optional HA / Postgres control-plane settings (used with `--profile ha`):
       ICEAGE_DATABASE_URL: "${ICEAGE_DATABASE_URL:-}"

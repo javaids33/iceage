@@ -9,6 +9,16 @@
   commit landing in between could be overwritten. Merges now always go through one REST commit that
   carries `assert-ref-snapshot-id`, and the catalog refuses a stale merge.
 
+### Security
+
+- **The server no longer runs `exec` scripts as its own subprocess unless asked.** `iceage serve`
+  used to enable the host-subprocess fallback by itself whenever Docker was unavailable, so a
+  Python, Node or Bash transform ran as the IceAge process, with access to its state database and
+  signing keys. The fallback now needs `ICEAGE_POLYGLOT_SANDBOX=dev_fallback`; without it such runs
+  fail with `SandboxUnavailable`. **Upgrading:** the Docker Compose files already set it. If you
+  run `iceage serve` or local CLI builds without Docker, set it for local evaluation only, or make
+  Docker available.
+
 ### Docs
 
 - `docs/EXECUTION.md`: which features need a Spark Connect engine (only SQL transforms,
