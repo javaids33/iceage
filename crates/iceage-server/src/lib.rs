@@ -3,6 +3,7 @@ pub mod auth;
 pub mod background;
 pub mod demo;
 pub mod error;
+pub mod iceberg_proxy;
 pub mod routes;
 pub mod state;
 
