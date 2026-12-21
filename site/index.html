@@ -21,10 +21,10 @@
   <meta name="twitter:description" content="Branches, data pull requests, CI, jobs and LTS releases for Apache Iceberg tables. One open-source Rust binary.">
   <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-  <link rel="preload" as="image" href="assets/screens/mission-control.png">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
-  <link rel="stylesheet" href="css/site.css?v=20261221-2">
-  <script src="js/site.js?v=20261221-2" defer></script>
+  <script src="js/theme.js?v=20261221-8"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-8">
+  <script src="js/site.js?v=20261221-8" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -32,7 +32,7 @@
   <defs>
     <linearGradient id="gem-lit" x1="0" y1="0" x2=".5" y2="1"><stop offset="0" stop-color="#f4fbff"/><stop offset="1" stop-color="#a9dff7"/></linearGradient>
     <linearGradient id="gem-mid" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7fcff3"/><stop offset="1" stop-color="#2f97d2"/></linearGradient>
-    <linearGradient id="gem-dark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b6db3"/><stop offset="1" stop-color="#0b2545"/></linearGradient>
+    <linearGradient id="gem-dark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2a7cc4"/><stop offset="1" stop-color="#13528a"/></linearGradient>
   </defs>
 </svg>
 
@@ -48,16 +48,21 @@
     <nav id="site-nav" class="nav" aria-label="Main">
       <ul class="nav__list">
         <li><a href="#only">Only in IceAge</a></li>
+        <li><a href="#demo">Demo</a></li>
+        <li><a href="#integrations">Integrations</a></li>
         <li><a href="#adopt">Adopt</a></li>
         <li><a href="#pull-requests">Pull requests</a></li>
         <li><a href="#quickstart">Quickstart</a></li>
-        <li><a href="https://github.com/javaids33/iceage/tree/main/docs">Docs</a></li>
       </ul>
       <a class="btn btn--ghost nav__gh" href="https://github.com/javaids33/iceage">
         <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
         GitHub
       </a>
     </nav>
+    <button class="theme-toggle" type="button" aria-pressed="false" aria-label="Dark theme" title="Dark theme">
+      <svg class="theme-toggle__moon" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M20.7 14.6A8.5 8.5 0 0 1 9.4 3.3a.6.6 0 0 0-.8-.7A9.7 9.7 0 1 0 21.4 15.4a.6.6 0 0 0-.7-.8Z"/></svg>
+      <svg class="theme-toggle__sun" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="4.5" fill="currentColor"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 1.8v2.4M12 19.8v2.4M1.8 12h2.4M19.8 12h2.4M4.8 4.8l1.7 1.7M17.5 17.5l1.7 1.7M4.8 19.2l1.7-1.7M17.5 6.5l1.7-1.7"/></svg>
+    </button>
   </div>
 </header>
 
@@ -71,7 +76,9 @@
     <h1 id="hero-title" class="hero__title">Commit history, for data engineers.</h1>
     <p class="hero__lede">Software teams have had a log of every change, pull requests, CI, release lines and one-command rollbacks for decades. IceAge gives your Iceberg tables the same workflow, in one server you run yourself.</p>
     <div class="hero__actions">
-      <a class="btn btn--primary" href="#quickstart">Get started</a>
+      <a class="btn btn--ice" href="demo/">Try the live demo</a>
+      <a class="btn btn--glass" href="play/?scenario=acme">Open the playground</a>
+      <a class="btn btn--glass" href="#quickstart">Get started</a>
       <a class="btn btn--glass" href="https://github.com/javaids33/iceage">View on GitHub</a>
     </div>
     <p class="hero__meta">One binary · runs in your own environment · Apache-2.0</p>
@@ -127,10 +134,163 @@
 
     <figure class="frame frame--hero wrap-wide">
       <div class="frame__glass">
-        <img src="assets/screens/mission-control.png" width="2880" height="1800" fetchpriority="high"
-             alt="IceAge Mission Control: catalog health, open pull requests, recent runs and alerts across the connected Iceberg catalogs.">
+        <div class="mock" id="mock">
+          <div class="mock__chrome">
+            <span class="mock__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="mock__url" aria-hidden="true"><span class="mock__lock"></span>iceage.local/<span class="mock__path">prs/1</span></span>
+            <button class="mock__pause" type="button" aria-pressed="false" aria-label="Pause animation"><span class="mock__pause-icon" aria-hidden="true"></span></button>
+          </div>
+          <p class="visually-hidden">An animated illustration of four IceAge screens. Pull request: checks for schema diff, row diff, sample rows and guardrails pass one by one, then the fast-forward merge is ready. Branches: feat_v2_enrichment merges into main while hotfix_bad_nulls stays blocked and quarantined. LTS: a v2 change lands on main while the v1-lts view keeps the columns day, orders and revenue. Audit: refused and successful actions are written to a hash-chained log that verifies as valid.</p>
+          <div class="mock__bar" aria-hidden="true">
+            <span class="mock__brand"><img src="assets/favicon.svg" width="18" height="18" alt=""><span>Ice<b>Age</b></span></span>
+            <span class="mock__site">site-a · s3://warehouse/</span>
+            <span class="mock__health"><i></i>Healthy · 96/100</span>
+            <span class="mock__sail">Sail: online</span>
+          </div>
+          <div class="mock__tabs">
+            <button type="button" class="mock__tab is-active" data-scene="0" data-path="prs/1" aria-current="true"><span>Pull request</span><span class="mock__seg" aria-hidden="true"><i></i></span></button>
+            <button type="button" class="mock__tab" data-scene="1" data-path="branches"><span>Branches</span><span class="mock__seg" aria-hidden="true"><i></i></span></button>
+            <button type="button" class="mock__tab" data-scene="2" data-path="channels/v1-lts"><span>LTS</span><span class="mock__seg" aria-hidden="true"><i></i></span></button>
+            <button type="button" class="mock__tab" data-scene="3" data-path="audit"><span>Audit</span><span class="mock__seg" aria-hidden="true"><i></i></span></button>
+          </div>
+
+          <div class="mock__stage" aria-hidden="true">
+            <!-- 1. Pull request -->
+            <div class="pane pane--pr is-active">
+              <div class="pr__head">
+                <span class="pr__title">#1 feat(mart.orders_revenue): v2.0.0 add avg_order_value enrichment</span>
+                <span class="mpill mpill--ok">Ready</span>
+              </div>
+              <p class="pr__meta">feat_v2_enrichment → main · catalog: site-a · approved by release-reviewer</p>
+              <div class="pr__grid">
+                <ul class="checks">
+                  <li class="check"><span class="check__icon"><i class="check__wait"></i><i class="check__ok"></i></span><b>Schema diff</b><span>+ avg_order_value, nullable</span></li>
+                  <li class="check"><span class="check__icon"><i class="check__wait"></i><i class="check__ok"></i></span><b>Row diff</b><span>EXCEPT ALL: 6 rows</span></li>
+                  <li class="check"><span class="check__icon"><i class="check__wait"></i><i class="check__ok"></i></span><b>Sample rows</b><span>3 added · 3 removed</span></li>
+                  <li class="check"><span class="check__icon"><i class="check__wait"></i><i class="check__ok"></i></span><b>Guardrails</b><span>no blocking failures</span></li>
+                </ul>
+                <div class="sample">
+                  <p class="sample__title">Rows the branch adds <span>(3 sampled)</span></p>
+                  <table>
+                    <thead><tr><th>avg_order_value</th><th>day</th><th>orders</th><th>revenue</th></tr></thead>
+                    <tbody>
+                      <tr><td class="is-new">200</td><td>2026-12-18</td><td>2</td><td>400</td></tr>
+                      <tr><td class="is-new">300</td><td>2026-12-19</td><td>2</td><td>600</td></tr>
+                      <tr><td class="is-new">500</td><td>2026-12-20</td><td>2</td><td>1000</td></tr>
+                    </tbody>
+                  </table>
+                  <p class="sample__note">Built on the PR's own Iceberg branch. Readers of main don't see these rows until it merges.</p>
+                </div>
+              </div>
+              <div class="pr__actions">
+                <span class="mbtn">Recheck</span>
+                <span class="mbtn">Approve (1)</span>
+                <span class="mbtn mbtn--merge">Fast-forward merge</span>
+              </div>
+            </div>
+
+            <!-- 2. Branches in flight -->
+            <div class="pane pane--lanes">
+              <svg class="lanes" viewBox="0 0 480 244" focusable="false">
+                <path class="lane lane--main" pathLength="1" d="M60 44 H460"/>
+                <path class="lane lane--lts" pathLength="1" d="M60 44 C60 84 78 100 118 100 H460"/>
+                <path class="lane lane--feat" pathLength="1" d="M60 44 C60 130 78 156 118 156 H230"/>
+                <path class="lane lane--hot" pathLength="1" d="M60 44 C60 186 78 212 118 212 H230"/>
+                <path class="lane lane--block" pathLength="1" d="M230 212 H300"/>
+                <path class="lane lane--merge" pathLength="1" d="M230 156 C292 156 296 44 340 44"/>
+
+                <text class="lanes__name" x="92" y="35">main</text>
+                <text class="lanes__name" x="124" y="91">lts_v1</text>
+                <text class="lanes__name" x="124" y="147">feat_v2_enrichment</text>
+                <text class="lanes__name lanes__name--hot" x="124" y="203">hotfix_bad_nulls</text>
+
+                <circle class="node node--base" cx="60" cy="44" r="7"/>
+                <text class="lanes__id" x="60" y="24" text-anchor="middle">7725</text>
+
+                <g class="node-pop node-pop--feat">
+                  <circle class="node node--feat" cx="230" cy="156" r="7"/>
+                  <text class="lanes__id" x="230" y="180" text-anchor="middle">8162</text>
+                </g>
+                <g class="node-pop node-pop--hot">
+                  <circle class="node node--hot" cx="230" cy="212" r="7"/>
+                  <text class="lanes__id lanes__id--hot" x="230" y="236" text-anchor="middle">0507</text>
+                  <g class="lanes__stop">
+                    <circle cx="312" cy="212" r="10"/>
+                    <path d="M305 219 L319 205"/>
+                  </g>
+                  <text class="lanes__why" x="330" y="208">PR #2 blocked</text>
+                  <text class="lanes__why lanes__why--sub" x="330" y="224">not_null(revenue)</text>
+                </g>
+                <g class="node-pop node-pop--main">
+                  <circle class="node node--main" cx="340" cy="44" r="7"/>
+                  <text class="lanes__id" x="340" y="24" text-anchor="middle">8162</text>
+                </g>
+                <g class="lanes__tip">
+                  <circle cx="340" cy="44" r="12"/>
+                </g>
+                <text class="lanes__keep" x="350" y="91">✓ still 7725</text>
+              </svg>
+
+              <div class="flight">
+                <p class="flight__title">Branches in flight · mart.orders_revenue</p>
+                <ul>
+                  <li><code>main</code><span class="flight__head swapbox"><span class="swap swap--a">7725</span><span class="swap swap--b">8162</span></span><span class="mpill mpill--info">v2.0.0</span></li>
+                  <li><code>lts_v1</code><span class="flight__head">7725 · tag release_v1_0</span><span class="mpill">pinned</span></li>
+                  <li><code>feat_v2_enrichment</code><span class="flight__head">8162</span><span class="flight__pr">PR #1 <span class="swapbox"><span class="swap swap--a mpill mpill--ok">Ready</span><span class="swap swap--b mpill mpill--merged">Merged</span></span></span></li>
+                  <li><code>hotfix_bad_nulls</code><span class="flight__head">0507</span><span class="flight__pr">PR #2 <span class="mpill mpill--bad">Quarantined</span></span></li>
+                </ul>
+              </div>
+            </div>
+
+            <!-- 3. LTS -->
+            <div class="pane pane--lts">
+              <p class="lts__notice"><span class="mpill mpill--info">v2.0.0 lands</span> main → 8162 adds avg_order_value</p>
+              <div class="lts__grid">
+                <div class="lts__card lts__card--pin">
+                  <p class="lts__who">CFO dashboard <span>→ v1-lts</span></p>
+                  <p class="lts__consumer">looker:cfo_daily_revenue · ON_LTS</p>
+                  <table>
+                    <thead><tr><th>day</th><th>orders</th><th>revenue</th></tr></thead>
+                    <tbody>
+                      <tr><td>2026-12-18</td><td>2</td><td>400.0</td></tr>
+                      <tr><td>2026-12-19</td><td>2</td><td>600.0</td></tr>
+                      <tr><td>2026-12-20</td><td>2</td><td>1000.0</td></tr>
+                    </tbody>
+                  </table>
+                  <p class="lts__ok">✓ unchanged: day, orders, revenue</p>
+                </div>
+                <div class="lts__card lts__card--main">
+                  <p class="lts__who">Product dashboard <span>→ main</span></p>
+                  <p class="lts__consumer">reads the latest version</p>
+                  <table>
+                    <thead><tr><th>day</th><th>orders</th><th>revenue</th><th class="lts__col">+ avg_order_value</th></tr></thead>
+                    <tbody>
+                      <tr><td>2026-12-18</td><td>2</td><td>400</td><td class="lts__col">200</td></tr>
+                      <tr><td>2026-12-19</td><td>2</td><td>600</td><td class="lts__col">300</td></tr>
+                      <tr><td>2026-12-20</td><td>2</td><td>1000</td><td class="lts__col">500</td></tr>
+                    </tbody>
+                  </table>
+                  <p class="lts__new">New column, no breaking change</p>
+                </div>
+              </div>
+              <p class="lts__foot">lts_v1 stays on snapshot 7725 until its sunset date, 2027-06-01.</p>
+            </div>
+
+            <!-- 4. Audit -->
+            <div class="pane pane--audit">
+              <p class="audit__head">Audit log <span class="audit__live"><i></i>Live</span><span class="audit__chain">SHA-256 hash chain</span></p>
+              <ol class="audit">
+                <li><span class="out out--deny">DENIED</span><b>pr.approve</b><span class="code3">403</span><span>PR #1 author tried to approve their own PR</span></li>
+                <li><span class="out out--deny">DENIED</span><b>pr.merge</b><span class="code3">422</span><span>PR #2 not_null(revenue) failed</span></li>
+                <li><span class="out out--ok">SUCCESS</span><b>pr.merge</b><span class="code3">200</span><span>PR #1</span></li>
+                <li><span class="out out--ok">SUCCESS</span><b>channel.backport</b><span class="code3">200</span><span>channel mart.orders_revenue v1-lts</span></li>
+              </ol>
+              <p class="audit__verify"><span class="audit__prompt">GET /api/audit-events/verify</span><span>{"valid":true,"total_events":4,"checked_events":4,"head_hash":"1b8a…"}</span></p>
+            </div>
+          </div>
+        </div>
       </div>
-      <figcaption>Mission Control: every catalog, table, pull request and run in one place.</figcaption>
+      <figcaption>Animated illustration of the real UI. <a href="demo/">Try the real one →</a></figcaption>
     </figure>
   </div>
 </section>
@@ -247,7 +407,273 @@
   </div>
 </section>
 
+<!-- DEMO TOURS -->
+<section class="section section--deep demo" id="demo" aria-labelledby="demo-title">
+  <div class="wrap">
+    <h2 id="demo-title" class="demo__title">See it work</h2>
+    <p class="demo__lede">Try IceAge in your browser, or watch a guided tour of a recorded run. Nothing to install. <a href="demo/">Open the full demo</a></p>
+    <div class="play" id="playground">
+      <div class="play__intro">
+        <h3 class="play__title">Play with it yourself</h3>
+        <p>Acme Corp is a made-up company with 13 Iceberg tables. Act as an engineer, an approver or an admin, and try the five challenges.</p>
+        <p class="play__honest">It runs entirely in your browser: the real IceAge interface on the IceAge engine compiled from Rust to WebAssembly. Nothing is sent to or saved on a server, and every tab gets its own copy, so what you do never affects anyone else.</p>
+        <a class="btn btn--ice" href="play/?scenario=acme">Open the playground</a>
+      </div>
+      <ol class="challenges">
+        <li><a href="play/?scenario=acme#/play/challenge/ltv"><b>Merge a reviewed pull request</b><span>Get a change approved and fast-forward it into main.</span></a></li>
+        <li><a href="play/?scenario=acme#/play/challenge/nulls"><b>A check blocks a bad merge</b><span>Nulls in the output fail the gate, and the merge is refused.</span></a></li>
+        <li><a href="play/?scenario=acme#/play/challenge/self-approve"><b>You can't approve your own pull request</b><span>Try it, and see the refusal land in the audit log.</span></a></li>
+        <li><a href="play/?scenario=acme#/play/challenge/rollback"><b>Revert a table, with a reason</b><span>Roll a table back and record why.</span></a></li>
+        <li><a href="play/?scenario=acme#/play/challenge/blast"><b>See what breaks downstream</b><span>Check the blast radius of a change before it merges.</span></a></li>
+      </ol>
+    </div>
+
+    <h3 class="tours__title">Or watch a guided tour</h3>
+    <ul class="tours">
+      <li class="tour">
+        <div class="tour__thumb">
+          <video controls preload="none" width="1280" height="720" poster="assets/video/ship-v2.jpg" aria-label="Video tour: Ship v2 without breaking the v1 dashboard">
+            <source src="assets/video/ship-v2.webm" type="video/webm">
+            <track kind="captions" srclang="en" label="English" src="assets/video/captions/ship-v2.vtt" default>
+          </video>
+        </div>
+        <div class="tour__body">
+          <h4>Ship v2 without breaking the v1 dashboard</h4>
+          <p>Merge a pull request while the v1 LTS view keeps its 3 columns.</p>
+          <a class="tour__link" href="demo/#/tour/ship-v2">Open the interactive tour<span class="visually-hidden">: Ship v2 without breaking the v1 dashboard</span></a>
+        </div>
+      </li>
+      <li class="tour">
+        <div class="tour__thumb">
+          <video controls preload="none" width="1280" height="720" poster="assets/video/blocked-hotfix.jpg" aria-label="Video tour: A bad hotfix gets blocked">
+            <source src="assets/video/blocked-hotfix.webm" type="video/webm">
+            <track kind="captions" srclang="en" label="English" src="assets/video/captions/blocked-hotfix.vtt" default>
+          </video>
+        </div>
+        <div class="tour__body">
+          <h4>A bad hotfix gets blocked</h4>
+          <p>Nulls show up in the sample rows, the gate fails, and the merge is refused.</p>
+          <a class="tour__link" href="demo/#/tour/blocked-hotfix">Open the interactive tour<span class="visually-hidden">: A bad hotfix gets blocked</span></a>
+        </div>
+      </li>
+      <li class="tour">
+        <div class="tour__thumb">
+          <video controls preload="none" width="1280" height="720" poster="assets/video/no-self-approval.jpg" aria-label="Video tour: You can't approve your own pull request">
+            <source src="assets/video/no-self-approval.webm" type="video/webm">
+            <track kind="captions" srclang="en" label="English" src="assets/video/captions/no-self-approval.vtt" default>
+          </video>
+        </div>
+        <div class="tour__body">
+          <h4>You can't approve your own pull request</h4>
+          <p>A 403 response, and the refusal recorded in the audit chain.</p>
+          <a class="tour__link" href="demo/#/tour/no-self-approval">Open the interactive tour<span class="visually-hidden">: You can't approve your own pull request</span></a>
+        </div>
+      </li>
+      <li class="tour">
+        <div class="tour__thumb">
+          <video controls preload="none" width="1280" height="720" poster="assets/video/revert.jpg" aria-label="Video tour: Roll back data and code in one commit">
+            <source src="assets/video/revert.webm" type="video/webm">
+            <track kind="captions" srclang="en" label="English" src="assets/video/captions/revert.vtt" default>
+          </video>
+        </div>
+        <div class="tour__body">
+          <h4>Roll back data and code in one commit</h4>
+          <p>The revert restores both, and its reason is recorded in the audit log.</p>
+          <a class="tour__link" href="demo/#/tour/revert">Open the interactive tour<span class="visually-hidden">: Roll back data and code in one commit</span></a>
+        </div>
+      </li>
+      <li class="tour">
+        <div class="tour__thumb">
+          <video controls preload="none" width="1280" height="720" poster="assets/video/branches.jpg" aria-label="Video tour: Every branch in flight">
+            <source src="assets/video/branches.webm" type="video/webm">
+            <track kind="captions" srclang="en" label="English" src="assets/video/captions/branches.vtt" default>
+          </video>
+        </div>
+        <div class="tour__body">
+          <h4>Every branch in flight</h4>
+          <p>See every branch and tag of a table, and the pull request status of each.</p>
+          <a class="tour__link" href="demo/#/tour/branches">Open the interactive tour<span class="visually-hidden">: Every branch in flight</span></a>
+        </div>
+      </li>
+      <li class="tour">
+        <div class="tour__thumb">
+          <video controls preload="none" width="1280" height="720" poster="assets/video/adopt.jpg" aria-label="Video tour: Adopt a table IceAge did not create">
+            <source src="assets/video/adopt.webm" type="video/webm">
+            <track kind="captions" srclang="en" label="English" src="assets/video/captions/adopt.vtt" default>
+          </video>
+        </div>
+        <div class="tour__body">
+          <h4>Adopt a table IceAge did not create</h4>
+          <p>A PyIceberg job writes a table, IceAge shows its history from the Iceberg metadata, then a pull request attaches the code.</p>
+          <a class="tour__link" href="demo/#/tour/adopt">Open the interactive tour<span class="visually-hidden">: Adopt a table IceAge did not create</span></a>
+        </div>
+      </li>
+    </ul>
+    <p class="demo__note">Recorded from a real IceAge v0.1.0 run. Every screen and response in the demo was captured from the running product; nothing is mocked up. To run it yourself: <code>docker compose -f docker-compose.quickstart.yml up</code>.</p>
+  </div>
+</section>
+
 <!-- ADOPTION -->
+<!-- INTEGRATIONS -->
+<section class="section section--rime integrations" id="integrations" aria-labelledby="int-title">
+  <div class="wrap">
+    <h2 id="int-title">Works with the tools you already run</h2>
+    <p class="section__lede">IceAge sits next to your engines, catalogs and pipelines. Here is what is tested today, what is built but not released, and what is still a plan.</p>
+    <dl class="int-legend">
+      <div><dt><span class="ipill ipill--works">Works today</span></dt><dd>In v0.1, tested by us on the versions listed.</dd></div>
+      <div><dt><span class="ipill ipill--branch">On a branch</span></dt><dd>Built and tested locally, not released yet.</dd></div>
+      <div><dt><span class="ipill ipill--planned">Planned</span></dt><dd>Not built yet.</dd></div>
+    </dl>
+    <div class="int-group">
+      <h3 class="int-group__title">Engines</h3>
+      <ul class="int-grid">
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">Py</span>
+          <h4 class="int-tile__name">PyIceberg</h4>
+          <p class="int-tile__line">Reads and writes IceAge tables.</p>
+          <p class="int-tile__note">Tested with PyIceberg 0.12.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">LS</span>
+          <h4 class="int-tile__name">LakeSail (Spark Connect)</h4>
+          <p class="int-tile__line">Runs IceAge&#x27;s SQL builds and quality gates.</p>
+          <p class="int-tile__note">Tested with Sail 0.8.0.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--branch">
+          <span class="int-tile__mono" aria-hidden="true">RP</span>
+          <h4 class="int-tile__name">Iceberg REST proxy</h4>
+          <p class="int-tile__line">Point Spark, Trino, Flink or PyIceberg at IceAge instead of your catalog. Observe (the default) records every write, enforce protects main, and redirect turns a write into a pull request.</p>
+          <p class="int-tile__note">Tested with PyIceberg and LakeSail. Spark JVM, Trino and Flink are documented but not tested here.</p>
+          <span class="ipill ipill--branch">On a branch</span>
+        </li>
+        <li class="int-tile int-tile--planned">
+          <span class="int-tile__mono" aria-hidden="true">Tr</span>
+          <h4 class="int-tile__name">Trino writes</h4>
+          <p class="int-tile__line">Through the proxy&#x27;s redirect mode, because Trino cannot write to branches.</p>
+          <span class="ipill ipill--planned">Planned</span>
+        </li>
+      </ul>
+    </div>
+    <div class="int-group">
+      <h3 class="int-group__title">Catalogs &amp; storage</h3>
+      <ul class="int-grid">
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">RE</span>
+          <h4 class="int-tile__name">Iceberg REST catalogs</h4>
+          <p class="int-tile__line">IceAge connects to any Iceberg REST catalog.</p>
+          <p class="int-tile__note">Tested with the Apache Iceberg REST fixture.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">R2</span>
+          <h4 class="int-tile__name">Cloudflare R2 + Basin Catalog</h4>
+          <p class="int-tile__line">Tested live: reads, pull requests, merge and revert.</p>
+          <p class="int-tile__note">Spark branch writes through Sail 0.8.0 failed on Basin, so they are not covered.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">S3</span>
+          <h4 class="int-tile__name">MinIO and S3-compatible storage</h4>
+          <p class="int-tile__line">Keep table data in MinIO or any S3-compatible object store.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--planned">
+          <span class="int-tile__mono" aria-hidden="true">Gl</span>
+          <h4 class="int-tile__name">AWS Glue and S3 Tables</h4>
+          <p class="int-tile__line">Needs AWS request signing first.</p>
+          <span class="ipill ipill--planned">Planned</span>
+        </li>
+      </ul>
+    </div>
+    <div class="int-group">
+      <h3 class="int-group__title">Pipelines &amp; orchestration</h3>
+      <ul class="int-grid">
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">Cn</span>
+          <h4 class="int-tile__name">Connectors</h4>
+          <p class="int-tile__line">Object storage, PostgreSQL, MySQL and HTTP APIs: load data in and trigger downstream jobs.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">dbt</span>
+          <h4 class="int-tile__name">dbt (dbt-iceage plugin)</h4>
+          <p class="int-tile__line">Compiles dbt models and tests into IceAge builds and gates.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--works">
+          <span class="int-tile__mono" aria-hidden="true">Pl</span>
+          <h4 class="int-tile__name">Plugins</h4>
+          <p class="int-tile__line">Extend IceAge over JSON-RPC, WebAssembly or HTTP.</p>
+          <span class="ipill ipill--works">Works today</span>
+        </li>
+        <li class="int-tile int-tile--branch">
+          <span class="int-tile__mono" aria-hidden="true">GH</span>
+          <h4 class="int-tile__name">Plugin installs from GitHub releases</h4>
+          <p class="int-tile__line">Install a plugin from its author&#x27;s GitHub release, pinned and checksum-verified, optionally signed.</p>
+          <span class="ipill ipill--branch">On a branch</span>
+        </li>
+        <li class="int-tile int-tile--planned">
+          <span class="int-tile__mono" aria-hidden="true">Af</span>
+          <h4 class="int-tile__name">Airflow and Dagster operators</h4>
+          <p class="int-tile__line">Run IceAge steps from your existing orchestrator.</p>
+          <span class="ipill ipill--planned">Planned</span>
+        </li>
+      </ul>
+    </div>
+    <div class="int-group">
+      <h3 class="int-group__title">Quality &amp; notifications</h3>
+      <p class="int-group__try">Try the idea in the playground: <a href="play/?scenario=acme#/play/challenge/nulls">a check blocks a bad merge</a> or <a href="play/?scenario=acme#/play/challenge/blast">see what breaks downstream</a>.</p>
+      <ul class="int-grid">
+        <li class="int-tile int-tile--branch">
+          <span class="int-tile__mono" aria-hidden="true">Wa</span>
+          <h4 class="int-tile__name">WebAssembly quality gate (example)</h4>
+          <p class="int-tile__line">Blocks a merge when revenue goes negative, sandboxed with no network access.</p>
+          <span class="ipill ipill--branch">On a branch</span>
+        </li>
+        <li class="int-tile int-tile--branch">
+          <span class="int-tile__mono" aria-hidden="true">Sl</span>
+          <h4 class="int-tile__name">Slack notifications</h4>
+          <p class="int-tile__line">Post IceAge events to Slack through the webhook plugin.</p>
+          <span class="ipill ipill--branch">On a branch</span>
+        </li>
+        <li class="int-tile int-tile--branch">
+          <span class="int-tile__mono" aria-hidden="true">OL</span>
+          <h4 class="int-tile__name">OpenLineage events</h4>
+          <p class="int-tile__line">Send lineage to Marquez, DataHub or any OpenLineage endpoint through the webhook plugin.</p>
+          <p class="int-tile__note">Tested against a mock endpoint only.</p>
+          <span class="ipill ipill--branch">On a branch</span>
+        </li>
+      </ul>
+    </div>
+    <div class="int-group">
+      <h3 class="int-group__title">Platforms</h3>
+      <ul class="int-grid">
+        <li class="int-tile int-tile--planned">
+          <span class="int-tile__mono" aria-hidden="true">Sf</span>
+          <h4 class="int-tile__name">Snowflake</h4>
+          <p class="int-tile__line">Enforce mode through an external REST catalog. Snowflake documents this; we have not tested it.</p>
+          <span class="ipill ipill--planned">Planned</span>
+        </li>
+        <li class="int-tile int-tile--planned">
+          <span class="int-tile__mono" aria-hidden="true">SE</span>
+          <h4 class="int-tile__name">Starburst Enterprise</h4>
+          <p class="int-tile__line">On the roadmap.</p>
+          <span class="ipill ipill--planned">Planned</span>
+        </li>
+        <li class="int-tile int-tile--planned">
+          <span class="int-tile__mono" aria-hidden="true">Db</span>
+          <h4 class="int-tile__name">Databricks</h4>
+          <p class="int-tile__line">Observe only: Databricks compute cannot be routed through IceAge.</p>
+          <span class="ipill ipill--planned">Planned</span>
+        </li>
+      </ul>
+    </div>
+    <p class="int-note">"Works today" means we tested it on the versions listed. Other engines that read Apache Iceberg should be able to read IceAge tables too, but we have not tested them all. <a href="https://github.com/javaids33/iceage/blob/main/docs/ADOPTING.md">How to adopt IceAge next to what you run</a></p>
+  </div>
+</section>
+
 <section class="section adopt" id="adopt" aria-labelledby="adopt-title">
   <div class="wrap">
     <h2 id="adopt-title">Start wherever you are</h2>

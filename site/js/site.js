@@ -59,6 +59,20 @@
     return ok;
   }
 
+  /* ---------- Light / dark theme (js/theme.js applied the saved one before paint) ---------- */
+  var themeBtn = document.querySelector(".theme-toggle");
+  if (themeBtn) {
+    var root = document.documentElement;
+    var syncTheme = function () { themeBtn.setAttribute("aria-pressed", String(root.getAttribute("data-theme") === "dark")); };
+    themeBtn.addEventListener("click", function () {
+      var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { window.localStorage.setItem("iceage-theme", next); } catch (e) { /* storage blocked: applies for this visit only */ }
+      syncTheme();
+    });
+    syncTheme();
+  }
+
   /* ---------- Hero snow ---------- */
   var hero = document.querySelector(".hero");
   var canvas = document.querySelector(".hero__snow");
@@ -149,6 +163,59 @@
     if (reduceMotion.addEventListener) reduceMotion.addEventListener("change", refresh);
     window.addEventListener("load", refresh);
     refresh();
+  }
+
+  /* ---------- Hero live mock: four scenes that cycle, pausable ---------- */
+  var mock = document.getElementById("mock");
+  if (mock) {
+    var mTabs = Array.prototype.slice.call(mock.querySelectorAll(".mock__tab"));
+    var panes = Array.prototype.slice.call(mock.querySelectorAll(".pane"));
+    var mPath = mock.querySelector(".mock__path");
+    var pauseBtn = mock.querySelector(".mock__pause");
+    var scene = 0, userPaused = false, onScreen = true;
+
+    var show = function (n) {
+      scene = n;
+      mTabs.forEach(function (t, i) {
+        t.classList.remove("is-active");
+        t.classList.toggle("is-done", i < n);
+        if (i === n) t.setAttribute("aria-current", "true"); else t.removeAttribute("aria-current");
+      });
+      panes.forEach(function (p) { p.classList.remove("is-active"); });
+      void mock.offsetWidth; // restart the CSS animations even when the same scene is shown again
+      mTabs[n].classList.add("is-active");
+      panes[n].classList.add("is-active");
+      if (mPath) mPath.textContent = mTabs[n].getAttribute("data-path");
+    };
+
+    var sync = function () {
+      mock.classList.toggle("is-paused", userPaused || !onScreen || document.hidden);
+    };
+
+    mTabs.forEach(function (t, i) {
+      t.addEventListener("click", function () { show(i); });
+      // the progress segment finishing is what moves to the next scene
+      t.querySelector(".mock__seg i").addEventListener("animationend", function () {
+        if (t.classList.contains("is-active") && !reduceMotion.matches) show((i + 1) % mTabs.length);
+      });
+    });
+
+    if (pauseBtn) {
+      pauseBtn.addEventListener("click", function () {
+        userPaused = !userPaused;
+        pauseBtn.setAttribute("aria-pressed", String(userPaused));
+        pauseBtn.setAttribute("aria-label", userPaused ? "Play animation" : "Pause animation");
+        sync();
+      });
+    }
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver(function (entries) {
+        onScreen = entries[0].isIntersecting;
+        sync();
+      }).observe(mock);
+    }
+    document.addEventListener("visibilitychange", sync);
+    sync();
   }
 
   /* ---------- Release walkthrough ---------- */
