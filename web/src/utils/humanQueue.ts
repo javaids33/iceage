@@ -9,6 +9,7 @@ import type {
 } from '../api/types';
 import type { NavTarget } from '../components/Header';
 import { formatRelative, shortSha } from './format';
+import { isChecksFailing, isOpenPr, isOutOfDate } from './prStatus';
 
 export type QueueSeverity = 'critical' | 'warning' | 'info';
 export type QueueKind =
@@ -66,13 +67,13 @@ export function buildHumanQueue(input: HumanQueueInput): HumanQueueItem[] {
   }
 
   const catPrs = prs.filter((p) => !p.catalog_id || p.catalog_id === catalogId);
-  for (const p of catPrs.filter((x) => x.status === 'BLOCKED')) {
+  for (const p of catPrs.filter(isChecksFailing)) {
     const v = p.diff_summary?.guardrail_verdict?.violations ?? [];
     q.push({
       key: `pr-blocked-${p.id}`,
       kind: 'pr_blocked',
       severity: 'critical',
-      title: `PR #${p.number} blocked — ${p.title}`,
+      title: `PR #${p.number} checks failing — ${p.title}`,
       detail: `${p.branch_name} → ${(p.targets ?? []).join(', ')}${v.length ? ` · ${v[0]}` : ''}. Fix and re-check, or close.`,
       target: { tab: 'prs', prId: p.id },
     });
@@ -104,18 +105,24 @@ export function buildHumanQueue(input: HumanQueueInput): HumanQueueItem[] {
     });
   }
 
-  for (const p of catPrs.filter((x) => x.status === 'READY')) {
+  for (const p of catPrs.filter(
+    (x) => x.status === 'READY' || x.status === 'AWAITING_REVIEW' || (isOpenPr(x) && isOutOfDate(x))
+  )) {
     const approvals = p.approvals?.length ?? 0;
     const own = me && p.author === me.subject;
+    const stale = isOutOfDate(p);
     q.push({
       key: `pr-ready-${p.id}`,
       kind: 'pr_ready',
       severity: 'warning',
-      title:
-        approvals === 0
-          ? `PR #${p.number} awaiting approval — ${p.title}`
+      title: stale
+        ? `PR #${p.number} is out of date with main — ${p.title}`
+        : p.status === 'AWAITING_REVIEW' || approvals === 0
+          ? `PR #${p.number} awaiting review — ${p.title}`
           : `PR #${p.number} approved, ready to merge — ${p.title}`,
-      detail: `${p.branch_name} by ${p.author}${own ? ' (you — needs a different approver)' : ''} · checks passed`,
+      detail: stale
+        ? `${p.branch_name} by ${p.author} · main has moved; update the branch and re-run checks`
+        : `${p.branch_name} by ${p.author}${own ? ' (you — needs a different approver)' : ''}`,
       target: { tab: 'prs', prId: p.id },
     });
   }

@@ -60,10 +60,41 @@ export function scoreColorClass(score: number): 'green' | 'yellow' | 'red' {
   return 'red';
 }
 
+/**
+ * Strip Rust `Debug` noise from server error text before it reaches a person:
+ * `Some(123)` -> `123`, `expected Some(x)` -> `expected x`, `None` -> `none`.
+ */
+export function humanizeError(msg: string): string {
+  if (!msg) return msg;
+  let out = msg;
+  // Unwrap Some(...) repeatedly so nested values like Some(Some(1)) also collapse.
+  for (let i = 0; i < 5; i += 1) {
+    const next = out.replace(/\bSome\(([^()]*)\)/g, '$1');
+    if (next === out) break;
+    out = next;
+  }
+  // Rust's None, but not the English word starting a phrase ("None of the ...").
+  out = out.replace(/\bNone\b(?! [a-z])/g, 'none');
+  return out;
+}
+
 export function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === 'string') return err;
+  if (err instanceof Error) return humanizeError(err.message);
+  if (typeof err === 'string') return humanizeError(err);
   return 'Unexpected error';
+}
+
+/** English plural of a noun: branch -> branches, policy -> policies, snapshot -> snapshots. */
+export function pluralWord(n: number, word: string): string {
+  if (n === 1) return word;
+  if (/(s|x|z|ch|sh)$/i.test(word)) return `${word}es`;
+  if (/[^aeiou]y$/i.test(word)) return `${word.slice(0, -1)}ies`;
+  return `${word}s`;
+}
+
+/** "1 branch", "2 branches", "0 snapshots". */
+export function plural(n: number, word: string): string {
+  return `${n} ${pluralWord(n, word)}`;
 }
 
 /** "3m ago", "in 2d", etc. */

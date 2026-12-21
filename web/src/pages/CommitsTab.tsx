@@ -3,6 +3,7 @@ import { GitCommitHorizontal, KeyRound, RotateCcw, ShieldAlert, ShieldCheck } fr
 import { api } from '../api/client';
 import type { CommitNode, TableDetailResponse, TreeNamespace } from '../api/types';
 import { CommitDagSvg } from '../components/CommitDagSvg';
+import { useConfirm } from '../components/ConfirmDialog';
 import { codeStatusBadge, errorMessage, formatTimestamp, shortSha } from '../utils/format';
 
 interface CommitsTabProps {
@@ -27,7 +28,7 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
   notify,
 }) => {
   const [selectedSnapId, setSelectedSnapId] = useState<string | number | null>(null);
-  const [holdOnRevert, setHoldOnRevert] = useState(true);
+  const [confirmEl, , confirmForm] = useConfirm();
   const [reverting, setReverting] = useState(false);
   const [trusting, setTrusting] = useState(false);
 
@@ -59,13 +60,64 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
     );
   }, [tableDetail, selectedSnapId]);
 
-  async function handleRevert(snapId: string | number) {
+  async function handleRevert(target: CommitNode) {
     if (!selectedFqn) return;
+    const snaps = tableDetail?.snapshots ?? [];
+    const current = snaps.find((s) => String(s.snapshot_id) === String(tableDetail?.current_snapshot_id));
+    const versionOf = (n?: CommitNode | null) =>
+      n?.manifest?.version || n?.summary?.['table-code.version'] || null;
+    const curVer = versionOf(current);
+    const tgtVer = versionOf(target);
+    const values = await confirmForm({
+      title: `Revert ${selectedFqn}?`,
+      danger: true,
+      confirmLabel: 'Revert',
+      message: (
+        <div className="stack-sm">
+          <div>
+            Moves <code className="inline-code">main</code> of{' '}
+            <code className="inline-code">{selectedFqn}</code> back to an earlier snapshot. Data and the
+            code that produced it are restored together; no snapshots are deleted.
+          </div>
+          <dl className="kv-grid">
+            <dt>current</dt>
+            <dd className="mono">
+              {shortSha(tableDetail?.current_snapshot_id, 14)}
+              {curVer ? ` · v${curVer}` : ''}
+            </dd>
+            <dt>revert to</dt>
+            <dd className="mono">
+              {shortSha(target.snapshot_id, 14)}
+              {tgtVer ? ` · v${tgtVer}` : ''}
+              <span className="text-muted"> · {formatTimestamp(target.timestamp_ms)}</span>
+            </dd>
+          </dl>
+        </div>
+      ),
+      fields: [
+        {
+          kind: 'checkbox',
+          name: 'hold',
+          label: 'Set hold',
+          help: 'Hold stops scheduled refreshes of this table until you release it.',
+          defaultValue: false,
+        },
+        {
+          kind: 'text',
+          name: 'reason',
+          label: 'Reason (optional, recorded in the audit log)',
+          placeholder: 'e.g. bad nulls in revenue from v2.0.0',
+        },
+      ],
+    });
+    if (!values) return;
+    const reason = String(values.reason ?? '').trim();
     setReverting(true);
     try {
       const res = await api.revertTable(catalogId, selectedFqn, {
-        snapshot_id: snapId,
-        hold: holdOnRevert,
+        snapshot_id: target.snapshot_id,
+        hold: Boolean(values.hold),
+        ...(reason ? { reason } : {}),
       });
       notify(
         'ok',
@@ -105,6 +157,7 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
 
   return (
     <div className="stack-md">
+      {confirmEl}
       <div className="panel">
         <div className="panel-header">
           <div className="flex-row">
@@ -148,14 +201,6 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
           <div className="panel">
             <div className="panel-header">
               <span>Snapshots ({tableDetail?.snapshots.length ?? 0})</span>
-              <label className="flex-row text-sm" style={{ fontWeight: 400, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={holdOnRevert}
-                  onChange={(e) => setHoldOnRevert(e.target.checked)}
-                />
-                Set hold on revert
-              </label>
             </div>
             <div className="data-table-wrap">
               <table className="data-table">
@@ -218,7 +263,7 @@ export const CommitsTab: React.FC<CommitsTabProps> = ({
                                 className="btn btn-sm"
                                 data-testid={`revert-btn-${s.snapshot_id}`}
                                 disabled={reverting}
-                                onClick={() => void handleRevert(s.snapshot_id)}
+                                onClick={() => void handleRevert(s)}
                                 title="1-commit rollback restoring data and Puffin code"
                               >
                                 <RotateCcw size={12} /> Revert

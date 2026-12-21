@@ -14,6 +14,8 @@ import type {
 import { useConfirm } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { formatRelative, formatTimestamp, shortSha } from '../utils/format';
+import { auditResource } from '../utils/audit';
+import { useRefreshKey } from '../components/RefreshContext';
 
 interface AccessAuditPanelProps {
   onIdentityChanged: () => Promise<void>;
@@ -54,15 +56,17 @@ function useAsync<T>(fn: () => Promise<T>, deps: React.DependencyList) {
 
 export const AccessAuditPanel: React.FC<AccessAuditPanelProps> = ({ onIdentityChanged, notify }) => {
   const [nonce, setNonce] = useState(0);
+  // App bumps refreshKey on tab switch, window focus and after mutations.
+  const refreshKey = useRefreshKey();
   const me = useAsync<AuthMe>(() => api.authMe(), [nonce]);
   const cfg = useAsync<AuthConfig>(() => api.authConfig(), [nonce]);
-  const bindings = useAsync<RoleBinding[]>(() => api.listRoleBindings(), [nonce]);
-  const tokens = useAsync<ApiToken[]>(() => api.listTokens(), [nonce]);
-  const verify = useAsync<AuditChainVerification>(() => api.verifyAuditChain(), [nonce]);
+  const bindings = useAsync<RoleBinding[]>(() => api.listRoleBindings(), [nonce, refreshKey]);
+  const tokens = useAsync<ApiToken[]>(() => api.listTokens(), [nonce, refreshKey]);
+  const verify = useAsync<AuditChainVerification>(() => api.verifyAuditChain(), [nonce, refreshKey]);
 
   const [auditFilter, setAuditFilter] = useState({ actor: '', action: '', resource_type: '', limit: 100 });
   const [appliedFilter, setAppliedFilter] = useState(auditFilter);
-  const audit = useAsync<AuditEvent[]>(() => api.listAuditEvents(appliedFilter), [appliedFilter, nonce]);
+  const audit = useAsync<AuditEvent[]>(() => api.listAuditEvents(appliedFilter), [appliedFilter, nonce, refreshKey]);
   const [expandedEvent, setExpandedEvent] = useState<string | null>(null);
 
   const initial = getSessionIdentity();
@@ -641,9 +645,11 @@ export const AccessAuditPanel: React.FC<AccessAuditPanelProps> = ({ onIdentityCh
                           </div>
                         </td>
                         <td className="mono text-sm">{ev.action}</td>
-                        <td className="text-sm">
-                          {ev.resource_type}
-                          {ev.resource_id && <div className="mono text-muted">{shortSha(ev.resource_id, 28)}</div>}
+                        <td className="text-sm" title={ev.resource_id ?? undefined}>
+                          {auditResource(ev).primary}
+                          {auditResource(ev).secondary && (
+                            <div className="mono text-muted">{auditResource(ev).secondary}</div>
+                          )}
                         </td>
                         <td>
                           <span className={`pill ${ev.outcome === 'SUCCESS' ? 'pill-green' : 'pill-red'}`}>

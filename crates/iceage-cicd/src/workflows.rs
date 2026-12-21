@@ -129,6 +129,13 @@ pub struct WorkflowBundleContext<'a> {
     pub base_snapshots: BTreeMap<String, Option<i64>>,
     pub base_rows: BTreeMap<String, i64>,
     pub polyglot: PolyglotConfig,
+    /// PR author, so approvals by the author do not count as independent.
+    pub author: Option<String>,
+    /// Per target: compare the branch against this snapshot instead of `main` (a control
+    /// rebuilt from main's code on the candidate's pinned inputs).
+    pub diff_against: BTreeMap<String, i64>,
+    /// Per target: checks this change weakens compared with main's code.
+    pub weakened_checks: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -476,6 +483,7 @@ impl WorkflowEngine {
                     polyglot: ctx.polyglot.clone(),
                     fuel: None,
                     fail_on_gate: false,
+                    pins_override: None,
                 };
                 let res =
                     execute_bundle_on_branch(&exec_ctx, ctx.payload, ctx.signed_props, None, &opts)
@@ -555,10 +563,25 @@ impl WorkflowEngine {
                     let sdiff = compute_schema_diff(base_schema, branch_schema);
                     artifacts.schema_diffs.insert(target.clone(), sdiff);
 
-                    let rdiff = if base_snap.is_some() {
-                        bridge.diff_branch(target, &ctx.branch, 20).await?
-                    } else {
-                        DiffPreview::default()
+                    let rdiff = match (ctx.diff_against.get(target), base_snap) {
+                        (Some(control), _) => {
+                            let head = loaded
+                                .metadata
+                                .refs
+                                .get(&ctx.branch)
+                                .map(|r| r.snapshot_id)
+                                .ok_or_else(|| {
+                                    IceAgeError::NotFound(format!(
+                                        "branch {:?} on {target}",
+                                        ctx.branch
+                                    ))
+                                })?;
+                            bridge
+                                .diff_snapshots(target, head, Some(*control), 20)
+                                .await?
+                        }
+                        (None, Some(_)) => bridge.diff_branch(target, &ctx.branch, 20).await?,
+                        (None, None) => DiffPreview::default(),
                     };
                     total_sym_diff += rdiff.symmetric_diff_count;
                     artifacts.row_diffs.insert(target.clone(), rdiff);
@@ -597,6 +620,7 @@ impl WorkflowEngine {
                         schema_diff: sdiff,
                         base_rows: base_r,
                         head_rows: head_r,
+                        weakened_checks: ctx.weakened_checks.get(t).cloned().unwrap_or_default(),
                     });
                     if let Some(lin) = ctx.lineage {
                         artifacts
@@ -636,7 +660,7 @@ impl WorkflowEngine {
                         now: Utc::now(),
                         approvals: ctx.approvals.clone(),
                         schema_change_approved: !ctx.approvals.is_empty(),
-                        author: None,
+                        author: ctx.author.clone(),
                     },
                 )?;
 
@@ -867,6 +891,9 @@ with open(os.path.join(os.environ["IN_DIR"], "e.jsonl")) as f:
             base_snapshots: BTreeMap::from([("mart.out".into(), Some(base_snap))]),
             base_rows: BTreeMap::from([("mart.out".into(), 3)]),
             polyglot: PolyglotConfig::from_env(true),
+            author: None,
+            diff_against: BTreeMap::new(),
+            weakened_checks: BTreeMap::new(),
         };
 
         let (run_res, _artifacts) = wf_engine
@@ -980,6 +1007,9 @@ with open(os.path.join(os.environ["IN_DIR"], "e.jsonl")) as f:
             base_snapshots: BTreeMap::from([("mart.out".into(), Some(base_snap))]),
             base_rows: BTreeMap::from([("mart.out".into(), 2)]),
             polyglot: PolyglotConfig::from_env(true),
+            author: None,
+            diff_against: BTreeMap::new(),
+            weakened_checks: BTreeMap::new(),
         };
 
         let (runs, artifacts) = wf_engine

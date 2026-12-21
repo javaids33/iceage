@@ -868,6 +868,12 @@ impl StateDb {
                 observed_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS kv_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS channel_backports (
                 id TEXT PRIMARY KEY,
                 source_channel_id TEXT NOT NULL,
@@ -1401,9 +1407,13 @@ jobs:
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
              ON CONFLICT(id) DO UPDATE SET
                 title=excluded.title, description=excluded.description, status=excluded.status,
-                head_snapshots_json=excluded.head_snapshots_json, diff_summary_json=excluded.diff_summary_json,
+                branch_name=excluded.branch_name, targets_json=excluded.targets_json,
+                base_snapshots_json=excluded.base_snapshots_json,
+                head_snapshots_json=excluded.head_snapshots_json, bundle_sha256=excluded.bundle_sha256,
+                diff_summary_json=excluded.diff_summary_json,
                 blast_radius_json=excluded.blast_radius_json, approvals_json=excluded.approvals_json,
-                updated_at=excluded.updated_at, merged_at=excluded.merged_at",
+                expires_at=excluded.expires_at, updated_at=excluded.updated_at,
+                merged_at=excluded.merged_at",
             params![
                 pr.id, pr.number, pr.title, pr.description, pr.catalog_id, pr.author, pr.status,
                 pr.branch_name, pr.targets_json.to_string(), pr.base_snapshots_json.to_string(),
@@ -2817,12 +2827,89 @@ jobs:
         Ok(())
     }
 
+    /// Delete a channel together with its consumers, read events and backport history.
     pub fn delete_release_channel(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        for sql in [
+            "DELETE FROM release_channel_consumers WHERE channel_id = ?1",
+            "DELETE FROM channel_read_events WHERE channel_id = ?1",
+            "DELETE FROM channel_backports WHERE target_channel_id = ?1 OR source_channel_id = ?1",
+        ] {
+            conn.execute(sql, params![id]).map_err(map_sql)?;
+        }
         let n = conn
             .execute("DELETE FROM release_channels WHERE id = ?1", params![id])
             .map_err(map_sql)?;
         Ok(n > 0)
+    }
+
+    /// Delete a channel consumer (and its read events).
+    pub fn delete_channel_consumer(&self, channel_id: &str, consumer_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM channel_read_events WHERE channel_id = ?1 AND consumer_id = ?2",
+            params![channel_id, consumer_id],
+        )
+        .map_err(map_sql)?;
+        let n = conn
+            .execute(
+                "DELETE FROM release_channel_consumers WHERE channel_id = ?1 AND id = ?2",
+                params![channel_id, consumer_id],
+            )
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    /// Delete a pull request record with its workflow runs and steps.
+    pub fn delete_pull_request(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM workflow_steps WHERE run_id IN (SELECT id FROM workflow_runs WHERE pr_id = ?1)",
+            params![id],
+        )
+        .map_err(map_sql)?;
+        conn.execute("DELETE FROM workflow_runs WHERE pr_id = ?1", params![id])
+            .map_err(map_sql)?;
+        let n = conn
+            .execute("DELETE FROM pull_requests WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    // ---- Small key/value state (scheduler bookkeeping) ----
+    pub fn get_kv(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn put_kv(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv_state (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![key, value.to_string(), Utc::now().to_rfc3339()],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn delete_kv_prefix(&self, prefix: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "DELETE FROM kv_state WHERE substr(key, 1, length(?1)) = ?1",
+                params![prefix],
+            )
+            .map_err(map_sql)?;
+        Ok(n)
     }
 
     pub fn list_channel_consumers(

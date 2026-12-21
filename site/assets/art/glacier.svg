@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+  <!-- a pale low-poly ice field; sits behind the frosted cards so the glass has something to refract -->
+  <g stroke="#ffffff" stroke-opacity=".7" stroke-width="1">
+    <polygon points="0,0 360,0 220,240" fill="#e3f2fb"/>
+    <polygon points="360,0 220,240 520,300" fill="#d6ecf8"/>
+    <polygon points="360,0 760,0 520,300" fill="#e8f5fc"/>
+    <polygon points="760,0 520,300 880,260" fill="#cfe7f6"/>
+    <polygon points="760,0 1120,0 880,260" fill="#e1f1fa"/>
+    <polygon points="1120,0 880,260 1240,320" fill="#d3eaf7"/>
+    <polygon points="1120,0 1440,0 1240,320" fill="#e6f4fb"/>
+    <polygon points="1440,0 1240,320 1440,420" fill="#cbe5f5"/>
+    <polygon points="0,0 220,240 0,380" fill="#d9eef9"/>
+    <polygon points="0,380 220,240 300,560" fill="#e5f3fb"/>
+    <polygon points="220,240 520,300 300,560" fill="#cde6f6"/>
+    <polygon points="520,300 300,560 640,620" fill="#e2f1fa"/>
+    <polygon points="520,300 880,260 640,620" fill="#d4eaf7"/>
+    <polygon points="880,260 640,620 1000,600" fill="#e7f4fb"/>
+    <polygon points="880,260 1240,320 1000,600" fill="#cfe7f6"/>
+    <polygon points="1240,320 1000,600 1440,700" fill="#e0f0fa"/>
+    <polygon points="1240,320 1440,420 1440,700" fill="#d7ecf8"/>
+    <polygon points="0,380 300,560 0,820" fill="#d2e9f7"/>
+    <polygon points="300,560 0,820 0,900 340,900" fill="#e4f2fb"/>
+    <polygon points="300,560 640,620 340,900" fill="#d8edf8"/>
+    <polygon points="640,620 340,900 760,900" fill="#e9f5fc"/>
+    <polygon points="640,620 1000,600 760,900" fill="#d0e8f6"/>
+    <polygon points="1000,600 760,900 1160,900" fill="#e3f2fb"/>
+    <polygon points="1000,600 1440,700 1160,900" fill="#d5ebf8"/>
+    <polygon points="1440,700 1160,900 1440,900" fill="#e8f5fc"/>
+  </g>
+</svg>

@@ -1,0 +1,11 @@
+# Keep the Docker build context small: the image builds the UI and the binary itself.
+target/
+web/node_modules/
+web/dist/
+site/
+.git/
+.iceage/
+docs/
+**/*.mp4
+**/*.gif
+**/__pycache__/

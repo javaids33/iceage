@@ -185,6 +185,16 @@ pub enum PrCommands {
         /// PR ID or number
         id: String,
     },
+    /// Rebuild the PR branch on top of current main (use when main moved after the PR was built)
+    UpdateBranch {
+        /// PR ID or number
+        id: String,
+    },
+    /// Rebuild the PR branch on current main and re-run its checks
+    Recheck {
+        /// PR ID or number
+        id: String,
+    },
     /// Close or reject a PR and drop its ephemeral branch
     Close {
         /// PR ID or number

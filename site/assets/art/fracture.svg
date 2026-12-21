@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 320" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <!-- hairline fractures, like cracks spreading through lake ice -->
+  <g stroke="#a9d3ec" stroke-width="1.2">
+    <polyline points="560,22 470,40 402,92 330,104 262,160 190,176"/>
+    <polyline points="402,92 384,150 410,212 392,268"/>
+    <polyline points="470,40 452,0"/>
+    <polyline points="330,104 300,60 236,44"/>
+    <polyline points="262,160 248,214 196,246"/>
+    <polyline points="560,170 506,188 474,236 410,212"/>
+    <polyline points="506,188 520,252 488,320"/>
+  </g>
+  <g stroke="#c9e5f5" stroke-width="0.8">
+    <polyline points="384,150 340,166 318,214"/>
+    <polyline points="474,236 452,286"/>
+    <polyline points="236,44 196,70 150,62"/>
+    <polyline points="190,176 132,170 96,200"/>
+    <polyline points="560,96 520,112 506,188"/>
+  </g>
+</svg>

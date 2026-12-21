@@ -21,7 +21,7 @@ flowchart TD
     storage --> core["iceage-core (Puffin v1, USTAR Bundles, Ed25519 Keyring, Security)"]
 
     storage --> s3["Object Storage (S3 / ADLS Gen2 / GCS / MinIO)"]
-    storage --> rest["Iceberg REST Catalogs (site-a / site-b / Polaris / Unity / S3 Tables)"]
+    storage --> rest["Iceberg REST Catalogs (tested: apache/iceberg-rest-fixture site-a / site-b)"]
     exec --> sail["LakeSail Spark Connect (gRPC :50051)"]
     exec --> wasi["Wasmtime WASI Sandbox (no network, fuel + memory caps)"]
     exec --> docker["Container Polyglot Runner (Python / Node / Bash)"]
@@ -35,7 +35,7 @@ flowchart TD
 | `iceage-core` | Puffin v1 reader/writer (`PFA1`, `64 MiB` zstd bomb cap, `1024` blob cap), deterministic USTAR tar bundler, `manifest.json` schema, Ed25519 keyring lifecycle (`ACTIVE`, `HISTORICAL_VERIFY_ONLY`, `REVOKED`), cron/EventBridge parser, SQL/path injection guards, `PluginExecutor` trait. |
 | `iceage-storage` | Longest-prefix `object_store` router (`s3://`, `abfss://`, `az://`, `gs://`, `file://`), Iceberg REST catalog & view client, Avro/Parquet snapshot & manifest reader, Git-style snapshot DAG reconstruction, cross-bucket lineage graph, control-plane state persistence. |
 | `iceage-exec` | LakeSail Spark Connect gRPC client + direct Iceberg REST / Arrow-Parquet fallback (for non-Sail catalogs such as `site-b`), Wasmtime WASI executor, container-isolated & `dev_fallback` polyglot runners, Git repository sync/diff/`--from-git` packager. |
-| `iceage-cicd` | Declarative YAML workflow engine, branch-protection guardrails, lifecycle hooks (`pre-build`, `pre-merge`, `post-merge`, `pre-rollback`, `post-rollback`), alert inbox + HMAC-SHA256 webhooks, single/multi-table Data PRs, A/B trials, 1-commit rollback, `v1`/`v2` migrations. |
+| `iceage-cicd` | Declarative YAML workflow engine, branch-protection guardrails, lifecycle hooks (`pre-build`, `pre-merge`, `post-merge`, `pre-rollback`, `post-rollback`), alert inbox + HMAC-SHA256 webhooks, single/multi-table data PRs (with control rebuilds for fair row diffs), candidate PRs (one per variant, compared by a reviewer), scheduler, LTS release channels, 1-commit rollback, `v1`/`v2` migrations. |
 | `iceage-ops` | Built-in ingestion connectors (`object_store`, PostgreSQL, MySQL, HTTP API) with downstream DAG triggering, 0–100 Asset Health scorer (freshness, quality, contract, maintenance), plugin discovery & execution (`cli_jsonrpc`, `wasi`, `http`). |
 | `iceage-server` | Axum HTTP API (`:18095`), `rust-embed` SPA fallback, `/api/healthz` readiness probe, background scheduler/health loop. |
 | `iceage-cli` | Ergonomic operator CLI (`--catalog`, `--json`, `--state-db`, `--api-url`) targeting either a local state store or a remote `iceage serve` daemon. |
@@ -48,13 +48,13 @@ Every IceAge table release bundles its transformation code (`sql`, `wasm`, or `e
 
 ### Critical Interoperability Invariant
 
-- **PyIceberg `0.12` compatibility:** IceAge intentionally does **not** list the `rustlake-table-code-v1` blob entry inside `statistics[].blob-metadata` in Iceberg `metadata.json`; the Puffin file itself carries the signed blob and IceAge cross-checks snapshot summary properties (`table-code.sha256`, `table-code.version`, `table-code.signer`) against the Puffin payload before unpacking. Listing custom blob types in `metadata.json` breaks stock PyIceberg `0.12` table loading (fixed upstream in merged `apache/iceberg-python#4936`; complementary Iceberg Java and LakeSail PRs remain open).
+- **PyIceberg `0.12` compatibility:** IceAge intentionally does **not** list the `rustlake-table-code-v1` blob entry inside `statistics[].blob-metadata` in Iceberg `metadata.json`; the Puffin file itself carries the signed blob and IceAge cross-checks snapshot summary properties (`table-code.sha256`, `table-code.version`, `table-code.signer`) against the Puffin payload before unpacking. Listing custom blob types in `metadata.json` breaks stock PyIceberg `0.12` table loading (fixed upstream in merged `apache/iceberg-python#4936`; `lakehq/sail#3374` is merged and `apache/iceberg#19609` is in review).
 - **Catalog / namespace naming:** When running with LakeSail (`SAIL_CATALOG__DEFAULT_CATALOG=lake`), never create a namespace literally named `lake`, which causes Sail `0.8.0` to report an empty namespace.
 - **Sail execution telemetry:** LakeSail populates `system.execution` job/stage/task tables only when launched with `SAIL_MODE=local-cluster`.
 
 ---
 
-## 3. Multi-Branch Git Model, Release Channels & Consumer Capture
+## 3. Multi-Branch Git Model and Release Channels
 
 IceAge maps Git collaboration semantics directly onto Apache Iceberg snapshot references (`branches` and `tags`), avoiding full table copies while isolating schema and logic changes until verified.
 
@@ -63,17 +63,52 @@ flowchart LR
     s0["s0: Initial Signed Baseline"] --> s1["s1: Production Snapshot"]
     s1 --> main["main (v2-current)"]
     s1 --> lts["lts_v1 (v1-lts)"]
-    s1 --> feat["feat_v2_enrichment (canary)"]
-    s1 --> hotfix["hotfix_bad_nulls (blocked)"]
+    s1 --> feat["feat_v2_enrichment (PR branch)"]
+    s1 --> hotfix["hotfix_bad_nulls (checks failing)"]
 
     lts --> lts2["s2_lts: v1 Patch Release"]
     feat --> feat2["s3_feat: v2 Enriched Schema (PR Open)"]
     hotfix --> bad2["s4_bad: Null Regression (Gate Rejected)"]
 ```
 
-### Release Channels & Consumer Capture
+### How a change moves (v0.1.0, measured on the quickstart stack)
 
-- **Release Channels (`v1-lts`, `v2-current`, `canary`)** bind human-readable stability tiers to Iceberg branch/tag references and compatibility views.
+- **Schema per snapshot.** Iceberg has one current schema per table, and every snapshot records
+  the schema it was written with. When IceAge writes a PR branch with new columns, it adds the
+  schema, writes the branch, then sets the table's current schema back to `main`'s snapshot schema.
+  Merging (fast-forward) and reverting set the current schema to the target snapshot's schema in
+  the same commit. Schema diffs compare snapshot schemas, so a hotfix PR built while a wider feature
+  branch exists shows no schema change.
+- **Fair row diffs.** Each build writes the input snapshot ids it read (`table-code.inputs`) into
+  the snapshot summary. When a PR's inputs differ from the ones `main` was built from, IceAge re-runs
+  `main`'s code on the PR's input snapshots into a temporary `ctl_*` branch, diffs the PR branch
+  against that control, then drops it. The PR records which mode was used (`main_snapshot`,
+  `control_rebuild`, `new_table`). A PR that adds a column counts every row where that column is
+  non-null as changed.
+- **Out of date.** A PR records the `main` snapshot it was built on. If `main` moves, the PR shows
+  *Out of date* and merge is refused with the two snapshot ids. *Update branch* (API, CLI, UI, and
+  every *Recheck*) rebuilds the branch on the new `main` and keeps approvals.
+- **Weakened checks.** Removing or loosening a quality gate, an `after` rule or a schema contract
+  is a guardrail violation until someone other than the author approves.
+- **Scheduled runs that change nothing commit nothing.** If a scheduled build reproduces `main`
+  (same columns, zero-row `EXCEPT ALL` diff), its branch is dropped and the check is recorded, so
+  open PRs stay mergeable.
+- **Tags are immutable.** Re-tagging the same snapshot is a no-op; moving a tag is refused.
+
+### Release Channels
+
+- **Release Channels** bind a tier (`CURRENT`, `LTS`, `CANARY`, `RETIRED`) to an Iceberg ref or a
+  compatibility view. `CANARY` is a label you set by hand; IceAge does not split traffic between
+  versions.
+- **LTS backports.** A `compat_view` LTS channel is a view over the latest data limited to the v1
+  columns ("Refresh LTS view"). An `iceberg_branch` LTS channel gets a new snapshot on its ref holding
+  the source rows projected to the v1 columns; the ref never moves onto a v2 snapshot. Note that
+  engines reading a branch *by name* use the table's current schema, so v2 columns appear as NULL;
+  reading the LTS snapshot by id, or using a `compat_view` channel, gives exactly the v1 columns.
+- **Readers are registered, not discovered.** A channel's consumers are added by hand, by heartbeat,
+  or by a query that names itself with `X-IceAge-Consumer`. Ad-hoc queries in the SQL preview are
+  not recorded. Sunset policies warn or refuse new registrations; they do not block reads at the
+  query engine.
 - **Dual-Version Migrations (`iceage-cicd::migrations`)** maintain a `v1` compatibility view or dual-write table alongside `v2` while recording `v1_reads_estimate` and a `sunset_at` deadline.
 - **Blast-Radius Lineage (`iceage-storage::lineage`)** resolves manifest `inputs` and downstream views across catalogs and buckets so reviewers see every affected consumer before approving a schema change.
 
@@ -109,13 +144,17 @@ For regulated enterprises where signing keys must never touch container disks, I
 
 Enterprise deployments layer least-privilege RBAC over the Axum REST API and CLI (`--api-url`):
 - **`viewer`**: Read-only access to catalogs, commit DAGs, diffs, lineage, asset health, and alerts.
-- **`developer`**: Open Data PRs, run A/B branches, trigger non-production workflow runs, export redacted GitOps snapshots.
-- **`maintainer`**: Approve/merge Data PRs, advance/retire migrations, revert tables, toggle holds, manage release channels.
+- **`engineer`**: Open, update and close data PRs, run workflows, create release channels, export redacted GitOps snapshots.
+- **`approver`**: Approve/merge data PRs, revert tables, toggle holds, advance/retire migrations and channels.
 - **`admin`**: Mutate guardrails, lifecycle hooks, Ed25519 keyring trust/revocation, storage routes, RBAC bindings, and GitOps imports.
+
+Identity comes from API tokens (`iceage_pat_…`) or, in the default `dev_header` mode, from
+`X-IceAge-Actor`/`X-IceAge-Role` headers that anyone can set. There is no SSO/OIDC integration in
+v0.1.0; use `ICEAGE_AUTH_MODE=enforced` with tokens for anything shared.
 
 Sensitive credential values are masked (`***`) in API responses and redacted from logs and webhook payloads. Outbound alert webhooks are authenticated with `X-IceAge-Signature-256` (HMAC-SHA256).
 
-### 5.4 Zero-Trust Execution Sandboxes
+### 5.4 Execution Sandboxes
 
 | Transform Kind | Isolation Mechanism | Network | Env Vars | Resource Limits |
 | --- | --- | --- | --- | --- |
@@ -124,10 +163,12 @@ Sensitive credential values are masked (`***`) in API responses and redacted fro
 | **`exec` (container mode)** | `docker run --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges` | **None** | **Cleared** | `512 MiB` RAM, `64` PIDs, `30s` timeout |
 | **`exec` (`dev_fallback`)** | Host subprocess with cleared host environment (explicitly flagged in logs & UI when Docker socket is unavailable) | Host | **Cleared** | `30s` timeout |
 
-### 5.5 Atomic Post-Merge Safety
+### 5.5 Post-Merge Rollback
 
 When a `critical: true` `post-merge` hook or manifest `after` assertion fails after merging a single- or multi-table Data PR:
-1. IceAge automatically rolls back **every** target table in the PR to its recorded pre-merge snapshot.
+1. IceAge rolls back every target table in the PR to its recorded pre-merge snapshot. Each table is
+   its own Iceberg commit, so a multi-table merge or rollback is not atomic: a reader can see one
+   table rolled back before another.
 2. IceAge sets `table-code.hold=true` on the affected table(s) so scheduled cron runs cannot overwrite the rollback.
 3. IceAge records a critical alert in the inbox and delivers HMAC-signed webhook notifications.
 
@@ -156,7 +197,7 @@ In keeping with strict engineering honesty, the table below separates what is **
 | **MinIO S3 (`cgr.dev/chainguard/minio:latest`) + Dual Iceberg REST (`1.10.1`)** | **Proven** | Tested end-to-end across `site-a` (`s3://warehouse/`) and `site-b` (`s3://othersite/`), including standalone `docker-compose.quickstart.yml`. |
 | **LakeSail `0.8.0` (`local-cluster`) + Direct Arrow/Parquet Parity** | **Proven** | Verified SQL builds, `EXCEPT ALL` diffs on `site-a`, and direct REST/Arrow parity without Sail on `site-b`. |
 | **Signed Puffin Bundles, Ed25519 Keyring, WASI Sandbox & Polyglot Runners** | **Proven** | Verified by `cargo test --workspace`, PyIceberg `0.12` interop invariants, and `dbt-iceage` JSON-RPC test suite. |
-| **Data PRs, Guardrails, Lifecycle Hooks, Atomic Auto-Rollback + Hold, Alerts** | **Proven** | Verified in unit/integration tests and live narrated walkthrough (`docs/demo/iceage-walkthrough.mp4`). |
+| **Data PRs, Guardrails, Lifecycle Hooks, Post-Merge Rollback + Hold, Alerts** | **Proven** | Verified in unit/integration tests and live narrated walkthrough (`docs/demo/iceage-walkthrough.mp4`). |
 | **PostgreSQL Control Plane (`--profile ha`) & Leader Leases** | **Not yet: Postgres is probed, state stays in SQLite** | `ICEAGE_DATABASE_URL` is parsed and a connection probe runs, and `--profile ha` starts `postgres:16-alpine`. All control-plane state, including `scheduler_leases`, is still stored in the local SQLite file, so multiple replicas cannot share it yet. The next step is a Postgres implementation of `StateDb`. |
 | **AWS S3 / AWS S3 Tables (IAM STS `AssumeRole`, IRSA, KMS)** | **Configured — Awaiting Cloud Soak Test** | `object_store` AWS backend & config templates exist in `iceage.example.yaml`; **not yet soak-tested on live AWS S3 Tables**. See platform constraints below. |
 | **Azure ADLS Gen2 / Blob (Managed Identity, Key Vault)** | **Configured — Awaiting Cloud Soak Test** | `object_store` Azure backend & `abfss://` route templates exist in `iceage.example.yaml`; **not yet soak-tested on live Azure**. |

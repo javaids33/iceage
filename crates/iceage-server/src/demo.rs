@@ -45,7 +45,9 @@ pub struct SeedMultibranchResponse {
     pub gitops_repo: serde_json::Value,
 }
 
-/// Idempotently seed the realistic multi-branch + LTS Release Channels + GitOps demo scenario:
+/// Seed the multi-branch + LTS release channels + GitOps demo from a clean slate. Each run first
+/// removes the previous demo's PRs, channels, view and tables (`reset_demo_state`), so running it
+/// twice gives the same result: the same PR statuses, PR #1 mergeable, and tags never moved.
 /// - `iceage-release-bot` ACTIVE Ed25519 key
 /// - `raw.orders` seed table (created if missing)
 /// - `mart.orders_revenue` v1.0.0 (`day, orders, revenue`, `cron(*/10 * * * ? *)`) on `main`
@@ -53,10 +55,40 @@ pub struct SeedMultibranchResponse {
 /// - Compat view `mart.orders_revenue_v1_lts` + `v1-lts` (LTS, sunset `2027-06-01T00:00:00Z`) and
 ///   `v2-current` (CURRENT, `main`) release channels
 /// - 3 BI/dbt consumers on `v1-lts` (`looker:cfo_daily_revenue`, `tableau:regional_ops`, `dbt:finance_close_mart`)
-/// - Active A/B feature branch `feat_v2_enrichment` (signed v2.0.0 adding `avg_order_value`) as a live `READY` PR
-/// - Quarantined broken hotfix branch `hotfix_bad_nulls` (fails `not_null(revenue)` gate) as a live `BLOCKED` PR
+/// - Feature branch `feat_v2_enrichment` (signed v2.0.0 adding `avg_order_value`) as an open PR
+///   that needs a review from someone other than its author
+/// - Broken hotfix branch `hotfix_bad_nulls` (fails the `not_null(revenue)` gate) as an open PR
+///   with failing checks
 /// - Local GitOps repo `.iceage/gitops-demo-repo` initialized and registered in `git_repos`
 /// - Guardrail `table:mart.orders_revenue` with `require_independent_approver` on
+/// Row diff for a PR seeded without LakeSail, computed with the same `diff_snapshots` code path
+/// that real PRs use (Arrow diff when there is no Sail), so the demo shows real counts and samples.
+async fn seeded_row_diff(
+    catalog_id: &str,
+    rest: &iceage_storage::iceberg::IcebergRestClient,
+    router: &iceage_storage::routes::StorageRouter,
+    head_snap: i64,
+    base_snap: i64,
+) -> serde_json::Value {
+    let bridge = iceage_exec::sail::CatalogBridge {
+        catalog_id,
+        rest,
+        router,
+        sail: None,
+    };
+    match bridge
+        .diff_snapshots(MART_REVENUE_FQN, head_snap, Some(base_snap), 20)
+        .await
+        .and_then(|d| Ok(serde_json::to_value(d)?))
+    {
+        Ok(v) => json!({ MART_REVENUE_FQN: v }),
+        Err(e) => {
+            tracing::warn!("demo seed: row diff failed: {e}");
+            json!({})
+        }
+    }
+}
+
 pub async fn seed_multibranch_demo(
     state: &AppState,
     catalog_id: &str,
@@ -78,27 +110,19 @@ pub async fn seed_multibranch_demo(
     // 2. Ensure local GitOps demo repository exists and is registered in `git_repos`
     let gitops_repo = ensure_gitops_demo_repo(state).await?;
 
-    // 2b. Table guardrail for the demo target (only if none exists, so UI edits are kept):
-    // signed bundles, passing gates, schema changes need approval, and the PR author can
-    // never count as their own reviewer (`require_independent_approver`).
+    // 2b. Table guardrail for the demo target: signed bundles, passing gates, schema changes
+    // need approval, and the PR author never counts as their own reviewer.
     let demo_scope = format!("table:{MART_REVENUE_FQN}");
-    if !state
-        .db
-        .list_guardrails()?
-        .iter()
-        .any(|g| g.scope == demo_scope)
-    {
-        let req: iceage_cicd::guardrails::UpsertGuardrailRequest = serde_json::from_value(json!({
-            "scope": demo_scope,
-            "require_signed_bundle": true,
-            "require_active_signer": true,
-            "require_gates_pass": true,
-            "schema_change_policy": "require_approval",
-            "require_approvals": 1,
-            "require_independent_approver": true,
-        }))?;
-        iceage_cicd::guardrails::upsert_guardrail(&state.db, req)?;
-    }
+    let req: iceage_cicd::guardrails::UpsertGuardrailRequest = serde_json::from_value(json!({
+        "scope": demo_scope,
+        "require_signed_bundle": true,
+        "require_active_signer": true,
+        "require_gates_pass": true,
+        "schema_change_policy": "require_approval",
+        "require_approvals": 1,
+        "require_independent_approver": true,
+    }))?;
+    iceage_cicd::guardrails::upsert_guardrail(&state.db, req)?;
 
     // Check whether Sail is reachable
     let sail_live = match sail_opt.as_ref() {
@@ -110,7 +134,10 @@ pub async fn seed_multibranch_demo(
     };
     let active_sail = if sail_live { sail_opt.as_ref() } else { None };
 
-    // 3. Ensure `raw.orders` exists
+    // 3. Start from a clean slate so every run yields the same demo: remove earlier demo PRs,
+    // channels and scheduler bookkeeping, then drop and recreate the demo tables. Dropping the
+    // table (rather than re-pointing refs) is what keeps the `release_v1_0` tag immutable.
+    reset_demo_state(state, &cat.id, &rest, active_sail).await?;
     ensure_raw_orders_table(&rest, &router).await?;
 
     // 4. Build/publish `mart.orders_revenue` v1.0.0 on `main`
@@ -146,6 +173,7 @@ pub async fn seed_multibranch_demo(
                 polyglot: state.polyglot.clone(),
                 fuel: None,
                 fail_on_gate: true,
+                pins_override: None,
             },
         )
         .await?;
@@ -287,7 +315,7 @@ pub async fn seed_multibranch_demo(
         );
     }
 
-    // 8. Open active A/B feature branch `feat_v2_enrichment` as a live READY PR
+    // 8. Open feature branch `feat_v2_enrichment` as a PR
     let feat_bundle = build_sql_bundle(
         "orders_revenue",
         "2.0.0",
@@ -299,14 +327,7 @@ pub async fn seed_multibranch_demo(
     let feat_props = sign_bundle(&feat_bundle, &signing_key)?;
     let feat_payload = feat_bundle.pack()?;
 
-    let existing_prs = state.db.list_pull_requests()?;
-    let feat_pr = if let Some(existing) = existing_prs.iter().find(|p| {
-        p.branch_name == FEAT_BRANCH
-            && p.catalog_id == cat.id
-            && !matches!(p.status.as_str(), "MERGED" | "CLOSED" | "REJECTED")
-    }) {
-        existing.clone()
-    } else if let Some(sail) = active_sail {
+    let feat_pr = if let Some(sail) = active_sail {
         let cicd_ctx = CicdContext {
             db: state.db.clone(),
             catalog_id: &cat.id,
@@ -338,7 +359,9 @@ pub async fn seed_multibranch_demo(
             },
         )
         .await?;
-        if details.pr.status != "READY" && details.diff_summary.gate_failures.is_empty() {
+        if details.pr.status != iceage_cicd::pr::PR_READY
+            && details.diff_summary.gate_failures.is_empty()
+        {
             approve_pr(&state.db, &details.pr.id, "release-reviewer").unwrap_or(details.pr)
         } else {
             details.pr
@@ -377,7 +400,7 @@ pub async fn seed_multibranch_demo(
                     .to_string(),
             catalog_id: cat.id.clone(),
             author: DEMO_KEY_LABEL.to_string(),
-            status: "READY".to_string(),
+            status: iceage_cicd::pr::PR_READY.to_string(),
             branch_name: FEAT_BRANCH.to_string(),
             targets_json: json!([MART_REVENUE_FQN]),
             base_snapshots_json: json!({ MART_REVENUE_FQN: v1_snapshot_id }),
@@ -389,7 +412,7 @@ pub async fn seed_multibranch_demo(
             diff_summary_json: json!({
                 "code_diffs": [],
                 "schema_diffs": {},
-                "row_diffs": {},
+                "row_diffs": seeded_row_diff(&cat.id, &rest, &router, head_snap, v1_snapshot_id).await,
                 "git_provenance": null,
                 "gate_failures": [],
                 "guardrails": null,
@@ -398,7 +421,7 @@ pub async fn seed_multibranch_demo(
                 "check_reproduces": false
             }),
             blast_radius_json: json!({}),
-            approvals_json: json!(["release-reviewer"]),
+            approvals_json: json!([{"approver": "release-reviewer", "approved_at": Utc::now().to_rfc3339()}]),
             expires_at: None,
             created_at: now.clone(),
             updated_at: now,
@@ -408,7 +431,7 @@ pub async fn seed_multibranch_demo(
         pr
     };
 
-    // 9. Open quarantined broken hotfix branch `hotfix_bad_nulls` as a live BLOCKED PR
+    // 9. Open broken hotfix branch `hotfix_bad_nulls` as a PR with failing checks
     let bad_bundle = build_sql_bundle(
         "orders_revenue",
         "1.0.1-hotfix-bad",
@@ -420,13 +443,7 @@ pub async fn seed_multibranch_demo(
     let bad_props = sign_bundle(&bad_bundle, &signing_key)?;
     let bad_payload = bad_bundle.pack()?;
 
-    let hotfix_pr = if let Some(existing) = existing_prs.iter().find(|p| {
-        p.branch_name == HOTFIX_BRANCH
-            && p.catalog_id == cat.id
-            && !matches!(p.status.as_str(), "MERGED" | "CLOSED" | "REJECTED")
-    }) {
-        existing.clone()
-    } else if let Some(sail) = active_sail {
+    let hotfix_pr = if let Some(sail) = active_sail {
         let cicd_ctx = CicdContext {
             db: state.db.clone(),
             catalog_id: &cat.id,
@@ -493,7 +510,7 @@ pub async fn seed_multibranch_demo(
                     .to_string(),
             catalog_id: cat.id.clone(),
             author: "hotfix-bot".to_string(),
-            status: "BLOCKED".to_string(),
+            status: iceage_cicd::pr::PR_CHECKS_FAILING.to_string(),
             branch_name: HOTFIX_BRANCH.to_string(),
             targets_json: json!([MART_REVENUE_FQN]),
             base_snapshots_json: json!({ MART_REVENUE_FQN: v1_snapshot_id }),
@@ -505,7 +522,7 @@ pub async fn seed_multibranch_demo(
             diff_summary_json: json!({
                 "code_diffs": [],
                 "schema_diffs": {},
-                "row_diffs": {},
+                "row_diffs": seeded_row_diff(&cat.id, &rest, &router, head_snap, v1_snapshot_id).await,
                 "git_provenance": null,
                 "gate_failures": ["mart.orders_revenue: not_null(revenue) failed (3 null rows)"],
                 "guardrails": null,
@@ -657,6 +674,53 @@ async fn run_git_init(repo_dir: &Path) -> Result<()> {
         "chore: initialize IceAge GitOps demo repository",
     ])
     .await?;
+    Ok(())
+}
+
+async fn reset_demo_state(
+    state: &AppState,
+    catalog_id: &str,
+    rest: &iceage_storage::iceberg::IcebergRestClient,
+    sail: Option<&iceage_exec::sail::SailClient>,
+) -> Result<()> {
+    for pr in state.db.list_pull_requests()? {
+        let targets: Vec<String> =
+            serde_json::from_value(pr.targets_json.clone()).unwrap_or_default();
+        if pr.catalog_id == catalog_id
+            && targets
+                .iter()
+                .any(|t| t == MART_REVENUE_FQN || t == RAW_ORDERS_FQN)
+        {
+            state.db.delete_pull_request(&pr.id)?;
+        }
+    }
+    for ch in state
+        .db
+        .list_release_channels(Some(catalog_id), Some(MART_REVENUE_FQN))?
+    {
+        state.db.delete_release_channel(&ch.id)?;
+    }
+    state
+        .db
+        .delete_kv_prefix(&format!("sched:{catalog_id}:{MART_REVENUE_FQN}"))?;
+
+    if let Some(s) = sail {
+        let _ = s
+            .sql_exec(&format!("DROP VIEW IF EXISTS {MART_REVENUE_LTS_VIEW}"))
+            .await;
+    }
+    for fqn in [MART_REVENUE_LTS_VIEW] {
+        if let Ok((ns, name)) = iceage_storage::iceberg::TableIdent::parse(fqn) {
+            let _ = rest.drop_view(&ns, &name).await;
+        }
+    }
+    for fqn in [MART_REVENUE_FQN, RAW_ORDERS_FQN] {
+        let (ns, name) = iceage_storage::iceberg::TableIdent::parse(fqn)?;
+        match rest.drop_table(&ns, &name, true).await {
+            Ok(()) | Err(IceAgeError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 

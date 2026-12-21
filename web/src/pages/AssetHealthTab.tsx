@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, HeartPulse, RefreshCw, ShieldAlert } from 'lucide-react';
 import { api } from '../api/client';
 import type { AssetHealthItem, AssetHealthSummary } from '../api/types';
-import { errorMessage, formatTimestamp, scoreColorClass } from '../utils/format';
+import { errorMessage, formatTimestamp, scoreColorClass, plural } from '../utils/format';
 
 interface AssetHealthTabProps {
   catalogId: string;
@@ -180,7 +180,7 @@ export const AssetHealthTab: React.FC<AssetHealthTabProps> = ({
                             </span>
                           )}
                           {a.issues.length > 0 && (
-                            <span className="pill pill-muted">{a.issues.length} issues</span>
+                            <span className="pill pill-muted">{plural(a.issues.length, 'issue')}</span>
                           )}
                         </div>
                       </td>

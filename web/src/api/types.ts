@@ -12,13 +12,17 @@ export type CodeStatus =
   | 'NONE';
 
 export type PrStatus =
-  | 'OPEN'
-  | 'CHECKS_RUNNING'
+  | 'AWAITING_REVIEW'
+  | 'CHECKS_FAILING'
+  | 'OUT_OF_DATE'
   | 'READY'
-  | 'BLOCKED'
   | 'MERGED'
   | 'CLOSED'
-  | 'REJECTED';
+  | 'REJECTED'
+  // Legacy values that older databases may still contain.
+  | 'OPEN'
+  | 'CHECKS_RUNNING'
+  | 'BLOCKED';
 
 export type WorkflowStatus = 'QUEUED' | 'RUNNING' | 'PASSED' | 'FAILED' | 'CANCELLED';
 export type AlertSeverity = 'info' | 'warning' | 'critical';
@@ -55,6 +59,9 @@ export interface HealthzResponse {
   scheduler_paused?: boolean;
   last_tick_at?: string | null;
   db_backend?: string;
+  auth_mode?: string;
+  /** True when auth_mode is dev_header (dev-only helpers may be shown). */
+  dev_mode?: boolean;
 }
 
 export interface CatalogConfig {
@@ -297,6 +304,8 @@ export interface RevertRequest {
   snapshot_id?: string | number;
   run_id?: string;
   hold?: boolean;
+  /** Free-text reason, recorded in the audit log. */
+  reason?: string;
 }
 
 export interface RevertResponse {
@@ -393,6 +402,20 @@ export interface PrDiffSummary {
     violations: string[];
     warnings?: string[];
   };
+  /** Quality gates removed or loosened by this PR; need an independent approval. */
+  weakened_checks?: string[];
+  /** Guardrail messages that an approval would resolve. */
+  awaiting_review?: string[];
+  /** How the row diff baseline was produced. */
+  comparison?: PrComparison | null;
+}
+
+export interface PrComparison {
+  mode: 'main_snapshot' | 'control_rebuild' | 'new_table' | string;
+  note: string;
+  candidate_inputs?: Record<string, string>;
+  main_inputs?: Record<string, string> | null;
+  control_snapshot_id?: string | null;
 }
 
 export interface PullRequest {
@@ -414,6 +437,9 @@ export interface PullRequest {
   diff_summary?: PrDiffSummary | null;
   blast_radius?: BlastRadiusResponse | null;
   approvals: Array<{ approver: string; approved_at: string } | string>;
+  approvals_detail?: Array<{ approver: string; approved_at: string | null }>;
+  /** main moved since the PR branch was built. */
+  out_of_date?: boolean;
   workflow_runs?: WorkflowRun[];
   expires_at?: string | null;
   created_at: string;
@@ -740,6 +766,8 @@ export interface AuditEvent {
   action: string;
   resource_type: string;
   resource_id?: string | null;
+  /** Human-readable resource name, e.g. "PR #2" or "channel v1-lts". */
+  resource_label?: string | null;
   catalog_id?: string | null;
   outcome: string;
   status_code: number;

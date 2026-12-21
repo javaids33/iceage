@@ -18,7 +18,7 @@ use iceage_cicd::guardrails::{upsert_guardrail, UpsertGuardrailRequest};
 use iceage_cicd::hooks::UpsertHookRequest;
 use iceage_cicd::migrations::CreateMigrationRequest;
 use iceage_cicd::pr::{
-    approve_pr, close_pr, merge_pr, open_ab_trial, open_pr, recheck_pr, revert_table, CicdContext,
+    approve_pr, close_pr, merge_pr, open_ab_trial, open_pr, revert_table, CicdContext,
     OpenPrRequest, PrDiffSummary as CicdPrDiffSummary,
 };
 use iceage_cicd::workflows::{WorkflowBundleContext, WorkflowRunWithSteps};
@@ -190,6 +190,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/prs/{id}/merge", post(merge_pr_handler))
         .route("/api/prs/{id}/close", post(close_pr_handler))
         .route("/api/prs/{id}/recheck", post(recheck_pr_handler))
+        .route(
+            "/api/prs/{id}/update-branch",
+            post(update_pr_branch_handler),
+        )
         // Workflows / Actions
         .route("/api/workflows", get(list_workflows).post(create_workflow))
         .route(
@@ -387,6 +391,7 @@ async fn healthz(State(state): State<AppState>) -> ApiResult<Json<serde_json::Va
         "db_backend": state.scheduler.db_backend.backend,
         "db_ha_ready": state.scheduler.db_backend.ha_ready,
         "auth_mode": state.auth_config.mode.as_str(),
+        "dev_mode": state.auth_config.mode != iceage_core::rbac::AuthMode::Enforced,
     })))
 }
 
@@ -1269,9 +1274,11 @@ struct CheckinResponseDto {
 
 async fn checkin_table(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path((catalog_id, fqn)): Path<(String, String)>,
     Json(req): Json<CheckinInput>,
 ) -> ApiResult<Json<CheckinResponseDto>> {
+    user.require(Role::Engineer, "table.checkin")?;
     validate_identifier(&fqn, true)?;
     let cat = state.catalog_record(&catalog_id)?;
     let rest = state.rest_client(&cat);
@@ -1356,7 +1363,7 @@ async fn checkin_table(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| format!("Update {fqn} (v{})", req.version)),
                 description: req.pr_description.unwrap_or_default(),
-                author: "studio-user".to_string(),
+                author: user.subject().to_string(),
                 payload,
                 signed_props,
                 branch_name: req.branch_name,
@@ -1369,6 +1376,23 @@ async fn checkin_table(
             },
         )
         .await?;
+        record_audit(
+            &state,
+            &user,
+            "pr.open",
+            "pull_request",
+            Some(details.pr.id.clone()),
+            Some(cat.id.clone()),
+            "SUCCESS",
+            200,
+            serde_json::json!({
+                "pr_number": details.pr.number,
+                "title": details.pr.title,
+                "author": details.pr.author,
+                "status": details.pr.status,
+                "targets": [fqn.clone()],
+            }),
+        );
 
         let head_snap = details
             .pr
@@ -1416,6 +1440,7 @@ async fn checkin_table(
                 polyglot: state.polyglot.clone(),
                 fuel: None,
                 fail_on_gate: true,
+                pins_override: None,
             },
         )
         .await?;
@@ -1624,6 +1649,9 @@ struct RevertInput {
     run_id: Option<String>,
     #[serde(default)]
     hold: Option<bool>,
+    /// Why the revert was made; recorded in the audit log.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1698,6 +1726,7 @@ async fn revert_table_handler(
             "reverted_to_snapshot_id": reverted_snap.to_string(),
             "hold": outcome.hold_applied,
             "run_id": req.run_id,
+            "reason": req.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()),
         }),
     );
 
@@ -2137,6 +2166,27 @@ struct PrDiffSummaryDto {
     schema_diff: Vec<SchemaDiffItemDto>,
     row_diff: Option<RowDiffDto>,
     guardrail_verdict: Option<GuardrailVerdictDto>,
+    /// Gates or contracts this PR removes or loosens ("target: what changed").
+    weakened_checks: Vec<String>,
+    /// Guardrail messages that an approval from the right person would resolve.
+    awaiting_review: Vec<String>,
+    /// How the row-diff baseline was produced, for the primary target.
+    comparison: Option<PrComparisonDto>,
+}
+
+#[derive(Serialize)]
+struct PrComparisonDto {
+    mode: String,
+    note: String,
+    candidate_inputs: BTreeMap<String, String>,
+    main_inputs: Option<BTreeMap<String, String>>,
+    control_snapshot_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ApprovalDto {
+    approver: String,
+    approved_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2176,6 +2226,8 @@ struct PullRequestDto {
     diff_summary: Option<PrDiffSummaryDto>,
     blast_radius: Option<BlastRadiusDto>,
     approvals: Vec<String>,
+    approvals_detail: Vec<ApprovalDto>,
+    out_of_date: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     workflow_runs: Option<Vec<WorkflowRunDto>>,
     expires_at: Option<String>,
@@ -2206,8 +2258,18 @@ fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) ->
         .into_iter()
         .map(|(k, v)| (k, v.to_string()))
         .collect();
-    let approvals: Vec<String> =
-        serde_json::from_value(pr.approvals_json.clone()).unwrap_or_default();
+    let approvals = iceage_cicd::pr::approver_names(&pr.approvals_json);
+    let approvals_detail = iceage_cicd::pr::parse_approvals(&pr.approvals_json)
+        .into_iter()
+        .map(|a| ApprovalDto {
+            approver: a.approver,
+            approved_at: a.approved_at,
+        })
+        .collect();
+    let out_of_date = pr.status == iceage_cicd::pr::PR_OUT_OF_DATE;
+    let ids_to_strings = |m: &BTreeMap<String, i64>| -> BTreeMap<String, String> {
+        m.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()
+    };
 
     let diff_summary = serde_json::from_value::<CicdPrDiffSummary>(pr.diff_summary_json.clone())
         .ok()
@@ -2289,17 +2351,47 @@ fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) ->
                 sample_added,
                 sample_removed,
             });
+            let awaiting_review: Vec<String> = ds
+                .guardrails
+                .as_ref()
+                .map(|g| {
+                    g.violations
+                        .iter()
+                        .filter(|v| iceage_cicd::guardrails::is_review_pending(v))
+                        .map(|v| v.message.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             let guardrail_verdict = ds.guardrails.map(|g| GuardrailVerdictDto {
                 passed: g.passed,
                 violations: g.violations.into_iter().map(|v| v.message).collect(),
                 warnings: ds.gate_failures.clone(),
             });
+            let weakened_checks = ds
+                .weakened_checks
+                .iter()
+                .flat_map(|(t, items)| items.iter().map(move |i| format!("{t}: {i}")))
+                .collect();
+            let primary = targets.first();
+            let comparison = primary
+                .and_then(|t| ds.comparison.get(t))
+                .or_else(|| ds.comparison.values().next())
+                .map(|c| PrComparisonDto {
+                    mode: c.mode.clone(),
+                    note: c.note.clone(),
+                    candidate_inputs: ids_to_strings(&c.candidate_inputs),
+                    main_inputs: c.main_inputs.as_ref().map(ids_to_strings),
+                    control_snapshot_id: c.control_snapshot_id.map(|v| v.to_string()),
+                });
 
             PrDiffSummaryDto {
                 code_diff,
                 schema_diff,
                 row_diff,
                 guardrail_verdict,
+                weakened_checks,
+                awaiting_review,
+                comparison,
             }
         });
 
@@ -2366,6 +2458,8 @@ fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) ->
         diff_summary,
         blast_radius,
         approvals,
+        approvals_detail,
+        out_of_date,
         workflow_runs: wf_runs,
         expires_at: pr.expires_at,
         created_at: pr.created_at,
@@ -2469,6 +2563,7 @@ async fn list_prs(State(state): State<AppState>) -> ApiResult<Json<Vec<PullReque
     let wf_names = workflow_name_map(&state);
     let mut out = Vec::with_capacity(prs.len());
     for pr in prs {
+        let pr = refresh_pr_freshness(&state, pr).await;
         let runs: Vec<WorkflowRunDto> = state
             .workflows
             .list_runs(Some(&pr.id))
@@ -2481,6 +2576,36 @@ async fn list_prs(State(state): State<AppState>) -> ApiResult<Json<Vec<PullReque
     Ok(Json(out))
 }
 
+/// Marks an open PR `OUT_OF_DATE` when main has moved on one of its targets since the branch
+/// was built (and clears it again once the branch is updated). Errors leave the PR unchanged:
+/// listing PRs must not fail because a catalog is briefly unreachable.
+async fn refresh_pr_freshness(state: &AppState, pr: PullRequestRecord) -> PullRequestRecord {
+    if !iceage_cicd::pr::is_open_status(&pr.status) {
+        return pr;
+    }
+    let Ok(cat) = state.catalog_record(&pr.catalog_id) else {
+        return pr;
+    };
+    let rest = state.rest_client(&cat);
+    match iceage_cicd::pr::refresh_out_of_date(&state.db, &rest, pr.clone()).await {
+        Ok(updated) => updated,
+        Err(e) => {
+            tracing::debug!(pr = pr.number, error = %e, "could not check whether PR is out of date");
+            pr
+        }
+    }
+}
+
+/// The author recorded on a PR. With a real credential it is always the authenticated subject;
+/// the local dev modes accept a name from the request, for single-user demos.
+fn pr_author(user: &AuthenticatedUser, requested: Option<&str>) -> String {
+    let real_credential = matches!(user.auth_method.as_str(), "pat" | "bootstrap_token");
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) if !real_credential => name.to_string(),
+        _ => user.subject().to_string(),
+    }
+}
+
 async fn get_pr(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2488,7 +2613,8 @@ async fn get_pr(
     let pr = state
         .db
         .get_pull_request(&id)?
-        .ok_or_else(|| ApiError::not_found(format!("Pull Request {id:?} not found")))?;
+        .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
+    let pr = refresh_pr_freshness(&state, pr).await;
     let wf_names = workflow_name_map(&state);
     let runs_raw = state.workflows.list_runs(Some(&pr.id)).unwrap_or_default();
     let runs = runs_raw
@@ -2503,8 +2629,11 @@ async fn get_pr(
 
 async fn create_pr(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Json(req): Json<CreatePrInput>,
 ) -> ApiResult<Json<PullRequestDto>> {
+    user.require(Role::Engineer, "pr.open")?;
+    let author = pr_author(&user, req.author.as_deref());
     let mut targets = req.targets.clone();
     if targets.is_empty() {
         if let Some(ref t) = req.target {
@@ -2566,13 +2695,7 @@ async fn create_pr(
             let signed = sign_bundle(&bundle, &signing_key)?;
             releases.push((bundle.pack()?, signed));
         }
-        let ab_res = open_ab_trial(
-            &cicd_ctx,
-            &req.title,
-            req.author.as_deref().unwrap_or("studio-user"),
-            releases,
-        )
-        .await?;
+        let ab_res = open_ab_trial(&cicd_ctx, &req.title, &author, releases).await?;
         let first_pr_id = ab_res
             .first()
             .map(|r| r.pr_id.clone())
@@ -2580,7 +2703,20 @@ async fn create_pr(
         let pr = state
             .db
             .get_pull_request(&first_pr_id)?
-            .ok_or_else(|| ApiError::not_found("Created A/B PR not found"))?;
+            .ok_or_else(|| ApiError::not_found("Created candidate PR not found"))?;
+        for r in &ab_res {
+            record_audit(
+                &state,
+                &user,
+                "pr.open",
+                "pull_request",
+                Some(r.pr_id.clone()),
+                Some(cat.id.clone()),
+                "SUCCESS",
+                200,
+                serde_json::json!({ "title": req.title, "author": author, "candidate": true }),
+            );
+        }
         return Ok(Json(map_pr_to_dto(pr, None)));
     }
 
@@ -2615,7 +2751,7 @@ async fn create_pr(
         OpenPrRequest {
             title: req.title,
             description: req.description.unwrap_or_default(),
-            author: req.author.unwrap_or_else(|| "studio-user".to_string()),
+            author: author.clone(),
             payload,
             signed_props,
             branch_name: req.branch_name,
@@ -2628,6 +2764,23 @@ async fn create_pr(
         },
     )
     .await?;
+    record_audit(
+        &state,
+        &user,
+        "pr.open",
+        "pull_request",
+        Some(details.pr.id.clone()),
+        Some(cat.id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "pr_number": details.pr.number,
+            "title": details.pr.title,
+            "author": author,
+            "status": details.pr.status,
+            "targets": targets,
+        }),
+    );
 
     let runs = map_workflow_runs_with_steps(details.workflow_runs, &wf_names);
     Ok(Json(map_pr_to_dto(details.pr, Some(runs))))
@@ -2695,7 +2848,7 @@ async fn merge_pr_handler(
     let pr_rec = state
         .db
         .get_pull_request(&id)?
-        .ok_or_else(|| ApiError::not_found(format!("Pull Request {id:?} not found")))?;
+        .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
     let cat = state.catalog_record(&pr_rec.catalog_id)?;
     let rest = state.rest_client(&cat);
     let router = state.router()?;
@@ -2760,7 +2913,7 @@ async fn close_pr_handler(
     let pr_rec = state
         .db
         .get_pull_request(&id)?
-        .ok_or_else(|| ApiError::not_found(format!("Pull Request {id:?} not found")))?;
+        .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
     let cat = state.catalog_record(&pr_rec.catalog_id)?;
     let rest = state.rest_client(&cat);
     let router = state.router()?;
@@ -2810,12 +2963,32 @@ async fn close_pr_handler(
 
 async fn recheck_pr_handler(
     State(state): State<AppState>,
+    user: AuthenticatedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<PullRequestDto>> {
+    rebuild_pr_branch(state, user, id, "pr.recheck").await
+}
+
+/// Rebuilds the PR branch on top of the current main (keeps approvals, re-runs every check).
+async fn update_pr_branch_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<PullRequestDto>> {
+    rebuild_pr_branch(state, user, id, "pr.update_branch").await
+}
+
+async fn rebuild_pr_branch(
+    state: AppState,
+    user: AuthenticatedUser,
+    id: String,
+    action: &'static str,
+) -> ApiResult<Json<PullRequestDto>> {
+    user.require(Role::Engineer, action)?;
     let pr_rec = state
         .db
         .get_pull_request(&id)?
-        .ok_or_else(|| ApiError::not_found(format!("Pull Request {id:?} not found")))?;
+        .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
     let cat = state.catalog_record(&pr_rec.catalog_id)?;
     let rest = state.rest_client(&cat);
     let router = state.router()?;
@@ -2836,7 +3009,29 @@ async fn recheck_pr_handler(
         workflows: &state.workflows,
         polyglot: state.polyglot.clone(),
     };
-    let details = recheck_pr(&cicd_ctx, &id).await?;
+    let before_status = pr_rec.status.clone();
+    let details = iceage_cicd::pr::update_pr_branch(&cicd_ctx, &id)
+        .await
+        .map_err(ApiError::from)
+        .inspect_err(|e| {
+            crate::auth::audit_refusal(&state, &user, action, "pull_request", Some(id.clone()), e)
+        })?;
+    record_audit(
+        &state,
+        &user,
+        action,
+        "pull_request",
+        Some(details.pr.id.clone()),
+        Some(details.pr.catalog_id.clone()),
+        "SUCCESS",
+        200,
+        serde_json::json!({
+            "pr_number": details.pr.number,
+            "status_before": before_status,
+            "status": details.pr.status,
+            "head_snapshots": details.pr.head_snapshots_json,
+        }),
+    );
     let runs = map_workflow_runs_with_steps(details.workflow_runs, &wf_names);
     Ok(Json(map_pr_to_dto(details.pr, Some(runs))))
 }
@@ -2973,6 +3168,9 @@ async fn trigger_workflow_handler(
                         base_snapshots: BTreeMap::new(),
                         base_rows: BTreeMap::new(),
                         polyglot: state.polyglot.clone(),
+                        author: None,
+                        diff_against: BTreeMap::new(),
+                        weakened_checks: BTreeMap::new(),
                     };
                     let (run_res, _) = state
                         .workflows
@@ -4333,6 +4531,7 @@ async fn scheduler_status_handler(
         "db_ha_ready": state.scheduler.db_backend.ha_ready,
         "db_notes": state.scheduler.db_backend.notes,
         "auth_mode": state.auth_config.mode.as_str(),
+        "dev_mode": state.auth_config.mode != iceage_core::rbac::AuthMode::Enforced,
     })))
 }
 
@@ -4598,14 +4797,58 @@ struct AuditQuery {
 async fn list_audit_events_handler(
     State(state): State<AppState>,
     Query(q): Query<AuditQuery>,
-) -> ApiResult<Json<Vec<AuditEventRecord>>> {
+) -> ApiResult<Json<Vec<AuditEventDto>>> {
     let events = state.db.list_audit_events(
         q.limit.unwrap_or(100),
         q.actor.as_deref().filter(|s| !s.trim().is_empty()),
         q.action.as_deref().filter(|s| !s.trim().is_empty()),
         q.resource_type.as_deref().filter(|s| !s.trim().is_empty()),
     )?;
-    Ok(Json(events))
+    let prs: BTreeMap<String, i64> = state
+        .db
+        .list_pull_requests()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.id, p.number))
+        .collect();
+    let channels: BTreeMap<String, String> = state
+        .db
+        .list_release_channels(None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, format!("{} {}", c.logical_asset, c.channel_name)))
+        .collect();
+    let out = events
+        .into_iter()
+        .map(|ev| {
+            let id = ev.resource_id.clone().unwrap_or_default();
+            let pr_number_detail = ev.details_json.get("pr_number").and_then(|v| v.as_i64());
+            let resource_label = match ev.resource_type.as_str() {
+                "pull_request" => prs
+                    .get(&id)
+                    .copied()
+                    .or(pr_number_detail)
+                    .map(|n| format!("PR #{n}")),
+                "release_channel" | "channel" => {
+                    channels.get(&id).map(|name| format!("channel {name}"))
+                }
+                _ => None,
+            };
+            AuditEventDto {
+                event: ev,
+                resource_label,
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+#[derive(Serialize)]
+struct AuditEventDto {
+    #[serde(flatten)]
+    event: AuditEventRecord,
+    /// Human-readable name for the resource (e.g. "PR #2"), when one is known.
+    resource_label: Option<String>,
 }
 
 async fn verify_audit_chain_handler(

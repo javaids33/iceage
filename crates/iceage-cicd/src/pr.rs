@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use iceage_core::bundle::{Bundle, GitProvenance, Manifest};
 use iceage_core::keyring::{verify_bundle, KeyStatus, Keyring};
@@ -10,7 +11,10 @@ use iceage_core::plugin::PluginExecutor;
 use iceage_core::security::validate_identifier;
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::polyglot::PolyglotConfig;
-use iceage_exec::runner::{execute_bundle_on_branch, BuildBranchOptions, ExecContext};
+use iceage_exec::runner::{
+    execute_bundle_on_branch, read_pins_prop, BuildBranchOptions, BundleExecutionResult,
+    ExecContext,
+};
 use iceage_exec::sail::{CatalogBridge, DiffPreview, SailClient};
 use iceage_storage::db::{PullRequestRecord, StateDb};
 use iceage_storage::iceberg::{
@@ -21,16 +25,45 @@ use iceage_storage::routes::StorageRouter;
 
 use crate::alerts::{AlertCategory, AlertEngine, AlertSeverity, NewAlert};
 use crate::guardrails::{
-    compute_schema_diff, evaluate_guardrails, resolve_guardrail, GuardrailEvalInput,
-    GuardrailReport, SchemaDiff, TargetGuardrailInput,
+    compute_schema_diff, detect_weakened_checks, evaluate_guardrails, is_review_pending,
+    resolve_guardrail, GuardrailEvalInput, GuardrailReport, SchemaDiff, TargetGuardrailInput,
 };
 use crate::hooks::{HookContext, HookEngine};
 use crate::workflows::{WorkflowBundleContext, WorkflowEngine, WorkflowRunWithSteps};
+
+/// PR states. `OUT_OF_DATE` means `main` moved after the PR branch was built; the branch must be
+/// rebuilt ("Update branch") before it can merge.
+pub const PR_AWAITING_REVIEW: &str = "AWAITING_REVIEW";
+pub const PR_CHECKS_FAILING: &str = "CHECKS_FAILING";
+pub const PR_OUT_OF_DATE: &str = "OUT_OF_DATE";
+pub const PR_READY: &str = "READY";
+pub const PR_MERGED: &str = "MERGED";
+pub const PR_CLOSED: &str = "CLOSED";
+pub const PR_REJECTED: &str = "REJECTED";
+
+pub fn is_open_status(status: &str) -> bool {
+    !matches!(status, PR_MERGED | PR_CLOSED | PR_REJECTED)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeDiffEntry {
     pub file: String,
     pub unified_diff: String,
+}
+
+/// How a PR's row diff was computed for one target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComparisonInfo {
+    /// `main_snapshot` (main was built on the same inputs, so the branch is diffed against main),
+    /// `control_rebuild` (main's code was re-run on the candidate's inputs and the branch is
+    /// diffed against that control), or `new_table`.
+    pub mode: String,
+    pub note: String,
+    pub candidate_inputs: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub main_inputs: Option<BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub control_snapshot_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +77,16 @@ pub struct PrDiffSummary {
     pub base_rows: BTreeMap<String, i64>,
     pub head_rows: BTreeMap<String, i64>,
     pub check_reproduces: bool,
+    #[serde(default)]
+    pub weakened_checks: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub comparison: BTreeMap<String, ComparisonInfo>,
+    #[serde(default = "default_true")]
+    pub workflows_passed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +95,56 @@ pub struct PrDetails {
     pub diff_summary: PrDiffSummary,
     pub blast_radius: BTreeMap<String, BlastRadiusReport>,
     pub workflow_runs: Vec<WorkflowRunWithSteps>,
+}
+
+/// One approval. Stored as objects; older databases stored plain approver names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    pub approver: String,
+    #[serde(default)]
+    pub approved_at: Option<String>,
+}
+
+pub fn parse_approvals(v: &serde_json::Value) -> Vec<Approval> {
+    v.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|it| match it {
+                    serde_json::Value::String(s) => Some(Approval {
+                        approver: s.clone(),
+                        approved_at: None,
+                    }),
+                    other => serde_json::from_value::<Approval>(other.clone()).ok(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn approver_names(v: &serde_json::Value) -> Vec<String> {
+    parse_approvals(v).into_iter().map(|a| a.approver).collect()
+}
+
+/// Status of an open PR from its latest evaluation.
+pub fn derive_status(
+    report: Option<&GuardrailReport>,
+    gate_failures: &[String],
+    workflows_passed: bool,
+) -> &'static str {
+    if !gate_failures.is_empty() || !workflows_passed {
+        return PR_CHECKS_FAILING;
+    }
+    match report {
+        Some(r) if !r.violations.is_empty() => {
+            if r.violations.iter().all(is_review_pending) {
+                PR_AWAITING_REVIEW
+            } else {
+                PR_CHECKS_FAILING
+            }
+        }
+        _ => PR_READY,
+    }
 }
 
 pub struct CicdContext<'a> {
@@ -66,6 +159,28 @@ pub struct CicdContext<'a> {
     pub hooks: &'a HookEngine,
     pub workflows: &'a WorkflowEngine,
     pub polyglot: PolyglotConfig,
+}
+
+impl CicdContext<'_> {
+    fn exec_ctx(&self) -> ExecContext<'_> {
+        ExecContext {
+            catalog_id: self.catalog_id,
+            rest: self.rest,
+            router: self.router,
+            sail: self.sail,
+            keyring: self.keyring,
+            plugins: self.plugins.clone(),
+        }
+    }
+
+    fn bridge(&self) -> CatalogBridge<'_> {
+        CatalogBridge {
+            catalog_id: self.catalog_id,
+            rest: self.rest,
+            router: self.router,
+            sail: self.sail,
+        }
+    }
 }
 
 pub struct OpenPrRequest {
@@ -102,9 +217,123 @@ pub struct RevertOutcome {
     pub run_id: Option<String>,
 }
 
-pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDetails> {
-    // 1. Verify bundle signature and unpack
-    let verified = verify_bundle(&req.payload, &req.signed_props, ctx.keyring, None, false)?;
+/// Inputs for building and evaluating a PR candidate.
+struct CandidateSpec<'a> {
+    pr_id: &'a str,
+    pr_number: i64,
+    branch_name: &'a str,
+    payload: &'a [u8],
+    signed_props: &'a BTreeMap<String, String>,
+    author: &'a str,
+    approvals: Vec<String>,
+    branch_created_at: DateTime<Utc>,
+    check_reproduces: bool,
+    lineage_override: Option<LineageGraph>,
+}
+
+struct CandidateOutcome {
+    targets: Vec<String>,
+    manifest: Manifest,
+    bundle_sha: String,
+    base_snapshots: BTreeMap<String, Option<i64>>,
+    head_snapshots: BTreeMap<String, i64>,
+    diff_summary: PrDiffSummary,
+    blast_radius: BTreeMap<String, BlastRadiusReport>,
+    workflow_runs: Vec<WorkflowRunWithSteps>,
+    status: &'static str,
+}
+
+/// main's state for one target before the candidate is built.
+#[derive(Default)]
+struct BaseState {
+    snapshot: Option<i64>,
+    rows: Option<i64>,
+    bundle: Option<Bundle>,
+    payload: Option<Vec<u8>>,
+    signed_props: Option<BTreeMap<String, String>>,
+    pins: Option<BTreeMap<String, i64>>,
+}
+
+const SIGNED_PROPS: [&str; 5] = ["sha256", "version", "kind", "signer", "signature"];
+
+fn signed_only(props: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    SIGNED_PROPS
+        .iter()
+        .filter_map(|k| props.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect()
+}
+
+async fn load_base_state(ctx: &CicdContext<'_>, target: &str) -> Result<BaseState> {
+    let mut st = BaseState::default();
+    let loaded = match ctx.rest.load_table_fqn(target).await {
+        Ok(l) => l,
+        Err(IceAgeError::NotFound(_)) => return Ok(st),
+        Err(e) => return Err(e),
+    };
+    let Some(snap) = loaded.metadata.current_snapshot() else {
+        return Ok(st);
+    };
+    st.snapshot = Some(snap.snapshot_id);
+    st.rows = snap
+        .summary
+        .additional_properties
+        .get("total-records")
+        .and_then(|v| v.parse::<i64>().ok());
+    if let Ok(Ok(code)) = find_code(ctx.router, &loaded.metadata, Some(snap.snapshot_id)).await {
+        st.pins = read_pins_prop(&code.properties).ok();
+        if let Ok(b) = Bundle::unpack(&code.payload) {
+            st.bundle = Some(b);
+        }
+        st.signed_props = Some(signed_only(&code.properties));
+        st.payload = Some(code.payload);
+    }
+    Ok(st)
+}
+
+fn main_snapshot_info(
+    candidate_inputs: &BTreeMap<String, i64>,
+    main_inputs: Option<BTreeMap<String, i64>>,
+    note: &str,
+) -> ComparisonInfo {
+    ComparisonInfo {
+        mode: "main_snapshot".into(),
+        note: note.to_string(),
+        candidate_inputs: candidate_inputs.clone(),
+        main_inputs,
+        control_snapshot_id: None,
+    }
+}
+
+fn target_inputs(
+    targets: &[String],
+    schema_diffs: &BTreeMap<String, SchemaDiff>,
+    base_rows: &BTreeMap<String, i64>,
+    head_rows: &BTreeMap<String, i64>,
+    weakened: &BTreeMap<String, Vec<String>>,
+) -> Vec<TargetGuardrailInput> {
+    targets
+        .iter()
+        .map(|t| TargetGuardrailInput {
+            target: t.clone(),
+            schema_diff: schema_diffs
+                .get(t)
+                .cloned()
+                .unwrap_or_else(SchemaDiff::none),
+            base_rows: base_rows.get(t).copied(),
+            head_rows: head_rows.get(t).copied(),
+            weakened_checks: weakened.get(t).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Build the candidate onto `spec.branch_name` (on top of current `main`), rebuild main's code on
+/// the same pinned inputs when main was built from different input snapshots, run CI workflows,
+/// and compute diffs, weakened checks and guardrails.
+async fn build_and_evaluate(
+    ctx: &CicdContext<'_>,
+    spec: CandidateSpec<'_>,
+) -> Result<CandidateOutcome> {
+    let verified = verify_bundle(spec.payload, spec.signed_props, ctx.keyring, None, false)?;
     let bundle = &verified.bundle;
     let manifest = bundle.manifest()?;
     let bundle_sha = bundle.sha256()?;
@@ -113,85 +342,44 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
         validate_identifier(t, true)?;
     }
 
-    let pr_number = ctx.db.next_pr_number()?;
-    let pr_id = StateDb::new_id();
-    let branch_name = if req.is_ab_trial {
-        format!("try_{}", &bundle_sha[..12])
-    } else if let Some(ref b) = req.branch_name {
-        validate_identifier(b, false)?;
-        b.clone()
-    } else {
-        format!("pr_{pr_number}")
-    };
-
-    // 2. Capture base snapshots, base schemas, base row counts, and base code bundle
-    let mut base_snapshots: BTreeMap<String, Option<i64>> = BTreeMap::new();
-    let mut base_rows: BTreeMap<String, i64> = BTreeMap::new();
-    let mut base_bundles: BTreeMap<String, Bundle> = BTreeMap::new();
-
-    for target in &targets {
-        match ctx.rest.load_table_fqn(target).await {
-            Ok(loaded) => {
-                let snap_id = loaded.metadata.current_snapshot().map(|s| s.snapshot_id);
-                base_snapshots.insert(target.clone(), snap_id);
-                if let Some(sid) = snap_id {
-                    if let Some(snap) = loaded.metadata.snapshot_by_id(sid) {
-                        if let Some(cnt) = snap
-                            .summary
-                            .additional_properties
-                            .get("total-records")
-                            .and_then(|v| v.parse::<i64>().ok())
-                        {
-                            base_rows.insert(target.clone(), cnt);
-                        }
-                    }
-                    if let Ok(Ok(code)) = find_code(ctx.router, &loaded.metadata, Some(sid)).await {
-                        if let Ok(prev_bundle) = Bundle::unpack(&code.payload) {
-                            base_bundles.insert(target.clone(), prev_bundle);
-                        }
-                    }
-                }
-            }
-            Err(IceAgeError::NotFound(_)) => {
-                base_snapshots.insert(target.clone(), None);
-            }
-            Err(e) => return Err(e),
-        }
+    // 1. main's state per target
+    let mut bases: BTreeMap<String, BaseState> = BTreeMap::new();
+    for t in &targets {
+        bases.insert(t.clone(), load_base_state(ctx, t).await?);
     }
+    let base_snapshots: BTreeMap<String, Option<i64>> =
+        bases.iter().map(|(t, b)| (t.clone(), b.snapshot)).collect();
+    let mut base_rows: BTreeMap<String, i64> = bases
+        .iter()
+        .filter_map(|(t, b)| b.rows.map(|r| (t.clone(), r)))
+        .collect();
 
-    // 3. Run pre-build hooks
+    // 2. pre-build hooks
     let hook_ctx = HookContext {
-        context_id: &pr_id,
+        context_id: spec.pr_id,
         catalog_id: ctx.catalog_id,
         targets: &targets,
-        branch: Some(&branch_name),
+        branch: Some(spec.branch_name),
         sail: ctx.sail,
         plugins: ctx.plugins.clone(),
     };
     ctx.hooks.run_hooks("pre-build", &hook_ctx).await?;
 
-    // 4. Build bundle on ephemeral branch (capturing gate failures rather than aborting PR creation)
-    let build_opts = BuildBranchOptions {
-        branch: branch_name.clone(),
-        run_id: None,
-        require_active_signer: false,
-        polyglot: ctx.polyglot.clone(),
-        fuel: None,
-        fail_on_gate: false,
-    };
+    // 3. Build the candidate (gate failures are recorded, not fatal)
     let build_res = execute_bundle_on_branch(
-        &ExecContext {
-            catalog_id: ctx.catalog_id,
-            rest: ctx.rest,
-            router: ctx.router,
-            sail: ctx.sail,
-            keyring: ctx.keyring,
-            plugins: ctx.plugins.clone(),
-        },
-        &req.payload,
-        &req.signed_props,
+        &ctx.exec_ctx(),
+        spec.payload,
+        spec.signed_props,
         None,
-        &build_opts,
+        &BuildBranchOptions {
+            branch: spec.branch_name.to_string(),
+            run_id: None,
+            require_active_signer: false,
+            polyglot: ctx.polyglot.clone(),
+            fuel: None,
+            fail_on_gate: false,
+            pins_override: None,
+        },
     )
     .await?;
 
@@ -205,141 +393,287 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             gate_failures.push(format!("{}: {f}", o.target));
         }
     }
+    let candidate_inputs: BTreeMap<String, i64> = manifest
+        .inputs
+        .keys()
+        .filter_map(|a| build_res.pins.get(a).map(|id| (a.clone(), *id)))
+        .collect();
 
-    // 5. Build or use LineageGraph for blast-radius analysis
-    let lineage = match &req.lineage_override {
-        Some(g) => g.clone(),
+    // 4. Fair comparison: if main was built from other input snapshots, re-run main's code on
+    //    the candidate's inputs into a temporary control branch and diff against that.
+    let mut comparison: BTreeMap<String, ComparisonInfo> = BTreeMap::new();
+    let mut diff_against: BTreeMap<String, i64> = BTreeMap::new();
+    let mut control_branches: Vec<(String, String)> = Vec::new();
+    let mut controls_by_sha: BTreeMap<String, std::result::Result<BundleExecutionResult, String>> =
+        BTreeMap::new();
+    for t in &targets {
+        let base = &bases[t];
+        if base.snapshot.is_none() {
+            comparison.insert(
+                t.clone(),
+                ComparisonInfo {
+                    mode: "new_table".into(),
+                    note: "New table: every row is new.".into(),
+                    candidate_inputs: candidate_inputs.clone(),
+                    main_inputs: None,
+                    control_snapshot_id: None,
+                },
+            );
+            continue;
+        }
+        let (Some(base_bundle), Some(payload), Some(props)) =
+            (&base.bundle, &base.payload, &base.signed_props)
+        else {
+            comparison.insert(
+                t.clone(),
+                main_snapshot_info(
+                    &candidate_inputs,
+                    None,
+                    "main has no code attached, so the branch is compared with main's rows as they are.",
+                ),
+            );
+            continue;
+        };
+        let Ok(base_manifest) = base_bundle.manifest() else {
+            continue;
+        };
+        let main_pins: BTreeMap<String, i64> = base_manifest
+            .inputs
+            .keys()
+            .filter_map(|a| {
+                base.pins
+                    .as_ref()
+                    .and_then(|p| p.get(a))
+                    .map(|id| (a.clone(), *id))
+            })
+            .collect();
+        // Control pins: the candidate's snapshot for each input main's code reads.
+        let mut control_pins = BTreeMap::new();
+        let mut pinnable = true;
+        for (alias, fqn) in &base_manifest.inputs {
+            let same = manifest.inputs.get(alias) == Some(fqn);
+            match (same, build_res.pins.get(alias)) {
+                (true, Some(id)) => {
+                    control_pins.insert(alias.clone(), *id);
+                }
+                _ => pinnable = false,
+            }
+        }
+        if !pinnable || control_pins == main_pins {
+            let note = if pinnable {
+                "main was built from the same input snapshots, so the row diff shows only the effect of the code change."
+            } else {
+                "This change reads different inputs than main, so the row diff also includes input differences."
+            };
+            comparison.insert(
+                t.clone(),
+                main_snapshot_info(&candidate_inputs, Some(main_pins), note),
+            );
+            continue;
+        }
+        let base_sha = base_bundle.sha256().unwrap_or_default();
+        if !controls_by_sha.contains_key(&base_sha) {
+            let ctl_branch = format!(
+                "ctl_{}_{}",
+                spec.pr_number,
+                &Uuid::new_v4().simple().to_string()[..6]
+            );
+            let res = execute_bundle_on_branch(
+                &ctx.exec_ctx(),
+                payload,
+                props,
+                None,
+                &BuildBranchOptions {
+                    branch: ctl_branch,
+                    run_id: None,
+                    require_active_signer: false,
+                    polyglot: ctx.polyglot.clone(),
+                    fuel: None,
+                    fail_on_gate: false,
+                    pins_override: Some(control_pins.clone()),
+                },
+            )
+            .await;
+            if let Ok(ref r) = res {
+                for o in &r.outputs {
+                    control_branches.push((o.target.clone(), r.branch.clone()));
+                }
+            }
+            controls_by_sha.insert(base_sha.clone(), res.map_err(|e| e.to_string()));
+        }
+        match &controls_by_sha[&base_sha] {
+            Ok(r) => match r.outputs.iter().find(|o| &o.target == t) {
+                Some(o) => {
+                    diff_against.insert(t.clone(), o.snapshot_id);
+                    base_rows.insert(t.clone(), o.rows as i64);
+                    comparison.insert(
+                        t.clone(),
+                        ComparisonInfo {
+                            mode: "control_rebuild".into(),
+                            note: if main_pins.is_empty() {
+                                "main does not record which input snapshots it was built from, so IceAge re-ran main's code on the same input snapshots as this change. The row diff shows only the effect of the code change.".into()
+                            } else {
+                                "Inputs changed since main was built, so IceAge re-ran main's code on the same input snapshots as this change. The row diff shows only the effect of the code change.".into()
+                            },
+                            candidate_inputs: candidate_inputs.clone(),
+                            main_inputs: Some(main_pins),
+                            control_snapshot_id: Some(o.snapshot_id),
+                        },
+                    );
+                }
+                None => {
+                    comparison.insert(
+                        t.clone(),
+                        main_snapshot_info(
+                            &candidate_inputs,
+                            Some(main_pins),
+                            "main's code does not write this table, so the branch is compared with main as it is.",
+                        ),
+                    );
+                }
+            },
+            Err(e) => {
+                comparison.insert(
+                    t.clone(),
+                    main_snapshot_info(
+                        &candidate_inputs,
+                        Some(main_pins),
+                        &format!("Could not re-run main's code on the new inputs ({e}); the row diff against main includes input changes."),
+                    ),
+                );
+            }
+        }
+    }
+
+    // 5. Weakened checks vs main's code
+    let mut weakened_checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for t in &targets {
+        if let Some(bm) = bases[t].bundle.as_ref().and_then(|b| b.manifest().ok()) {
+            for (tgt, items) in detect_weakened_checks(&bm, &manifest) {
+                let entry = weakened_checks.entry(tgt).or_default();
+                for i in items {
+                    if !entry.contains(&i) {
+                        entry.push(i);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Lineage for blast radius
+    let lineage = match spec.lineage_override {
+        Some(g) => g,
         None => build_catalog_lineage(ctx.rest, ctx.router, ctx.catalog_id)
             .await
             .unwrap_or_default(),
     };
 
-    // 6. Trigger pull_request workflows (verifies signature, runs quality gates, computes diffs & guardrails)
-    let now = Utc::now();
+    // 7. pull_request workflows
     let mut wf_ctx = WorkflowBundleContext {
         catalog_id: ctx.catalog_id,
-        branch: branch_name.clone(),
-        pr_id: Some(pr_id.clone()),
-        payload: &req.payload,
-        signed_props: &req.signed_props,
+        branch: spec.branch_name.to_string(),
+        pr_id: Some(spec.pr_id.to_string()),
+        payload: spec.payload,
+        signed_props: spec.signed_props,
         rest: ctx.rest,
         router: ctx.router,
         sail: ctx.sail,
         keyring: ctx.keyring,
         plugins: ctx.plugins.clone(),
         lineage: Some(&lineage),
-        approvals: vec![],
-        branch_created_at: now,
+        approvals: spec.approvals.clone(),
+        branch_created_at: spec.branch_created_at,
         precomputed_build: Some(build_res.clone()),
         base_snapshots: base_snapshots.clone(),
         base_rows: base_rows.clone(),
         polyglot: ctx.polyglot.clone(),
+        author: Some(spec.author.to_string()),
+        diff_against: diff_against.clone(),
+        weakened_checks: weakened_checks.clone(),
     };
-
-    let (wf_runs, mut artifacts) = ctx
+    let wf_result = ctx
         .workflows
-        .trigger_matching("pull_request", Some(&branch_name), &mut wf_ctx)
-        .await?;
+        .trigger_matching("pull_request", Some(spec.branch_name), &mut wf_ctx)
+        .await;
 
-    // Ensure schema diffs, row diffs, blast radius, and guardrail report are always populated
-    // even if user disabled default CI workflow.
-    let bridge = CatalogBridge {
-        catalog_id: ctx.catalog_id,
-        rest: ctx.rest,
-        router: ctx.router,
-        sail: ctx.sail,
-    };
-    for target in &targets {
-        if !artifacts.schema_diffs.contains_key(target) {
+    // 8. Fill in anything the workflows did not compute
+    let bridge = ctx.bridge();
+    let fill: Result<_> = async {
+        let (wf_runs, mut artifacts) = wf_result?;
+        for target in &targets {
             let loaded = ctx.rest.load_table_fqn(target).await?;
-            let base_snap = base_snapshots.get(target).copied().flatten();
-            let base_schema = base_snap
-                .and_then(|sid| loaded.metadata.snapshot_by_id(sid))
-                .and_then(|s| s.schema_id)
-                .and_then(|id| loaded.metadata.schemas.iter().find(|sc| sc.schema_id == id))
-                .or_else(|| {
-                    if base_snap.is_some() {
-                        loaded.metadata.current_schema()
-                    } else {
-                        None
+            let head_snap = head_snapshots.get(target).copied();
+            if !artifacts.schema_diffs.contains_key(target) {
+                let base_schema = bases[target]
+                    .snapshot
+                    .and_then(|sid| loaded.metadata.snapshot_schema(sid));
+                let head_schema = head_snap.and_then(|sid| loaded.metadata.snapshot_schema(sid));
+                artifacts.schema_diffs.insert(
+                    target.clone(),
+                    compute_schema_diff(base_schema, head_schema),
+                );
+            }
+            if !artifacts.row_diffs.contains_key(target) {
+                let rdiff = match (head_snap, diff_against.get(target), bases[target].snapshot) {
+                    (Some(h), Some(c), _) => bridge.diff_snapshots(target, h, Some(*c), 20).await?,
+                    (Some(h), None, Some(b)) => {
+                        bridge.diff_snapshots(target, h, Some(b), 20).await?
                     }
-                });
-            let head_schema = head_snapshots
-                .get(target)
-                .and_then(|sid| loaded.metadata.snapshot_by_id(*sid))
-                .and_then(|s| s.schema_id)
-                .and_then(|id| loaded.metadata.schemas.iter().find(|sc| sc.schema_id == id))
-                .or_else(|| loaded.metadata.current_schema());
-            artifacts.schema_diffs.insert(
-                target.clone(),
-                compute_schema_diff(base_schema, head_schema),
-            );
+                    _ => DiffPreview::default(),
+                };
+                artifacts.row_diffs.insert(target.clone(), rdiff);
+            }
+            if !artifacts.blast_radius.contains_key(target) {
+                artifacts
+                    .blast_radius
+                    .insert(target.clone(), lineage.blast_radius(target));
+            }
         }
-        if !artifacts.row_diffs.contains_key(target) {
-            let base_snap = base_snapshots.get(target).copied().flatten();
-            let rdiff = if base_snap.is_some() {
-                bridge.diff_branch(target, &branch_name, 20).await?
-            } else {
-                DiffPreview::default()
-            };
-            artifacts.row_diffs.insert(target.clone(), rdiff);
-        }
-        if !artifacts.blast_radius.contains_key(target) {
-            artifacts
-                .blast_radius
-                .insert(target.clone(), lineage.blast_radius(target));
-        }
+        Ok((wf_runs, artifacts))
     }
+    .await;
+
+    // Control branches are only needed for the diff.
+    for (t, b) in &control_branches {
+        let _ = bridge.drop_branch(t, b).await;
+    }
+    let (wf_runs, artifacts) = fill?;
 
     let guardrail_report = match artifacts.guardrail_report {
         Some(rep) => rep,
-        None => {
-            let t_inputs = targets
-                .iter()
-                .map(|t| TargetGuardrailInput {
-                    target: t.clone(),
-                    schema_diff: artifacts
-                        .schema_diffs
-                        .get(t)
-                        .cloned()
-                        .unwrap_or_else(SchemaDiff::none),
-                    base_rows: base_rows.get(t).copied(),
-                    head_rows: head_rows.get(t).copied(),
-                })
-                .collect();
-            evaluate_guardrails(
-                &ctx.db,
-                &GuardrailEvalInput {
-                    catalog_id: ctx.catalog_id.to_string(),
-                    targets: t_inputs,
-                    bundle_signed: true,
-                    signer_status: Some(verified.key_status),
-                    signature_error: None,
-                    gates_passed: gate_failures.is_empty(),
-                    gate_failures: gate_failures.clone(),
-                    git_provenance: manifest.git.clone(),
-                    branch_created_at: now,
-                    now,
-                    approvals: vec![],
-                    schema_change_approved: false,
-                    author: Some(req.author.clone()),
-                },
-            )?
-        }
+        None => evaluate_guardrails(
+            &ctx.db,
+            &GuardrailEvalInput {
+                catalog_id: ctx.catalog_id.to_string(),
+                targets: target_inputs(
+                    &targets,
+                    &artifacts.schema_diffs,
+                    &base_rows,
+                    &head_rows,
+                    &weakened_checks,
+                ),
+                bundle_signed: true,
+                signer_status: Some(verified.key_status),
+                signature_error: None,
+                gates_passed: gate_failures.is_empty(),
+                gate_failures: gate_failures.clone(),
+                git_provenance: manifest.git.clone(),
+                branch_created_at: spec.branch_created_at,
+                now: Utc::now(),
+                approvals: spec.approvals.clone(),
+                schema_change_approved: !spec.approvals.is_empty(),
+                author: Some(spec.author.to_string()),
+            },
+        )?,
     };
 
-    // 7. Compute unified code diff vs main's Puffin bundle
+    let base_bundles: BTreeMap<String, Bundle> = bases
+        .iter()
+        .filter_map(|(t, b)| b.bundle.clone().map(|bb| (t.clone(), bb)))
+        .collect();
     let code_diffs = compute_code_diffs(&manifest, bundle, &base_bundles);
-
-    let policy = resolve_guardrail(&ctx.db, ctx.catalog_id, &targets)?;
-    let expires_at = (now + Duration::hours(policy.max_branch_age_hours.max(1))).to_rfc3339();
-    let all_wf_passed = wf_runs.iter().all(|r| r.run.status == "PASSED");
-    let status = if guardrail_report.passed && gate_failures.is_empty() && all_wf_passed {
-        "READY"
-    } else {
-        "BLOCKED"
-    }
-    .to_string();
+    let workflows_passed = wf_runs.iter().all(|r| r.run.status == "PASSED");
+    let status = derive_status(Some(&guardrail_report), &gate_failures, workflows_passed);
 
     let diff_summary = PrDiffSummary {
         code_diffs,
@@ -350,9 +684,62 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
         guardrails: Some(guardrail_report),
         base_rows,
         head_rows,
-        check_reproduces: req.check_reproduces,
+        check_reproduces: spec.check_reproduces,
+        weakened_checks,
+        comparison,
+        workflows_passed,
     };
 
+    Ok(CandidateOutcome {
+        targets,
+        manifest,
+        bundle_sha,
+        base_snapshots,
+        head_snapshots,
+        diff_summary,
+        blast_radius: artifacts.blast_radius,
+        workflow_runs: wf_runs,
+        status,
+    })
+}
+
+pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDetails> {
+    // Verify before allocating a PR number.
+    let verified = verify_bundle(&req.payload, &req.signed_props, ctx.keyring, None, false)?;
+    let bundle_sha = verified.bundle.sha256()?;
+
+    let pr_number = ctx.db.next_pr_number()?;
+    let pr_id = StateDb::new_id();
+    let branch_name = if req.is_ab_trial {
+        format!("try_{}", &bundle_sha[..12])
+    } else if let Some(ref b) = req.branch_name {
+        validate_identifier(b, false)?;
+        b.clone()
+    } else {
+        format!("pr_{pr_number}")
+    };
+
+    let now = Utc::now();
+    let out = build_and_evaluate(
+        ctx,
+        CandidateSpec {
+            pr_id: &pr_id,
+            pr_number,
+            branch_name: &branch_name,
+            payload: &req.payload,
+            signed_props: &req.signed_props,
+            author: &req.author,
+            approvals: vec![],
+            branch_created_at: now,
+            check_reproduces: req.check_reproduces,
+            lineage_override: req.lineage_override,
+        },
+    )
+    .await?;
+
+    let policy = resolve_guardrail(&ctx.db, ctx.catalog_id, &out.targets)?;
+    let expires_at = (now + Duration::hours(policy.max_branch_age_hours.max(1))).to_rfc3339();
+    let git = out.manifest.git.clone();
     let pr = PullRequestRecord {
         id: pr_id,
         number: pr_number,
@@ -360,23 +747,23 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
         description: req.description,
         catalog_id: ctx.catalog_id.to_string(),
         author: req.author,
-        status,
+        status: out.status.to_string(),
         branch_name,
-        targets_json: serde_json::to_value(&targets)?,
-        base_snapshots_json: serde_json::to_value(&base_snapshots)?,
-        head_snapshots_json: serde_json::to_value(&head_snapshots)?,
-        bundle_sha256: bundle_sha,
+        targets_json: serde_json::to_value(&out.targets)?,
+        base_snapshots_json: serde_json::to_value(&out.base_snapshots)?,
+        head_snapshots_json: serde_json::to_value(&out.head_snapshots)?,
+        bundle_sha256: out.bundle_sha,
         git_repo_id: req
             .git_repo_id
-            .or_else(|| manifest.git.as_ref().map(|g| g.repo_id.clone())),
+            .or_else(|| git.as_ref().map(|g| g.repo_id.clone())),
         git_ref: req
             .git_ref
-            .or_else(|| manifest.git.as_ref().and_then(|g| g.branch.clone())),
+            .or_else(|| git.as_ref().and_then(|g| g.branch.clone())),
         git_commit_sha: req
             .git_commit_sha
-            .or_else(|| manifest.git.as_ref().map(|g| g.commit_sha.clone())),
-        diff_summary_json: serde_json::to_value(&diff_summary)?,
-        blast_radius_json: serde_json::to_value(&artifacts.blast_radius)?,
+            .or_else(|| git.as_ref().map(|g| g.commit_sha.clone())),
+        diff_summary_json: serde_json::to_value(&out.diff_summary)?,
+        blast_radius_json: serde_json::to_value(&out.blast_radius)?,
         approvals_json: serde_json::json!([]),
         expires_at: Some(expires_at),
         created_at: now.to_rfc3339(),
@@ -387,14 +774,14 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
 
     Ok(PrDetails {
         pr,
-        diff_summary,
-        blast_radius: artifacts.blast_radius,
-        workflow_runs: wf_runs,
+        diff_summary: out.diff_summary,
+        blast_radius: out.blast_radius,
+        workflow_runs: out.workflow_runs,
     })
 }
 
-/// Build multiple A/B candidate releases on ephemeral `try_<sha12>` branches and compare each
-/// against live `main`.
+/// Build several candidate releases on ephemeral `try_<sha12>` branches and compare each with
+/// live `main` (experimental).
 pub async fn open_ab_trial(
     ctx: &CicdContext<'_>,
     title_prefix: &str,
@@ -413,7 +800,7 @@ pub async fn open_ab_trial(
                     idx + 1,
                     manifest.version
                 ),
-                description: format!("A/B trial candidate v{}", manifest.version),
+                description: format!("Candidate v{}", manifest.version),
                 author: author.to_string(),
                 payload,
                 signed_props,
@@ -448,18 +835,22 @@ pub async fn open_ab_trial(
     Ok(results)
 }
 
+fn load_pr(db: &StateDb, id_or_num: &str) -> Result<PullRequestRecord> {
+    db.get_pull_request(id_or_num)?
+        .ok_or_else(|| IceAgeError::NotFound(format!("pull request {id_or_num} not found")))
+}
+
 pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullRequestRecord> {
     let approver_clean = approver.trim();
     if approver_clean.is_empty() {
         return Err(IceAgeError::InvalidInput("approver cannot be empty".into()));
     }
-    let mut pr = db
-        .get_pull_request(id_or_num)?
-        .ok_or_else(|| IceAgeError::NotFound(format!("pull request {id_or_num:?} not found")))?;
-    if matches!(pr.status.as_str(), "MERGED" | "CLOSED" | "REJECTED") {
+    let mut pr = load_pr(db, id_or_num)?;
+    if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
-            "cannot approve PR #{} with status {}",
-            pr.number, pr.status
+            "cannot approve PR #{} because it is {}",
+            pr.number,
+            pr.status.to_ascii_lowercase()
         )));
     }
 
@@ -473,13 +864,16 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         )));
     }
 
-    let mut approvals: Vec<String> =
-        serde_json::from_value(pr.approvals_json.clone()).unwrap_or_default();
-    if !approvals.iter().any(|a| a == approver_clean) {
-        approvals.push(approver_clean.to_string());
+    let mut approvals = parse_approvals(&pr.approvals_json);
+    if !approvals.iter().any(|a| a.approver == approver_clean) {
+        approvals.push(Approval {
+            approver: approver_clean.to_string(),
+            approved_at: Some(Utc::now().to_rfc3339()),
+        });
     }
     pr.approvals_json = serde_json::to_value(&approvals)?;
     pr.updated_at = Utc::now().to_rfc3339();
+    let names: Vec<String> = approvals.iter().map(|a| a.approver.clone()).collect();
 
     // Re-evaluate guardrails with updated approvals
     if let Ok(mut diff_summary) =
@@ -488,39 +882,29 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
-        let t_inputs = targets
-            .iter()
-            .map(|t| TargetGuardrailInput {
-                target: t.clone(),
-                schema_diff: diff_summary
-                    .schema_diffs
-                    .get(t)
-                    .cloned()
-                    .unwrap_or_else(SchemaDiff::none),
-                base_rows: diff_summary.base_rows.get(t).copied(),
-                head_rows: diff_summary.head_rows.get(t).copied(),
-            })
-            .collect();
-
         let prev_violations = diff_summary
             .guardrails
             .as_ref()
-            .map(|g| g.violations.as_slice())
-            .unwrap_or(&[]);
-
+            .map(|g| g.violations.clone())
+            .unwrap_or_default();
         let (bundle_signed, signer_status, signature_error) =
             infer_signer_state_from_guardrails(diff_summary.guardrails.as_ref());
         let prev_had_gate_violation = prev_violations
             .iter()
             .any(|v| v.rule == "require_gates_pass");
         let gates_passed = diff_summary.gate_failures.is_empty() && !prev_had_gate_violation;
-        let schema_change_approved = approvals.iter().any(|a| !a.trim().is_empty());
 
         let mut report = evaluate_guardrails(
             db,
             &GuardrailEvalInput {
                 catalog_id: pr.catalog_id.clone(),
-                targets: t_inputs,
+                targets: target_inputs(
+                    &targets,
+                    &diff_summary.schema_diffs,
+                    &diff_summary.base_rows,
+                    &diff_summary.head_rows,
+                    &diff_summary.weakened_checks,
+                ),
                 bundle_signed,
                 signer_status,
                 signature_error,
@@ -529,20 +913,15 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
                 git_provenance: diff_summary.git_provenance.clone(),
                 branch_created_at: created_at,
                 now: Utc::now(),
-                approvals,
-                schema_change_approved,
+                schema_change_approved: !names.is_empty(),
+                approvals: names,
                 author: Some(pr.author.clone()),
             },
         )?;
 
-        // Preserve any non-approval violations (e.g. signer/gate/git-clean/branch-age)
-        // from the prior evaluation that cannot be cleared solely by PR approval.
-        for prev_v in prev_violations {
-            let is_approval_rule = matches!(
-                prev_v.rule.as_str(),
-                "require_approvals" | "schema_change_policy"
-            );
-            if !is_approval_rule
+        // Keep violations an approval cannot clear (signer, gates, git-clean, branch age).
+        for prev_v in &prev_violations {
+            if !is_review_pending(prev_v)
                 && !report
                     .violations
                     .iter()
@@ -552,13 +931,14 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
             }
         }
         report.passed = report.violations.is_empty();
-
-        pr.status = if report.passed && gates_passed {
-            "READY"
-        } else {
-            "BLOCKED"
+        if pr.status != PR_OUT_OF_DATE {
+            pr.status = derive_status(
+                Some(&report),
+                &diff_summary.gate_failures,
+                diff_summary.workflows_passed,
+            )
+            .to_string();
         }
-        .to_string();
         diff_summary.guardrails = Some(report);
         pr.diff_summary_json = serde_json::to_value(&diff_summary)?;
     }
@@ -593,128 +973,150 @@ fn infer_signer_state_from_guardrails(
     (true, Some(KeyStatus::Active), None)
 }
 
-pub async fn recheck_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PrDetails> {
-    let mut pr = ctx
-        .db
-        .get_pull_request(id_or_num)?
-        .ok_or_else(|| IceAgeError::NotFound(format!("pull request {id_or_num:?} not found")))?;
-    if matches!(pr.status.as_str(), "MERGED" | "CLOSED" | "REJECTED") {
+/// Targets whose `main` moved since the PR branch was built: `(target, built_on, main_now)`.
+pub async fn stale_targets(
+    rest: &IcebergRestClient,
+    pr: &PullRequestRecord,
+) -> Result<Vec<(String, Option<i64>, Option<i64>)>> {
+    let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone()).unwrap_or_default();
+    let base_snapshots: BTreeMap<String, Option<i64>> =
+        serde_json::from_value(pr.base_snapshots_json.clone()).unwrap_or_default();
+    let mut out = Vec::new();
+    for t in targets {
+        let current = match rest.load_table_fqn(&t).await {
+            Ok(l) => l.metadata.current_snapshot().map(|s| s.snapshot_id),
+            Err(IceAgeError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let expected = base_snapshots.get(&t).copied().flatten();
+        if current != expected {
+            out.push((t, expected, current));
+        }
+    }
+    Ok(out)
+}
+
+fn describe_snapshot(id: Option<i64>) -> String {
+    id.map(|v| v.to_string())
+        .unwrap_or_else(|| "no snapshot".into())
+}
+
+/// Rebuild the PR branch on top of current `main` with the PR's code, then re-run its checks.
+/// Approvals are kept: the code under review has not changed.
+pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PrDetails> {
+    let mut pr = load_pr(&ctx.db, id_or_num)?;
+    if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
-            "cannot recheck PR #{} with status {}",
-            pr.number, pr.status
+            "PR #{} is {}; only open PRs can be updated",
+            pr.number,
+            pr.status.to_ascii_lowercase()
         )));
     }
-
     let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone())?;
-    let base_snapshots: BTreeMap<String, Option<i64>> =
-        serde_json::from_value(pr.base_snapshots_json.clone())?;
     let head_snapshots: BTreeMap<String, i64> =
         serde_json::from_value(pr.head_snapshots_json.clone())?;
-    let approvals: Vec<String> =
-        serde_json::from_value(pr.approvals_json.clone()).unwrap_or_default();
-    let prev_summary: PrDiffSummary = serde_json::from_value(pr.diff_summary_json.clone())?;
-
+    let prev_summary: Option<PrDiffSummary> =
+        serde_json::from_value(pr.diff_summary_json.clone()).ok();
     let primary = targets
         .first()
         .ok_or_else(|| IceAgeError::InvalidInput("PR has no targets".into()))?;
     let head_snap = head_snapshots
         .get(primary)
         .copied()
-        .ok_or_else(|| IceAgeError::NotFound("PR missing head snapshot".into()))?;
+        .ok_or_else(|| IceAgeError::NotFound("PR has no built branch snapshot".into()))?;
     let loaded = ctx.rest.load_table_fqn(primary).await?;
     let code = find_code(ctx.router, &loaded.metadata, Some(head_snap))
         .await?
         .map_err(|r| IceAgeError::NotFound(r.message()))?;
+    let signed = signed_only(&code.properties);
 
-    let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-    let lineage = build_catalog_lineage(ctx.rest, ctx.router, ctx.catalog_id)
-        .await
-        .unwrap_or_default();
-
-    let mut wf_ctx = WorkflowBundleContext {
-        catalog_id: ctx.catalog_id,
-        branch: pr.branch_name.clone(),
-        pr_id: Some(pr.id.clone()),
-        payload: &code.payload,
-        signed_props: &code.properties,
-        rest: ctx.rest,
-        router: ctx.router,
-        sail: ctx.sail,
-        keyring: ctx.keyring,
-        plugins: ctx.plugins.clone(),
-        lineage: Some(&lineage),
-        approvals: approvals.clone(),
-        branch_created_at: created_at,
-        precomputed_build: None,
-        base_snapshots,
-        base_rows: prev_summary.base_rows.clone(),
-        polyglot: ctx.polyglot.clone(),
-    };
-
-    let (wf_runs, artifacts) = ctx
-        .workflows
-        .trigger_matching("pull_request", Some(&pr.branch_name), &mut wf_ctx)
-        .await?;
-
-    let (new_head_snapshots, new_head_rows, new_gate_failures) =
-        if let Some(ref build_res) = artifacts.build_result {
-            let mut snaps = BTreeMap::new();
-            let mut rows = BTreeMap::new();
-            let mut failures = Vec::new();
-            for o in &build_res.outputs {
-                snaps.insert(o.target.clone(), o.snapshot_id);
-                rows.insert(o.target.clone(), o.rows as i64);
-                for f in &o.gate_failures {
-                    failures.push(format!("{}: {f}", o.target));
-                }
-            }
-            (snaps, rows, failures)
-        } else {
-            (
-                head_snapshots,
-                prev_summary.head_rows,
-                prev_summary.gate_failures,
-            )
-        };
-    pr.head_snapshots_json = serde_json::to_value(&new_head_snapshots)?;
-
-    let all_wf_passed = wf_runs.iter().all(|r| r.run.status == "PASSED");
-    let guardrails_passed = artifacts
-        .guardrail_report
-        .as_ref()
-        .map(|g| g.passed)
-        .unwrap_or(true);
-    pr.status = if guardrails_passed && new_gate_failures.is_empty() && all_wf_passed {
-        "READY"
-    } else {
-        "BLOCKED"
+    // Rebuild from current main: drop the old branch first.
+    let bridge = ctx.bridge();
+    for t in &targets {
+        match bridge.drop_branch(t, &pr.branch_name).await {
+            Ok(()) | Err(IceAgeError::NotFound(_)) => {}
+            Err(e) => tracing::warn!("drop_branch({t}, {}) before rebuild: {e}", pr.branch_name),
+        }
     }
-    .to_string();
-    pr.updated_at = Utc::now().to_rfc3339();
 
-    let updated_summary = PrDiffSummary {
-        code_diffs: prev_summary.code_diffs,
-        schema_diffs: artifacts.schema_diffs,
-        row_diffs: artifacts.row_diffs,
-        git_provenance: artifacts.git_provenance.or(prev_summary.git_provenance),
-        gate_failures: new_gate_failures,
-        guardrails: artifacts.guardrail_report,
-        base_rows: prev_summary.base_rows,
-        head_rows: new_head_rows,
-        check_reproduces: prev_summary.check_reproduces,
-    };
-    pr.diff_summary_json = serde_json::to_value(&updated_summary)?;
-    pr.blast_radius_json = serde_json::to_value(&artifacts.blast_radius)?;
+    let now = Utc::now();
+    let out = build_and_evaluate(
+        ctx,
+        CandidateSpec {
+            pr_id: &pr.id,
+            pr_number: pr.number,
+            branch_name: &pr.branch_name,
+            payload: &code.payload,
+            signed_props: &signed,
+            author: &pr.author,
+            approvals: approver_names(&pr.approvals_json),
+            branch_created_at: now,
+            check_reproduces: prev_summary.map(|s| s.check_reproduces).unwrap_or(false),
+            lineage_override: None,
+        },
+    )
+    .await?;
+
+    let policy = resolve_guardrail(&ctx.db, ctx.catalog_id, &out.targets)?;
+    pr.status = out.status.to_string();
+    pr.base_snapshots_json = serde_json::to_value(&out.base_snapshots)?;
+    pr.head_snapshots_json = serde_json::to_value(&out.head_snapshots)?;
+    pr.diff_summary_json = serde_json::to_value(&out.diff_summary)?;
+    pr.blast_radius_json = serde_json::to_value(&out.blast_radius)?;
+    pr.expires_at = Some((now + Duration::hours(policy.max_branch_age_hours.max(1))).to_rfc3339());
+    pr.updated_at = now.to_rfc3339();
     ctx.db.upsert_pull_request(&pr)?;
 
     Ok(PrDetails {
         pr,
-        diff_summary: updated_summary,
-        blast_radius: artifacts.blast_radius,
-        workflow_runs: wf_runs,
+        diff_summary: out.diff_summary,
+        blast_radius: out.blast_radius,
+        workflow_runs: out.workflow_runs,
     })
+}
+
+/// Re-run the PR's checks. The branch is always rebuilt on top of current `main`, so a PR whose
+/// base went stale is brought up to date as part of the recheck.
+pub async fn recheck_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PrDetails> {
+    let pr = load_pr(&ctx.db, id_or_num)?;
+    if !is_open_status(&pr.status) {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} is {}; only open PRs can be rechecked",
+            pr.number,
+            pr.status.to_ascii_lowercase()
+        )));
+    }
+    update_pr_branch(ctx, id_or_num).await
+}
+
+/// Mark an open PR `OUT_OF_DATE` when `main` moved since its branch was built, or restore its
+/// evaluated status when it is current again. Returns the (possibly updated) record.
+pub async fn refresh_out_of_date(
+    db: &StateDb,
+    rest: &IcebergRestClient,
+    mut pr: PullRequestRecord,
+) -> Result<PullRequestRecord> {
+    if !is_open_status(&pr.status) {
+        return Ok(pr);
+    }
+    let stale = !stale_targets(rest, &pr).await?.is_empty();
+    let new_status = if stale {
+        PR_OUT_OF_DATE.to_string()
+    } else if matches!(pr.status.as_str(), PR_OUT_OF_DATE | "BLOCKED" | "OPEN") {
+        match serde_json::from_value::<PrDiffSummary>(pr.diff_summary_json.clone()) {
+            Ok(s) => derive_status(s.guardrails.as_ref(), &s.gate_failures, s.workflows_passed)
+                .to_string(),
+            Err(_) => pr.status.clone(),
+        }
+    } else {
+        pr.status.clone()
+    };
+    if new_status != pr.status {
+        pr.status = new_status;
+        pr.updated_at = Utc::now().to_rfc3339();
+        db.upsert_pull_request(&pr)?;
+    }
+    Ok(pr)
 }
 
 pub async fn close_pr(
@@ -722,24 +1124,16 @@ pub async fn close_pr(
     id_or_num: &str,
     reject: bool,
 ) -> Result<PullRequestRecord> {
-    let mut pr = ctx
-        .db
-        .get_pull_request(id_or_num)?
-        .ok_or_else(|| IceAgeError::NotFound(format!("pull request {id_or_num:?} not found")))?;
-    if pr.status == "MERGED" {
+    let mut pr = load_pr(&ctx.db, id_or_num)?;
+    if pr.status == PR_MERGED {
         return Err(IceAgeError::Conflict(format!(
-            "PR #{} is already MERGED; use revert instead",
+            "PR #{} is already merged; revert the table instead",
             pr.number
         )));
     }
 
     let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone()).unwrap_or_default();
-    let bridge = CatalogBridge {
-        catalog_id: ctx.catalog_id,
-        rest: ctx.rest,
-        router: ctx.router,
-        sail: ctx.sail,
-    };
+    let bridge = ctx.bridge();
     for target in &targets {
         match bridge.drop_branch(target, &pr.branch_name).await {
             Ok(()) | Err(IceAgeError::NotFound(_)) => {}
@@ -749,21 +1143,20 @@ pub async fn close_pr(
         }
     }
 
-    pr.status = if reject { "REJECTED" } else { "CLOSED" }.to_string();
+    pr.status = if reject { PR_REJECTED } else { PR_CLOSED }.to_string();
+    pr.expires_at = None;
     pr.updated_at = Utc::now().to_rfc3339();
     ctx.db.upsert_pull_request(&pr)?;
     Ok(pr)
 }
 
 pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequestRecord> {
-    let mut pr = ctx
-        .db
-        .get_pull_request(id_or_num)?
-        .ok_or_else(|| IceAgeError::NotFound(format!("pull request {id_or_num:?} not found")))?;
-    if matches!(pr.status.as_str(), "MERGED" | "CLOSED" | "REJECTED") {
+    let mut pr = load_pr(&ctx.db, id_or_num)?;
+    if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
-            "PR #{} cannot be merged in status {}",
-            pr.number, pr.status
+            "PR #{} cannot be merged because it is {}",
+            pr.number,
+            pr.status.to_ascii_lowercase()
         )));
     }
 
@@ -772,20 +1165,21 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         serde_json::from_value(pr.base_snapshots_json.clone())?;
     let head_snapshots: BTreeMap<String, i64> =
         serde_json::from_value(pr.head_snapshots_json.clone())?;
-    let approvals: Vec<String> =
-        serde_json::from_value(pr.approvals_json.clone()).unwrap_or_default();
+    let approvals = approver_names(&pr.approvals_json);
     let diff_summary: PrDiffSummary = serde_json::from_value(pr.diff_summary_json.clone())?;
 
-    // 1. Check base snapshot freshness across ALL targets
-    for target in &targets {
-        let loaded = ctx.rest.load_table_fqn(target).await?;
-        let current_main = loaded.metadata.current_snapshot().map(|s| s.snapshot_id);
-        let expected_base = base_snapshots.get(target).copied().flatten();
-        if current_main != expected_base {
-            return Err(IceAgeError::Conflict(format!(
-                "base snapshot on {target} is stale: expected {expected_base:?}, current main is {current_main:?}"
-            )));
-        }
+    // 1. main must not have moved since the branch was built.
+    let stale = stale_targets(ctx.rest, &pr).await?;
+    if let Some((target, expected, current)) = stale.first() {
+        pr.status = PR_OUT_OF_DATE.to_string();
+        pr.updated_at = Utc::now().to_rfc3339();
+        let _ = ctx.db.upsert_pull_request(&pr);
+        return Err(IceAgeError::Conflict(format!(
+            "main on {target} has moved since PR #{} was built (built on snapshot {}, main is now {}). Update the branch, then merge.",
+            pr.number,
+            describe_snapshot(*expected),
+            describe_snapshot(*current)
+        )));
     }
 
     // 2. Load attached bundle from branch snapshot and verify signature + keyring state
@@ -795,7 +1189,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     let primary_head = head_snapshots
         .get(primary)
         .copied()
-        .ok_or_else(|| IceAgeError::NotFound("PR missing head snapshot".into()))?;
+        .ok_or_else(|| IceAgeError::NotFound("PR has no built branch snapshot".into()))?;
     let primary_loaded = ctx.rest.load_table_fqn(primary).await?;
     let code = find_code(ctx.router, &primary_loaded.metadata, Some(primary_head))
         .await?
@@ -807,30 +1201,21 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
             Err(e) => (false, None, Some(e.to_string()), None),
         };
 
-    // 3. Evaluate all 7 guardrails fresh at merge time (including branch age & approvals)
+    // 3. Evaluate every guardrail again at merge time (branch age and approvals included)
     let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
-    let t_inputs = targets
-        .iter()
-        .map(|t| TargetGuardrailInput {
-            target: t.clone(),
-            schema_diff: diff_summary
-                .schema_diffs
-                .get(t)
-                .cloned()
-                .unwrap_or_else(SchemaDiff::none),
-            base_rows: diff_summary.base_rows.get(t).copied(),
-            head_rows: diff_summary.head_rows.get(t).copied(),
-        })
-        .collect();
-
-    let schema_change_approved = approvals.iter().any(|a| !a.trim().is_empty());
     let report = evaluate_guardrails(
         &ctx.db,
         &GuardrailEvalInput {
             catalog_id: ctx.catalog_id.to_string(),
-            targets: t_inputs,
+            targets: target_inputs(
+                &targets,
+                &diff_summary.schema_diffs,
+                &diff_summary.base_rows,
+                &diff_summary.head_rows,
+                &diff_summary.weakened_checks,
+            ),
             bundle_signed,
             signer_status,
             signature_error,
@@ -842,8 +1227,8 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
                 .or_else(|| manifest_opt.as_ref().and_then(|m| m.git.clone())),
             branch_created_at: created_at,
             now: Utc::now(),
+            schema_change_approved: !approvals.is_empty(),
             approvals,
-            schema_change_approved,
             author: Some(pr.author.clone()),
         },
     )?;
@@ -869,12 +1254,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     ctx.hooks.run_hooks("pre-merge", &hook_ctx).await?;
 
     // 5. Fast-forward `main` on all targets (keep ephemeral branch until post-merge succeeds)
-    let bridge = CatalogBridge {
-        catalog_id: ctx.catalog_id,
-        rest: ctx.rest,
-        router: ctx.router,
-        sail: ctx.sail,
-    };
+    let bridge = ctx.bridge();
     for target in &targets {
         let expected_base = base_snapshots.get(target).copied().flatten();
         bridge
@@ -882,8 +1262,8 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
             .await?;
     }
 
-    // 6. Run post-merge hooks + manifest `after` rules + `reproduces` check
-    //    (atomic rollback of ALL targets + hold + critical alert on critical failure!)
+    // 6. Post-merge hooks + manifest `after` rules + `reproduces` check
+    //    (rollback of ALL targets + hold + critical alert on critical failure)
     let mut non_null_bases = BTreeMap::new();
     for (t, snap_opt) in &base_snapshots {
         if let Some(sid) = snap_opt {
@@ -916,7 +1296,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         )
         .await
     {
-        pr.status = "BLOCKED".to_string();
+        pr.status = PR_CHECKS_FAILING.to_string();
         pr.updated_at = Utc::now().to_rfc3339();
         let _ = ctx.db.upsert_pull_request(&pr);
         return Err(err);
@@ -928,7 +1308,8 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     }
 
     let now_str = Utc::now().to_rfc3339();
-    pr.status = "MERGED".to_string();
+    pr.status = PR_MERGED.to_string();
+    pr.expires_at = None;
     pr.updated_at = now_str.clone();
     pr.merged_at = Some(now_str);
     ctx.db.upsert_pull_request(&pr)?;
@@ -1040,8 +1421,19 @@ pub async fn revert_table(
         category: AlertCategory::Migration,
         catalog_id: Some(ctx.catalog_id.to_string()),
         asset_fqn: targets.first().cloned(),
-        title: format!("1-commit revert executed on {}", targets.join(", ")),
-        message: format!("Rolled back {:?} (hold={hold})", plan),
+        title: format!("Reverted {}", targets.join(", ")),
+        message: format!(
+            "Rolled back {}{}",
+            plan.iter()
+                .map(|(t, s)| format!("{t} to snapshot {s}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if hold {
+                "; scheduled runs are on hold"
+            } else {
+                ""
+            }
+        ),
         details_json: serde_json::json!({
             "reverted_targets": plan,
             "hold_applied": hold,
@@ -1381,8 +1773,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Blocked on require_approval schema change policy until approved
-        assert_eq!(pr1.pr.status, "BLOCKED");
+        // Awaiting review: the require_approval schema change policy needs an approval
+        assert_eq!(pr1.pr.status, PR_AWAITING_REVIEW);
         assert!(!pr1.diff_summary.code_diffs.is_empty());
         assert_eq!(
             pr1.diff_summary.schema_diffs["mart.orders_out"].classification,
@@ -1753,7 +2145,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(details.pr.status, "BLOCKED");
+        assert_eq!(details.pr.status, PR_AWAITING_REVIEW);
 
         // merge_pr MUST block unapproved schema changes even when require_approvals == 0
         let err = merge_pr(&ctx, &details.pr.id).await.unwrap_err();
@@ -1820,8 +2212,12 @@ mod tests {
         assert!(matches!(err, IceAgeError::Forbidden(_)), "err={err:?}");
 
         let ok = approve_pr(&db, "pr-indep-1", "bob").unwrap();
-        let approvals: Vec<String> = serde_json::from_value(ok.approvals_json).unwrap();
-        assert_eq!(approvals, vec!["bob"]);
+        assert_eq!(approver_names(&ok.approvals_json), vec!["bob"]);
+        let detail = parse_approvals(&ok.approvals_json);
+        assert!(
+            detail[0].approved_at.is_some(),
+            "approval records when it was given"
+        );
     }
 
     #[tokio::test]
@@ -1928,10 +2324,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(details.pr.status, "BLOCKED");
+        assert_eq!(details.pr.status, PR_CHECKS_FAILING);
 
         let after_approve = approve_pr(&db, &details.pr.id, "reviewer1").unwrap();
-        assert_eq!(after_approve.status, "BLOCKED");
+        assert_eq!(after_approve.status, PR_CHECKS_FAILING);
         let summary: PrDiffSummary =
             serde_json::from_value(after_approve.diff_summary_json).unwrap();
         let report = summary.guardrails.unwrap();
@@ -2108,5 +2504,393 @@ mod tests {
         assert_eq!(meta.current_snapshot().unwrap().snapshot_id, base_snap);
         assert!(meta.is_held());
         assert!(meta.refs.contains_key(&details.pr.branch_name));
+    }
+
+    fn make_filter_bundle(version: &str, target: &str, skip_id: Option<i64>) -> Bundle {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "orders_out",
+                "version": version,
+                "kind": "exec",
+                "runtime": "python",
+                "protocol": "jsonl",
+                "target": target,
+                "entrypoint": "run.py",
+                "inputs": {"src": "raw.orders"},
+            }))
+            .unwrap(),
+        );
+        let skip = skip_id
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "None".into());
+        let script = format!(
+            "import json, os, sys\nwith open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:\n    for line in f:\n        r = json.loads(line)\n        if r['id'] == {skip}:\n            continue\n        sys.stdout.write(json.dumps({{'id': r['id'], 'val': r['val']}}) + '\\n')\n"
+        );
+        files.insert("run.py".into(), script.into_bytes());
+        Bundle::new(files).unwrap()
+    }
+
+    fn id_val_batch(ids: &[i64]) -> RecordBatch {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(
+                    ids.iter().map(|i| i * 10).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Inputs gained a row after main was built. The PR's row diff must count only the effect of
+    /// the code change (one filtered row), not the new input row.
+    #[tokio::test]
+    async fn pr_row_diff_rebuilds_main_on_the_same_inputs() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _state) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = signing_key_from_hex(&priv_hex).unwrap();
+
+        let in1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[id_val_batch(&[1, 2])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let b1 = make_filter_bundle("1.0.0", "mart.orders_out", None);
+        let p1 = sign_bundle(&b1, &sk).unwrap();
+        let main_snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.orders_out",
+            Some("main"),
+            &[id_val_batch(&[1, 2])],
+            p1.clone(),
+        )
+        .await
+        .unwrap();
+        let mut blob = p1.clone();
+        blob.insert("inputs".into(), serde_json::json!({"src": in1}).to_string());
+        attach_code(
+            &rest,
+            &router,
+            "mart.orders_out",
+            main_snap,
+            b1.pack().unwrap(),
+            blob,
+        )
+        .await
+        .unwrap();
+        // The input moves on after main was built.
+        let in2 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let ctx = CicdContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+        let b2 = make_filter_bundle("2.0.0", "mart.orders_out", Some(2));
+        let p2 = sign_bundle(&b2, &sk).unwrap();
+        let details = open_pr(
+            &ctx,
+            OpenPrRequest {
+                title: "Drop order 2".into(),
+                description: String::new(),
+                author: "alice".into(),
+                payload: b2.pack().unwrap(),
+                signed_props: p2,
+                branch_name: None,
+                git_repo_id: None,
+                git_ref: None,
+                git_commit_sha: None,
+                is_ab_trial: false,
+                check_reproduces: false,
+                lineage_override: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let t = "mart.orders_out";
+        let cmp = &details.diff_summary.comparison[t];
+        assert_eq!(cmp.mode, "control_rebuild", "{cmp:?}");
+        assert_eq!(cmp.candidate_inputs.get("src"), Some(&in2));
+        assert_eq!(
+            cmp.main_inputs.as_ref().and_then(|m| m.get("src")),
+            Some(&in1)
+        );
+        let rd = &details.diff_summary.row_diffs[t];
+        assert_eq!(
+            rd.symmetric_diff_count, 1,
+            "only the filtered row counts; the new input row does not: {rd:?}"
+        );
+        assert_eq!(details.diff_summary.base_rows[t], 3, "control rows");
+        assert_eq!(details.diff_summary.head_rows[t], 2);
+
+        let tbl = rest.load_table_fqn(t).await.unwrap();
+        assert!(
+            !tbl.metadata.refs.keys().any(|r| r.starts_with("ctl_")),
+            "control branch is dropped: {:?}",
+            tbl.metadata.refs.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tbl.metadata.current_snapshot().unwrap().snapshot_id,
+            main_snap
+        );
+        let head = details.pr.head_snapshots_json[t].as_i64().unwrap();
+        let head_snap = tbl
+            .metadata
+            .snapshots
+            .iter()
+            .find(|s| s.snapshot_id == head)
+            .unwrap();
+        let pins: BTreeMap<String, i64> = serde_json::from_str(
+            head_snap
+                .summary
+                .additional_properties
+                .get(iceage_storage::iceberg::SUMMARY_INPUTS)
+                .expect("table-code.inputs written to the snapshot summary"),
+        )
+        .unwrap();
+        assert_eq!(pins.get("src"), Some(&in2));
+    }
+
+    /// Iceberg keeps one current schema per table. Writing a wider schema to a PR branch must not
+    /// make main's later snapshots look wider, and merging the branch makes its schema current.
+    #[tokio::test]
+    async fn branch_writes_keep_main_snapshots_on_mains_schema() {
+        let (rest_url, _state) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+        let t = "mart.orders_out";
+        let narrow = id_val_batch(&[1, 2]);
+        let wide = {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("val", DataType::Int64, false),
+                Field::new("extra", DataType::Int64, true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(Int64Array::from(vec![10, 20])),
+                    Arc::new(Int64Array::from(vec![7, 7])),
+                ],
+            )
+            .unwrap()
+        };
+        let cols = |m: &iceage_storage::iceberg::TableMetadata, snap: i64| -> Vec<String> {
+            m.snapshot_schema(snap)
+                .unwrap()
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .collect()
+        };
+
+        let s1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            t,
+            Some("main"),
+            &[narrow.clone()],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let feat = write_arrow_snapshot(&rest, &router, t, Some("feat"), &[wide], BTreeMap::new())
+            .await
+            .unwrap();
+        let m = rest.load_table_fqn(t).await.unwrap().metadata;
+        assert_eq!(cols(&m, feat), vec!["id", "val", "extra"]);
+        assert_eq!(
+            m.current_schema().unwrap().fields.len(),
+            2,
+            "a branch write leaves the table's current schema on main's"
+        );
+
+        // A later main write (e.g. a scheduled run or hotfix) stays on the narrow schema.
+        let s2 = write_arrow_snapshot(&rest, &router, t, Some("main"), &[narrow], BTreeMap::new())
+            .await
+            .unwrap();
+        let m = rest.load_table_fqn(t).await.unwrap().metadata;
+        assert_eq!(cols(&m, s1), vec!["id", "val"]);
+        assert_eq!(cols(&m, s2), vec!["id", "val"]);
+
+        // Tags are immutable: re-tagging the same snapshot is a no-op, moving it is refused.
+        rest.create_tag(t, "v1", s1, None).await.unwrap();
+        rest.create_tag(t, "v1", s1, None).await.unwrap();
+        let err = rest.create_tag(t, "v1", s2, None).await.unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "err={err:?}");
+
+        // Merging the branch makes its schema current, in the same commit.
+        rest.fast_forward_branch(t, "feat", Some(s2)).await.unwrap();
+        let m = rest.load_table_fqn(t).await.unwrap().metadata;
+        assert_eq!(m.current_snapshot().unwrap().snapshot_id, feat);
+        assert_eq!(m.current_schema().unwrap().fields.len(), 3);
+    }
+
+    /// main moves after a PR is opened: the PR shows OUT_OF_DATE, merge is refused with a plain
+    /// message, and "Update branch" rebuilds it on the new main so it can merge.
+    #[tokio::test]
+    async fn out_of_date_pr_is_refused_then_merges_after_update_branch() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _state) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = signing_key_from_hex(&priv_hex).unwrap();
+        let t = "mart.orders_out";
+
+        let in1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let b1 = make_filter_bundle("1.0.0", t, None);
+        let p1 = sign_bundle(&b1, &sk).unwrap();
+        let main1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            t,
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3])],
+            p1.clone(),
+        )
+        .await
+        .unwrap();
+        let mut blob = p1.clone();
+        blob.insert("inputs".into(), serde_json::json!({"src": in1}).to_string());
+        attach_code(&rest, &router, t, main1, b1.pack().unwrap(), blob)
+            .await
+            .unwrap();
+
+        let ctx = CicdContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+        let b2 = make_filter_bundle("2.0.0", t, Some(2));
+        let p2 = sign_bundle(&b2, &sk).unwrap();
+        let opened = open_pr(
+            &ctx,
+            OpenPrRequest {
+                title: "Drop order 2".into(),
+                description: String::new(),
+                author: "alice".into(),
+                payload: b2.pack().unwrap(),
+                signed_props: p2,
+                branch_name: None,
+                git_repo_id: None,
+                git_ref: None,
+                git_commit_sha: None,
+                is_ab_trial: false,
+                check_reproduces: false,
+                lineage_override: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            opened.pr.status, PR_READY,
+            "{:?}",
+            opened.diff_summary.guardrails
+        );
+
+        // Someone else changes main (a hotfix).
+        let main2 = write_arrow_snapshot(
+            &rest,
+            &router,
+            t,
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3, 4])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let refreshed = refresh_out_of_date(&db, &rest, opened.pr.clone())
+            .await
+            .unwrap();
+        assert_eq!(refreshed.status, PR_OUT_OF_DATE);
+
+        let err = merge_pr(&ctx, &opened.pr.id).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "err={err:?}");
+        assert!(msg.contains("Update the branch"), "{msg}");
+        assert!(
+            !msg.contains("Some("),
+            "no debug formatting in user messages: {msg}"
+        );
+
+        let updated = update_pr_branch(&ctx, &opened.pr.id).await.unwrap();
+        assert_eq!(updated.pr.status, PR_READY);
+        let base: BTreeMap<String, Option<i64>> =
+            serde_json::from_value(updated.pr.base_snapshots_json.clone()).unwrap();
+        assert_eq!(base[t], Some(main2), "rebuilt on top of the new main");
+        assert!(updated.pr.expires_at.is_some());
+        let merged = merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert_eq!(merged.status, PR_MERGED);
+        assert!(merged.expires_at.is_none(), "merged PRs do not expire");
     }
 }

@@ -188,6 +188,14 @@ impl TableMetadata {
             .or_else(|| self.schemas.last())
     }
 
+    /// Schema recorded by a snapshot (falls back to the current schema when absent).
+    pub fn snapshot_schema(&self, snapshot_id: i64) -> Option<&IcebergSchema> {
+        self.snapshot_by_id(snapshot_id)
+            .and_then(|s| s.schema_id)
+            .and_then(|id| self.schemas.iter().find(|s| s.schema_id == id))
+            .or_else(|| self.current_schema())
+    }
+
     pub fn statistics_for(&self, snapshot_id: i64) -> Option<&StatisticsFileMetadata> {
         self.statistics
             .iter()
@@ -586,6 +594,21 @@ impl IcebergRestClient {
     ) -> Result<CommitTableResponse> {
         validate_identifier(tag, false)?;
         let (ns, table) = TableIdent::parse(fqn)?;
+        // Tags are immutable: refuse to re-point an existing tag (re-creating it on the same
+        // snapshot is a no-op success).
+        let loaded = self.load_table(&ns, &table).await?;
+        if let Some(existing) = loaded.metadata.refs.get(tag) {
+            if existing.snapshot_id == snapshot_id && existing.ref_type == "tag" {
+                return Ok(CommitTableResponse {
+                    metadata_location: loaded.metadata_location.unwrap_or_default(),
+                    metadata: loaded.metadata,
+                });
+            }
+            return Err(IceAgeError::Conflict(format!(
+                "ref {tag:?} already exists on {fqn} at snapshot {}; tags are immutable",
+                existing.snapshot_id
+            )));
+        }
         let mut update = serde_json::json!({
             "action": "set-snapshot-ref",
             "ref-name": tag,
@@ -628,14 +651,16 @@ impl IcebergRestClient {
                 "snapshot-id": expected,
             }));
         }
+        let mut updates = vec![serde_json::json!({
+            "action": "set-snapshot-ref",
+            "ref-name": "main",
+            "type": "branch",
+            "snapshot-id": branch_snap,
+        })];
+        updates.extend(schema_update_for(&loaded.metadata, branch_snap));
         let req = CommitTableRequest {
             requirements: reqs,
-            updates: vec![serde_json::json!({
-                "action": "set-snapshot-ref",
-                "ref-name": "main",
-                "type": "branch",
-                "snapshot-id": branch_snap,
-            })],
+            updates,
         };
         self.commit_table(&ns, &table, &req).await
     }
@@ -670,14 +695,16 @@ impl IcebergRestClient {
                 "snapshot {snapshot_id} not found on {fqn}"
             )));
         }
+        let mut updates = vec![serde_json::json!({
+            "action": "set-snapshot-ref",
+            "ref-name": "main",
+            "type": "branch",
+            "snapshot-id": snapshot_id,
+        })];
+        updates.extend(schema_update_for(&loaded.metadata, snapshot_id));
         let req = CommitTableRequest {
             requirements: vec![],
-            updates: vec![serde_json::json!({
-                "action": "set-snapshot-ref",
-                "ref-name": "main",
-                "type": "branch",
-                "snapshot-id": snapshot_id,
-            })],
+            updates,
         };
         self.commit_table(&ns, &table, &req).await
     }
@@ -753,8 +780,16 @@ impl IcebergRestClient {
         self.create_table(&ns, &req).await
     }
 
-    /// Ensure table exists and evolve schema with additive nullable columns if needed,
-    /// then cast/pad Arrow RecordBatches to match the table schema.
+    /// Ensure the table exists and make its current schema match exactly the columns of
+    /// `batches` (by name), reusing an existing schema when one matches and otherwise adding a
+    /// new one (field ids are reused by name, new columns get fresh ids). Batches are then cast
+    /// and ordered to that schema.
+    ///
+    /// Iceberg keeps one current schema per table, and writers record it as the snapshot's
+    /// `schema-id`. Pointing it at the written shape means a branch snapshot records the columns
+    /// it really has, instead of inheriting columns another branch added. Callers writing to a
+    /// branch other than `main` must call [`Self::sync_current_schema_to_main`] afterwards so
+    /// readers of `main` keep seeing `main`'s shape.
     pub async fn align_arrow_to_table(
         &self,
         fqn: &str,
@@ -774,56 +809,87 @@ impl IcebergRestClient {
             Err(e) => return Err(e),
         };
 
-        let current_schema = loaded
-            .metadata
-            .current_schema()
-            .ok_or_else(|| IceAgeError::Iceberg(format!("table {fqn} has no schema")))?
-            .clone();
-        let existing_names: HashSet<String> = current_schema
-            .fields
-            .iter()
-            .map(|f| f.name.clone())
-            .collect();
-        let missing_fields: Vec<&ArrowField> = input_schema
+        let wanted: Vec<String> = input_schema
             .fields()
             .iter()
-            .filter(|f| !existing_names.contains(f.name()))
-            .map(|f| f.as_ref())
+            .map(|f| f.name().clone())
             .collect();
-
-        if !missing_fields.is_empty() {
-            let mut next_id = loaded.metadata.last_column_id.max(
-                current_schema
-                    .fields
+        let wanted_set: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+        let meta = &loaded.metadata;
+        let same_names = |s: &IcebergSchema| {
+            s.fields.len() == wanted_set.len()
+                && s.fields
                     .iter()
-                    .map(|f| f.id)
-                    .max()
-                    .unwrap_or(0),
-            ) + 1;
-            let mut merged_fields = current_schema.fields.clone();
-            for af in missing_fields {
-                merged_fields.push(IcebergField {
-                    id: next_id,
-                    name: af.name().clone(),
-                    required: false,
-                    field_type: arrow_type_to_iceberg_json(af.data_type())?,
-                    doc: None,
-                });
-                next_id += 1;
-            }
-            let new_schema_id = loaded
-                .metadata
-                .schemas
+                    .all(|f| wanted_set.contains(f.name.as_str()))
+        };
+
+        // Prefer the current schema, then the newest schema with the same column names.
+        let existing_id = if input_schema.fields().is_empty()
+            || meta.current_schema().map(same_names).unwrap_or(false)
+        {
+            Some(meta.current_schema_id)
+        } else {
+            meta.schemas
                 .iter()
+                .filter(|s| same_names(s))
                 .map(|s| s.schema_id)
                 .max()
-                .unwrap_or(0)
-                + 1;
-            let new_schema = IcebergSchema {
-                schema_type: "struct".into(),
-                schema_id: new_schema_id,
-                fields: merged_fields,
-            };
+        };
+
+        let mut updates = Vec::new();
+        let target_schema_id = match existing_id {
+            Some(id) => id,
+            None => {
+                // Reuse field id/type/required by name, newest schema first.
+                let mut by_name: BTreeMap<&str, &IcebergField> = BTreeMap::new();
+                let mut ordered: Vec<&IcebergSchema> = meta.schemas.iter().collect();
+                ordered.sort_by_key(|s| s.schema_id);
+                for s in ordered {
+                    for f in &s.fields {
+                        by_name.insert(f.name.as_str(), f);
+                    }
+                }
+                let mut next_id = meta.last_column_id.max(
+                    meta.schemas
+                        .iter()
+                        .flat_map(|s| s.fields.iter().map(|f| f.id))
+                        .max()
+                        .unwrap_or(0),
+                ) + 1;
+                let mut fields = Vec::with_capacity(wanted.len());
+                for af in input_schema.fields() {
+                    match by_name.get(af.name().as_str()) {
+                        Some(existing) => fields.push((*existing).clone()),
+                        None => {
+                            fields.push(IcebergField {
+                                id: next_id,
+                                name: af.name().clone(),
+                                required: false,
+                                field_type: arrow_type_to_iceberg_json(af.data_type())?,
+                                doc: None,
+                            });
+                            next_id += 1;
+                        }
+                    }
+                }
+                let new_id = meta.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1;
+                updates.push(serde_json::json!({
+                    "action": "add-schema",
+                    "schema": IcebergSchema {
+                        schema_type: "struct".into(),
+                        schema_id: new_id,
+                        fields,
+                    },
+                    "last-column-id": next_id - 1,
+                }));
+                new_id
+            }
+        };
+        if target_schema_id != meta.current_schema_id || !updates.is_empty() {
+            updates.push(serde_json::json!({
+                "action": "set-current-schema",
+                "schema-id": if existing_id.is_some() { target_schema_id } else { -1 },
+            }));
             let (ns, table) = TableIdent::parse(fqn)?;
             let commit = self
                 .commit_table(
@@ -831,17 +897,7 @@ impl IcebergRestClient {
                     &table,
                     &CommitTableRequest {
                         requirements: vec![],
-                        updates: vec![
-                            serde_json::json!({
-                                "action": "add-schema",
-                                "schema": new_schema,
-                                "last-column-id": next_id - 1,
-                            }),
-                            serde_json::json!({
-                                "action": "set-current-schema",
-                                "schema-id": -1,
-                            }),
-                        ],
+                        updates,
                     },
                 )
                 .await?;
@@ -855,6 +911,35 @@ impl IcebergRestClient {
         let target_arrow = Arc::new(iceberg_schema_to_arrow(target_iceberg_schema)?);
         let aligned = align_batches_to_schema(batches, target_arrow)?;
         Ok((loaded, aligned))
+    }
+
+    /// Point the table's current schema at the schema of the snapshot `main` references, so
+    /// readers of `main` see `main`'s columns after a branch write or a ref move. No-op when they
+    /// already match or the snapshot records no schema id.
+    pub async fn sync_current_schema_to_main(&self, fqn: &str) -> Result<()> {
+        let loaded = self.load_table_fqn(fqn).await?;
+        let Some(sid) = loaded.metadata.current_snapshot().and_then(|s| s.schema_id) else {
+            return Ok(());
+        };
+        if sid == loaded.metadata.current_schema_id
+            || !loaded.metadata.schemas.iter().any(|s| s.schema_id == sid)
+        {
+            return Ok(());
+        }
+        let (ns, table) = TableIdent::parse(fqn)?;
+        self.commit_table(
+            &ns,
+            &table,
+            &CommitTableRequest {
+                requirements: vec![],
+                updates: vec![serde_json::json!({
+                    "action": "set-current-schema",
+                    "schema-id": sid,
+                })],
+            },
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -1036,6 +1121,16 @@ pub fn arrow_schema_to_iceberg_fields(
         });
     }
     Ok(fields)
+}
+
+/// `set-current-schema` update that makes the table's current schema the one `snapshot_id`
+/// was written with, when it differs (used whenever `main` moves).
+fn schema_update_for(metadata: &TableMetadata, snapshot_id: i64) -> Option<serde_json::Value> {
+    let sid = metadata.snapshot_by_id(snapshot_id)?.schema_id?;
+    if sid == metadata.current_schema_id || !metadata.schemas.iter().any(|s| s.schema_id == sid) {
+        return None;
+    }
+    Some(serde_json::json!({ "action": "set-current-schema", "schema-id": sid }))
 }
 
 pub fn iceberg_schema_to_arrow(schema: &IcebergSchema) -> Result<ArrowSchema> {
@@ -1325,6 +1420,9 @@ pub async fn write_arrow_snapshot(
         },
     )
     .await?;
+    if branch_name != "main" {
+        rest.sync_current_schema_to_main(fqn).await?;
+    }
 
     Ok(snapshot_id)
 }

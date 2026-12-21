@@ -20,7 +20,7 @@ import {
   UserCog,
   Webhook,
 } from 'lucide-react';
-import { api, describeApiError } from './api/client';
+import { api, describeApiError, MUTATION_EVENT } from './api/client';
 import type {
   AlertItem,
   AuditChainVerification,
@@ -51,6 +51,7 @@ import type {
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { Header, type NavTabId, type NavTarget } from './components/Header';
 import { ToastContainer, type ToastMessage } from './components/ToastContainer';
+import { RefreshContext } from './components/RefreshContext';
 import { ActionsTab } from './pages/ActionsTab';
 import { AssetHealthTab } from './pages/AssetHealthTab';
 import { BranchTopologyTab } from './pages/BranchTopologyTab';
@@ -63,8 +64,9 @@ import { LineageMigrationsTab } from './pages/LineageMigrationsTab';
 import { PluginsTab } from './pages/PluginsTab';
 import { PullRequestsTab } from './pages/PullRequestsTab';
 import { SettingsTab, type SettingsSubTab } from './pages/SettingsTab';
-import { errorMessage } from './utils/format';
+import { errorMessage, humanizeError, plural } from './utils/format';
 import { buildHumanQueue } from './utils/humanQueue';
+import { isOpenPr, prStatusLabel } from './utils/prStatus';
 
 const TAB_IDS: NavTabId[] = [
   'mission',
@@ -81,17 +83,39 @@ const TAB_IDS: NavTabId[] = [
   'settings',
 ];
 
-function initialTab(): NavTabId {
-  const h = window.location.hash.replace(/^#\/?/, '') as NavTabId;
-  return TAB_IDS.includes(h) ? h : 'mission';
+/** Parse `#/<tab>[/<rest>]`, e.g. `#/prs/3`. */
+function parseHash(): { tab: NavTabId; rest: string | null } {
+  const raw = window.location.hash.replace(/^#\/?/, '');
+  const [head, ...rest] = raw.split('/');
+  const tab = TAB_IDS.includes(head as NavTabId) ? (head as NavTabId) : 'mission';
+  const tail = rest.join('/');
+  return { tab, rest: tail ? decodeURIComponent(tail) : null };
 }
+
+function initialTab(): NavTabId {
+  return parseHash().tab;
+}
+
+/** PR number from `#/prs/<number>`, if any. */
+function hashPrNumber(): number | null {
+  const { tab, rest } = parseHash();
+  if (tab !== 'prs' || !rest) return null;
+  const n = Number.parseInt(rest, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Minimum gap between focus-triggered refreshes. */
+const FOCUS_REFRESH_MIN_MS = 5000;
 
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [activeTab, setActiveTabState] = useState<NavTabId>(initialTab);
   const setActiveTab = useCallback((tab: NavTabId) => {
     setActiveTabState(tab);
-    if (window.location.hash !== `#/${tab}`) window.history.replaceState(null, '', `#/${tab}`);
+    // Keep a deeper hash such as #/prs/3 when it already points at this tab.
+    if (parseHash().tab !== tab || !window.location.hash.startsWith(`#/${tab}`)) {
+      window.history.replaceState(null, '', `#/${tab}`);
+    }
   }, []);
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('guardrails');
 
@@ -135,6 +159,8 @@ export const App: React.FC = () => {
   const [seedResult, setSeedResult] = useState<SeedMultibranchResponse | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [focusPrId, setFocusPrId] = useState<string | null>(null);
+  const [focusPrNumber, setFocusPrNumber] = useState<number | null>(hashPrNumber);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [focusChannelId, setFocusChannelId] = useState<string | null>(null);
 
   const [backendBanner, setBackendBanner] = useState<string | null>(null);
@@ -143,10 +169,14 @@ export const App: React.FC = () => {
   const notify = useCallback(
     (tone: ToastMessage['tone'], title: string, detail?: string) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-4), { id, tone, title, detail }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 5000);
+      const cleanDetail = detail ? humanizeError(detail) : detail;
+      setToasts((prev) => [...prev.slice(-5), { id, tone, title, detail: cleanDetail }]);
+      // Errors stay until dismissed so they are not missed; other toasts auto-hide.
+      if (tone !== 'error') {
+        window.setTimeout(() => {
+          setToasts((prev) => prev.filter((t) => t.id !== id));
+        }, 5000);
+      }
     },
     []
   );
@@ -155,8 +185,8 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  const loadEnterpriseData = useCallback(async () => {
-    setChannelsLoading(true);
+  const loadEnterpriseData = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setChannelsLoading(true);
     const [ch, sch, av, who] = await Promise.allSettled([
       api.listChannels(),
       api.schedulerStatus(),
@@ -181,8 +211,8 @@ export const App: React.FC = () => {
     else setMe(null);
   }, []);
 
-  const loadGlobalData = useCallback(async () => {
-    void loadEnterpriseData();
+  const loadGlobalData = useCallback(async (opts?: { silent?: boolean }) => {
+    void loadEnterpriseData(opts);
     const results = await Promise.allSettled([
       api.healthz(),
       api.listCatalogs(),
@@ -260,9 +290,9 @@ export const App: React.FC = () => {
     if (pl) setPlugins(pl);
   }, [loadEnterpriseData]);
 
-  const loadCatalogTree = useCallback(async (catId: string) => {
+  const loadCatalogTree = useCallback(async (catId: string, opts?: { silent?: boolean }) => {
     if (!catId) return;
-    setTreeLoading(true);
+    if (!opts?.silent) setTreeLoading(true);
     try {
       const [treeRes, linRes] = await Promise.allSettled([
         api.getCatalogTree(catId),
@@ -277,31 +307,104 @@ export const App: React.FC = () => {
           if (flat.includes('story.anomalies')) return 'story.anomalies';
           return flat[0] ?? null;
         });
-      } else {
+      } else if (!opts?.silent) {
         setNamespaces([]);
         setSelectedFqn(null);
       }
       if (linRes.status === 'fulfilled') {
         setLineage(linRes.value);
-      } else {
+      } else if (!opts?.silent) {
         setLineage(null);
       }
     } finally {
-      setTreeLoading(false);
+      if (!opts?.silent) setTreeLoading(false);
     }
   }, []);
 
-  const loadTableDetail = useCallback(async (catId: string, fqn: string) => {
-    setDetailLoading(true);
+  const loadTableDetail = useCallback(async (catId: string, fqn: string, opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setDetailLoading(true);
     try {
       const detail = await api.getTableDetail(catId, fqn);
       setTableDetail(detail);
     } catch {
-      setTableDetail(null);
+      if (!opts?.silent) setTableDetail(null);
     } finally {
-      setDetailLoading(false);
+      if (!opts?.silent) setDetailLoading(false);
     }
   }, []);
+
+  const selectedFqnRef = React.useRef(selectedFqn);
+  selectedFqnRef.current = selectedFqn;
+
+  // Background refetch shared by tab switches, window focus and mutations. Runs at most
+  // one at a time; a request that arrives mid-flight queues exactly one follow-up.
+  const refreshInFlight = React.useRef(false);
+  const refreshQueued = React.useRef(false);
+  const lastRefreshAt = React.useRef(0);
+  const backgroundRefresh = useCallback(async () => {
+    if (refreshInFlight.current) {
+      refreshQueued.current = true;
+      return;
+    }
+    refreshInFlight.current = true;
+    try {
+      const cat = activeCatalogIdRef.current;
+      await Promise.all([loadGlobalData({ silent: true }), loadCatalogTree(cat, { silent: true })]);
+      const fqn = selectedFqnRef.current;
+      if (fqn) await loadTableDetail(cat, fqn, { silent: true });
+    } finally {
+      lastRefreshAt.current = Date.now();
+      refreshInFlight.current = false;
+      setRefreshKey((k) => k + 1);
+    }
+    if (refreshQueued.current) {
+      refreshQueued.current = false;
+      void backgroundRefresh();
+    }
+  }, [loadGlobalData, loadCatalogTree, loadTableDetail]);
+
+  const mutationTimer = React.useRef<number | null>(null);
+  const requestRefresh = useCallback(() => {
+    if (mutationTimer.current !== null) window.clearTimeout(mutationTimer.current);
+    mutationTimer.current = window.setTimeout(() => {
+      mutationTimer.current = null;
+      void backgroundRefresh();
+    }, 300);
+  }, [backgroundRefresh]);
+
+  // After any successful state-changing API call, refetch (debounced).
+  useEffect(() => {
+    const onMutated = () => requestRefresh();
+    window.addEventListener(MUTATION_EVENT, onMutated);
+    return () => window.removeEventListener(MUTATION_EVENT, onMutated);
+  }, [requestRefresh]);
+
+  // On window focus / tab becoming visible, refetch if the data is a few seconds old.
+  useEffect(() => {
+    const onFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastRefreshAt.current < FOCUS_REFRESH_MIN_MS) return;
+      requestRefresh();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [requestRefresh]);
+
+  // Switching tabs refetches so the new page never shows stale data.
+  const firstTabRender = React.useRef(true);
+  useEffect(() => {
+    if (firstTabRender.current) {
+      firstTabRender.current = false;
+      return;
+    }
+    requestRefresh();
+  }, [activeTab, requestRefresh]);
+
+  const refreshContextValue = useMemo(() => ({ refreshKey, requestRefresh }), [refreshKey, requestRefresh]);
 
   useEffect(() => {
     void loadGlobalData();
@@ -329,7 +432,14 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const onHash = () => setActiveTabState(initialTab());
+    const onHash = () => {
+      setActiveTabState(initialTab());
+      const n = hashPrNumber();
+      if (n !== null) {
+        setFocusPrId(null);
+        setFocusPrNumber(n);
+      }
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -337,7 +447,10 @@ export const App: React.FC = () => {
   const navigate = useCallback(
     (t: NavTarget) => {
       if (t.settingsSubTab) setSettingsSubTab(t.settingsSubTab);
-      if (t.prId) setFocusPrId(t.prId);
+      if (t.prId) {
+        setFocusPrId(t.prId);
+        setFocusPrNumber(null);
+      }
       if (t.channelId) setFocusChannelId(t.channelId);
       if (t.fqn) setSelectedFqn(t.fqn);
       setActiveTab(t.tab);
@@ -354,7 +467,7 @@ export const App: React.FC = () => {
       notify(
         'ok',
         'Multi-branch demo seeded',
-        `${res.target_table}: ${res.branches.length} refs · ${res.channels.length} channels · ${res.prs.length} PRs`
+        `${res.target_table}: ${plural(res.branches.length, 'ref')} · ${plural(res.channels.length, 'channel')} · ${plural(res.prs.length, 'PR')}`
       );
       if (res.catalog_id && res.catalog_id !== activeCatalogIdRef.current) setActiveCatalogId(res.catalog_id);
       await Promise.all([loadGlobalData(), loadCatalogTree(res.catalog_id || activeCatalogIdRef.current)]);
@@ -404,7 +517,7 @@ export const App: React.FC = () => {
       go('code', 'Code & Tables', <Code2 size={14} />, 'explorer checkin'),
       go('commits', 'Commits (snapshot DAG)', <GitCommitHorizontal size={14} />, 'revert snapshot'),
       go('branches', 'Branch Topology', <GitBranch size={14} />, 'refs tags lanes merge fast-forward'),
-      go('prs', 'Pull Requests', <GitPullRequest size={14} />, 'approve merge review'),
+      go('prs', 'Data pull requests', <GitPullRequest size={14} />, 'pr approve merge review update branch'),
       go('actions', 'Workflows / Actions', <PlayCircle size={14} />, 'ci runs'),
       go('channels', 'Release Channels (LTS)', <Radio size={14} />, 'lts sunset consumers backport'),
       go('integrations', 'Integrations', <Webhook size={14} />, 'ingest connectors'),
@@ -511,12 +624,12 @@ export const App: React.FC = () => {
         run: () => navigate({ tab: 'channels', channelId: c.id }),
       });
     }
-    for (const p of prs.filter((x) => ['OPEN', 'CHECKS_RUNNING', 'READY', 'BLOCKED'].includes(x.status))) {
+    for (const p of prs.filter(isOpenPr)) {
       cmds.push({
         id: `pr-${p.id}`,
         label: `PR #${p.number} ${p.title}`,
         group: 'Pull request',
-        hint: p.status,
+        hint: prStatusLabel(p.status),
         icon: <GitPullRequest size={14} />,
         run: () => navigate({ tab: 'prs', prId: p.id }),
       });
@@ -532,11 +645,10 @@ export const App: React.FC = () => {
     }
   }, [activeCatalogId, selectedFqn, loadTableDetail]);
 
-  const openPrCount = prs.filter((p) =>
-    ['OPEN', 'CHECKS_RUNNING', 'READY', 'BLOCKED'].includes(p.status)
-  ).length;
+  const openPrCount = prs.filter(isOpenPr).length;
 
   return (
+    <RefreshContext.Provider value={refreshContextValue}>
     <div className="app-shell">
       <Header
         activeTab={activeTab}
@@ -652,6 +764,7 @@ export const App: React.FC = () => {
             seeding={seeding}
             onOpenTopology={(fqn) => navigate({ tab: 'branches', fqn })}
             notify={notify}
+            devMode={healthz?.dev_mode ?? healthz?.auth_mode === 'dev_header'}
           />
         )}
 
@@ -697,6 +810,7 @@ export const App: React.FC = () => {
             }}
             notify={notify}
             focusPrId={focusPrId}
+            focusPrNumber={focusPrNumber}
           />
         )}
 
@@ -784,6 +898,7 @@ export const App: React.FC = () => {
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
     </div>
+    </RefreshContext.Provider>
   );
 };
 

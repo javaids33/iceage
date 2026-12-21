@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
 import type { TopologyModel } from './branchModel';
 import { ROLE_COLORS, roleColor } from './branchModel';
-import { formatTimestamp, shortSha } from '../utils/format';
+import { formatTimestamp, plural, shortSha } from '../utils/format';
+import { prStatusLabel } from '../utils/prStatus';
 
 interface BranchTopologySvgProps {
   model: TopologyModel;
@@ -60,7 +61,7 @@ export const BranchTopologySvg: React.FC<BranchTopologySvgProps> = ({
     for (const b of branches) {
       const sub =
         b.name === 'main'
-          ? `${model.mainChain.length} snapshots`
+          ? plural(model.mainChain.length, 'snapshot')
           : b.containedInMain
             ? b.role === 'lts'
               ? `pinned · ${b.behind} behind`
@@ -364,7 +365,7 @@ export const BranchTopologySvg: React.FC<BranchTopologySvgProps> = ({
           const onOwnLane = tip.lane === b.name || b.name === 'main';
           const y = onOwnLane ? tip.y : laneY(b.name);
           const text =
-            b.pr && b.name !== 'main' ? `${b.name} · PR #${b.pr.number} ${b.pr.status}` : `${b.name}${b.name === 'main' ? ' (HEAD)' : ''}`;
+            b.pr && b.name !== 'main' ? `${b.name} · PR #${b.pr.number} ${prStatusLabel(b.pr.status)}` : `${b.name}${b.name === 'main' ? ' (HEAD)' : ''}`;
           const w = pillWidth(text);
           const color = roleColor(b.name === 'main' ? 'production' : b.quarantined ? 'quarantined' : b.role);
           const isSel = selectedRef === b.name;
@@ -403,7 +404,7 @@ export const TopologyLegend: React.FC = () => (
       <i className="legend-swatch" style={{ background: ROLE_COLORS.candidate }} /> candidate / feature
     </span>
     <span>
-      <i className="legend-swatch" style={{ background: ROLE_COLORS.quarantined }} /> quarantined / blocked
+      <i className="legend-swatch" style={{ background: ROLE_COLORS.quarantined }} /> quarantined / checks failing
     </span>
     <span>
       <i className="legend-swatch" style={{ background: ROLE_COLORS.release_tag, borderRadius: 2, transform: 'rotate(45deg)' }} /> tag (immutable)

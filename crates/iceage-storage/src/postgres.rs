@@ -33,7 +33,7 @@ pub fn detect_backend_from_env() -> DbBackendInfo {
             sanitized_url: None,
             ha_ready: false,
             configured: true,
-            notes: "Using embedded SQLite WAL state store (.iceage/state.db). Set ICEAGE_DATABASE_URL=postgres://... for HA Postgres.".to_string(),
+            notes: "Using the embedded SQLite state store (.iceage/state.db). Run a single IceAge replica.".to_string(),
         },
     }
 }
@@ -75,9 +75,11 @@ pub fn parse_database_url(raw: &str) -> DbBackendInfo {
                 DbBackendInfo {
                     backend: "postgres".to_string(),
                     sanitized_url: Some(parsed.to_string()),
-                    ha_ready: true,
+                    // State (including the scheduler lease) is still stored in SQLite in v0.1.0,
+                    // so a Postgres URL does not make multiple replicas safe yet.
+                    ha_ready: false,
                     configured: true,
-                    notes: "Postgres HA URL validated; schema DDL ready in iceage_storage::postgres::POSTGRES_SCHEMA_DDL".to_string(),
+                    notes: "Postgres URL parsed and can be probed, but v0.1.0 still keeps all state in local SQLite; run a single replica.".to_string(),
                 }
             }
             Err(e) => DbBackendInfo {
@@ -530,7 +532,7 @@ mod tests {
         let pg =
             parse_database_url("postgres://iceage:super_secret_pw@pg.internal:5432/iceage_prod");
         assert_eq!(pg.backend, "postgres");
-        assert!(pg.ha_ready);
+        assert!(!pg.ha_ready, "state is not stored in Postgres yet");
         assert!(pg.configured);
         let sanitized = pg.sanitized_url.unwrap();
         assert!(!sanitized.contains("super_secret_pw"));

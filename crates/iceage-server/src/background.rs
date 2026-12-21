@@ -27,8 +27,42 @@ impl BackgroundHandle {
     }
 }
 
+/// Renew the scheduler lease well inside its TTL, independently of how long a tick takes, so a
+/// single node never shows its own lease as expired between ticks.
+fn spawn_lease_heartbeat(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
+    let every = Duration::from_secs((SCHEDULER_LEASE_TTL_SECS as u64 / 3).max(1));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if state.scheduler.is_paused() {
+                        continue;
+                    }
+                    match state.db.try_acquire_or_renew_lease(
+                        SCHEDULER_LEASE_NAME,
+                        &state.scheduler.holder_id,
+                        SCHEDULER_LEASE_TTL_SECS,
+                    ) {
+                        Ok(Some(lease)) => state.scheduler.set_leader(true, lease.fencing_token),
+                        Ok(None) => state.scheduler.set_leader(false, 0),
+                        Err(e) => tracing::warn!("scheduler lease heartbeat failed: {e}"),
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn spawn_background_loop(state: AppState, interval: Duration) -> BackgroundHandle {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    spawn_lease_heartbeat(state.clone(), shutdown_rx.clone());
     let task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -112,8 +146,24 @@ pub async fn run_background_tick(state: &AppState) {
             polyglot: state.polyglot.clone(),
         };
 
-        if let Err(e) = tick_schedules(&cicd_ctx, None, false, None).await {
-            tracing::debug!(catalog = %cat.id, "background scheduler tick skipped: {e}");
+        match tick_schedules(&cicd_ctx, None, false, None).await {
+            Ok(r) if !r.triggered_bundles.is_empty() || !r.unchanged.is_empty() => {
+                let committed: Vec<String> = r
+                    .triggered_bundles
+                    .iter()
+                    .map(|t| format!("{} ({})", t.targets.join(","), t.reason))
+                    .collect();
+                tracing::info!(
+                    catalog = %cat.id,
+                    committed = ?committed,
+                    unchanged = ?r.unchanged,
+                    "scheduler tick"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(catalog = %cat.id, "background scheduler tick skipped: {e}");
+            }
         }
 
         let health_ctx = HealthEvalContext {

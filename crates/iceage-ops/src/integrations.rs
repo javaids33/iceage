@@ -600,6 +600,7 @@ async fn trigger_downstream_pipeline(
                 polyglot: ctx.polyglot.clone(),
                 fuel: None,
                 fail_on_gate: true,
+                pins_override: None,
             },
         )
         .await?;
@@ -625,6 +626,9 @@ async fn trigger_downstream_pipeline(
                 .collect(),
             base_rows,
             polyglot: ctx.polyglot.clone(),
+            author: None,
+            diff_against: BTreeMap::new(),
+            weakened_checks: BTreeMap::new(),
         };
         let _ = ctx
             .workflows

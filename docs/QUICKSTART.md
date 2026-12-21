@@ -1,4 +1,4 @@
-# IceAge 60-Second Quickstart
+# IceAge Quickstart (v0.1.0)
 
 Stand up a complete, self-contained **IceAge** stack locally — MinIO object storage (`s3://warehouse/`, `s3://othersite/`, `s3://jobs/`), two independent Apache Iceberg REST catalogs (`site-a` and `site-b`), a LakeSail Spark Connect compute server, and the single-binary IceAge server with its embedded React Web UI — in one command, with zero external networks or cloud accounts required.
 
@@ -35,7 +35,7 @@ curl -fsS http://127.0.0.1:18095/api/healthz
 
 ## 2. Seed the Multi-Branch Iceberg Demo Workspace
 
-Populate `site-a` with signed executable Iceberg tables, multiple concurrent Iceberg branches, an open Data Pull Request, and a failing-quality-gate hotfix branch:
+Populate `site-a` with signed executable Iceberg tables, several Iceberg branches, an approved data pull request, and a hotfix PR whose quality gate fails. The seed first removes the previous demo (its PRs, channels, view and tables), so running it again resets the demo to the same state:
 
 ```bash
 docker compose -f docker-compose.quickstart.yml exec iceage \
@@ -50,7 +50,7 @@ iceage --api-url http://127.0.0.1:18095 demo seed-multibranch
 
 Open **http://127.0.0.1:18095** to explore:
 - **Code & Tables** — Inspect schemas, embedded Ed25519-signed Puffin code bundles (`rustlake-table-code-v1`), and active schedules across `site-a` and `site-b`.
-- **Commits & Branches** — Inspect the Git-style Iceberg snapshot DAG across all seeded branches and trigger 1-click atomic rollbacks.
+- **Commits & Branches** — Inspect the Git-style Iceberg snapshot DAG across all seeded branches and revert a table (you are asked to confirm and give a reason, which goes into the audit log).
 - **Pull Requests** — Review side-by-side code diffs, schema evolution verdicts, and LakeSail `EXCEPT ALL` row diffs before merging.
 
 ### Multi-Branch Iceberg State Diagram
@@ -68,24 +68,31 @@ flowchart LR
     main(["main"]) -.-> v1
     tag(["tag release_v1_0"]) -.-> v1
     lts(["lts_v1 · v1-lts channel"]) -.-> v1
-    feat(["feat_v2_enrichment · PR #1 READY"]) -.-> v2
-    hot(["hotfix_bad_nulls · PR #2 BLOCKED"]) -.-> bad
+    feat(["feat_v2_enrichment · PR #1 Ready"]) -.-> v2
+    hot(["hotfix_bad_nulls · PR #2 Checks failing"]) -.-> bad
 ```
 
 - **`main`**: what plain queries read. Protected by the `table:mart.orders_revenue` guardrail:
   signed bundle, passing gates, schema changes need approval, and the author cannot self-approve.
 - **`release_v1_0`** (tag) and **`lts_v1`** (branch): the v1 release. They stay on the v1 snapshot after
   v2 merges.
-- **`feat_v2_enrichment`**: PR #1. Merging it fast-forwards `main` to the v2 snapshot.
-- **`hotfix_bad_nulls`**: PR #2. Its `not_null(revenue)` gate failed on the branch, so merge is refused
-  and `main` never sees the bad rows.
+- **`feat_v2_enrichment`**: PR #1, approved by `release-reviewer` (not its author) and *Ready*. Merging
+  it fast-forwards `main` to the v2 snapshot and makes the v2 schema current.
+- **`hotfix_bad_nulls`**: PR #2, *Checks failing*. Its `not_null(revenue)` gate failed on the branch, so
+  merge is refused and `main` never sees the bad rows. Its schema diff is empty: snapshots keep the
+  schema they were written with, so the wider feature branch does not leak into it.
+
+The table's cron (`*/10` minutes) re-runs v1 on `main`. When the output is unchanged it commits
+nothing (the server log shows `unchanged=["mart.orders_revenue"]`), so PR #1 stays mergeable. If
+`raw.orders` changes, the next run commits a new `main` snapshot and the open PRs show *Out of date*
+until you press *Update branch*.
 
 For the full walk-through (review, merge, LTS backport, GitOps restore, audit) with the real refs at
 each step, see [BRANCHES_AND_RELEASES.md](BRANCHES_AND_RELEASES.md).
 
 ---
 
-## 3. LTS Release Channels & Consumer Capture Guide
+## 3. LTS Release Channels
 
 IceAge decouples **table evolution** from **consumer upgrade schedules** using named **Release Channels** mapped to Iceberg branches/tags and dual-version compatibility views:
 
@@ -93,7 +100,7 @@ IceAge decouples **table evolution** from **consumer upgrade schedules** using n
 | --- | --- | --- | --- |
 | **`v1-lts`** | `lts_v1` | Legacy BI dashboards, regulated finance reports | Frozen `v1` schema; security/bug fixes only; tracked sunset date |
 | **`v2-current`** | `main` | Standard production analytics & downstream pipelines | Default stable channel; receives approved Data PR merges |
-| `canary` (optional, not seeded) | a feature branch | Shadow pipelines, A/B evaluators | Create with `iceage channels create --tier CANARY` |
+| `canary` (optional, not seeded) | a feature branch | Early readers who opt in | A label only: create with `iceage channels create --tier CANARY`; IceAge does not route or split traffic |
 
 ### Typical Consumer Workflow
 
@@ -101,12 +108,17 @@ IceAge decouples **table evolution** from **consumer upgrade schedules** using n
    - Query `lts_v1` (`v1-lts` compatibility view or branch ref) for legacy jobs requiring zero schema drift.
    - Query `main` (`v2-current`) for standard workloads.
    - Query a feature branch (for example `VERSION AS OF 'feat_v2_enrichment'`) for shadow validation.
-2. **Capture active consumer dependencies before retiring a schema:**
+2. **Register who reads v1 before retiring it.** IceAge does not discover readers by itself. Add
+   them on the channel (UI or `POST /api/channels/{id}/consumers`), send heartbeats
+   (`iceage channels heartbeat`), or have a job name
+   itself with the `X-IceAge-Consumer` header on its queries. Ad-hoc SQL preview queries are not
+   recorded. `retire` refuses while a registered reader is still on the channel.
    - Register compatibility-view or dual-table migrations (`iceage migrate create --name orders-v1-to-v2 --v1 analytics.orders_v1 --v2 analytics.orders_v2 --mode compat_view --sunset 2027-03-01`).
-   - Track consumer read estimates and blast-radius lineage (`iceage status`, **Lineage & Migrations** tab) so no downstream job is silently orphaned when `v1-lts` approaches sunset.
-3. **Promote or roll back atomically:**
+   - Sunset policies (`WARN_ONLY`, `BLOCK_NEW_CONSUMERS`, `HARD_BLOCK`) warn, refuse new registrations,
+     or refuse heartbeats after the sunset date. None of them stops a query engine from reading the table.
+3. **Promote or roll back:**
    - Merge a Data PR (`iceage pr merge <id>`) to advance `v2-current` (`main`).
-   - If a `critical: true` post-merge check fails, IceAge automatically reverts all target tables to their pre-merge snapshots, sets `table-code.hold=true` to pause scheduled runs, and dispatches an HMAC-signed webhook alert.
+   - If a `critical: true` post-merge check fails, IceAge reverts each target table to its pre-merge snapshot (one commit per table, not atomic across tables), sets `table-code.hold=true` to pause scheduled runs, and dispatches an HMAC-signed webhook alert.
    - Manually roll back both data rows and attached Puffin code in one command:
      ```bash
      iceage revert <table_fqn> --snapshot <snapshot_id>
@@ -156,9 +168,9 @@ iceage gitops import --dir ./restore
 
 ---
 
-## 5. Optional: HA Control-Plane Testing with PostgreSQL
+## 5. Optional: PostgreSQL connection probe (not HA)
 
-By default, `docker-compose.quickstart.yml` runs IceAge with its embedded SQLite WAL store (`/var/lib/iceage/.iceage/state.db`). To test the multi-replica PostgreSQL control plane and leader-lease scheduler locally, enable the `ha` profile:
+`docker-compose.quickstart.yml` runs IceAge with its embedded SQLite store (`/var/lib/iceage/.iceage/state.db`). v0.1.0 keeps **all** state in SQLite, including the scheduler lease, so run exactly one IceAge replica. The `ha` profile only starts PostgreSQL so you can check that `ICEAGE_DATABASE_URL` parses and connects; nothing is stored there yet:
 
 ```bash
 ICEAGE_HA_ENABLED=true \
@@ -188,6 +200,6 @@ docker compose -f docker-compose.quickstart.yml --profile ha down -v
 
 ## Next Steps
 
-- Read [ARCHITECTURE.md](ARCHITECTURE.md) for the crate DAG, Puffin security invariants, RBAC, KMS/Vault signing, HA leader leases, and BYOC cloud readiness matrix.
-- Copy [`iceage.example.yaml`](../iceage.example.yaml) to configure AWS S3, Azure ADLS Gen2, or GCP Cloud Storage routes.
+- Read [ARCHITECTURE.md](ARCHITECTURE.md) for the crate DAG, Puffin security invariants, RBAC, KMS/Vault signing, leader leases, and the cloud readiness matrix.
+- [`iceage.example.yaml`](../iceage.example.yaml) has AWS S3, Azure ADLS Gen2 and GCP Cloud Storage route examples. None of them has been run against a real cloud account yet.
 - Explore [`plugins/dbt-iceage/README.md`](../plugins/dbt-iceage/README.md) to connect dbt projects or build custom `cli_jsonrpc` / `wasi` / `http` plugins.

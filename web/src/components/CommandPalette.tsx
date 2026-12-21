@@ -40,8 +40,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, c
     if (open) {
       setQuery('');
       setActive(0);
-      window.setTimeout(() => inputRef.current?.focus(), 0);
+      // autoFocus covers the first paint; this covers a palette that was already mounted.
+      const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
+      return () => window.cancelAnimationFrame(raf);
     }
+    return undefined;
   }, [open]);
 
   const filtered = useMemo(
@@ -86,6 +89,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, c
           <Search size={15} style={{ position: 'absolute', left: 14, top: 15, color: 'var(--text-muted)' }} />
           <input
             ref={inputRef}
+            autoFocus
             className="palette-input"
             style={{ paddingLeft: 38 }}
             placeholder="Jump to a tab, table or action…"

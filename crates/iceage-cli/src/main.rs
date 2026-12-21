@@ -392,10 +392,18 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 if let Some(snaps) = detail["snapshots"].as_array() {
                     for s in snaps.iter().rev().take(args.limit) {
                         println!(
-                            "  * {} | op={} | refs={:?} | code={} | signer={}",
+                            "  * {} | op={} | refs={} | code={} | signer={}",
                             s["snapshot_id"].as_str().unwrap_or(""),
                             s["operation"].as_str().unwrap_or(""),
-                            s["refs"],
+                            s["refs"]
+                                .as_array()
+                                .map(|r| r
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(","))
+                                .filter(|r| !r.is_empty())
+                                .unwrap_or_else(|| "-".into()),
                             s["code_status"].as_str().unwrap_or(""),
                             s["signer"].as_str().unwrap_or("-"),
                         );
@@ -470,7 +478,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &pr, || {
-                    println!("Approved PR #{} [{}]", pr["number"], pr["status"]);
+                    println!(
+                        "Approved PR #{} [{}]",
+                        pr["number"],
+                        pr["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -481,12 +493,34 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 });
                 Ok(true)
             }
+            PrCommands::UpdateBranch { id } | PrCommands::Recheck { id } => {
+                let action = if matches!(action, PrCommands::Recheck { .. }) {
+                    "recheck"
+                } else {
+                    "update-branch"
+                };
+                let pr = api
+                    .post(&format!("/api/prs/{id}/{action}"), json!({}))
+                    .await?;
+                print_out(cli.json, &pr, || {
+                    println!(
+                        "Rebuilt PR #{} on current main [{}]",
+                        pr["number"],
+                        pr["status"].as_str().unwrap_or("unknown")
+                    );
+                });
+                Ok(true)
+            }
             PrCommands::Close { id, reject } => {
                 let pr = api
                     .post(&format!("/api/prs/{id}/close"), json!({ "reject": reject }))
                     .await?;
                 print_out(cli.json, &pr, || {
-                    println!("Closed PR #{} [{}]", pr["number"], pr["status"]);
+                    println!(
+                        "Closed PR #{} [{}]",
+                        pr["number"],
+                        pr["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -543,7 +577,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &pr, || {
-                    println!("Opened PR #{} [{}]", pr["number"], pr["status"]);
+                    println!(
+                        "Opened PR #{} [{}]",
+                        pr["number"],
+                        pr["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -614,7 +652,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &m, || {
-                    println!("Created migration '{}' [{}]", m["name"], m["status"]);
+                    println!(
+                        "Created migration '{}' [{}]",
+                        m["name"].as_str().unwrap_or(""),
+                        m["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -626,7 +668,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &m, || {
-                    println!("Advanced migration '{}' -> {}", m["name"], m["status"]);
+                    println!(
+                        "Advanced migration '{}' -> {}",
+                        m["name"].as_str().unwrap_or(""),
+                        m["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -635,7 +681,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     .post(&format!("/api/migrations/{id}/retire"), json!({}))
                     .await?;
                 print_out(cli.json, &m, || {
-                    println!("Retired migration '{}' -> {}", m["name"], m["status"]);
+                    println!(
+                        "Retired migration '{}' -> {}",
+                        m["name"].as_str().unwrap_or(""),
+                        m["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -685,7 +735,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &created, || {
-                    println!("Saved integration '{}'", created["name"]);
+                    println!(
+                        "Saved integration '{}'",
+                        created["name"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -837,7 +890,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 );
                 let updated = api.put("/api/guardrails", merged).await?;
                 print_out(cli.json, &updated, || {
-                    println!("Updated guardrail scope '{}'", updated["scope"]);
+                    println!(
+                        "Updated guardrail scope '{}'",
+                        updated["scope"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -889,7 +945,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &h, || {
-                    println!("Added hook '{}' ({})", h["name"], h["id"]);
+                    println!(
+                        "Added hook '{}' ({})",
+                        h["name"].as_str().unwrap_or(""),
+                        h["id"]
+                    );
                 });
                 Ok(true)
             }
@@ -960,7 +1020,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                             }),
                         )
                         .await?;
-                    print_out(cli.json, &wh, || println!("Saved webhook '{}'", wh["name"]));
+                    print_out(cli.json, &wh, || {
+                        println!("Saved webhook '{}'", wh["name"].as_str().unwrap_or(""))
+                    });
                 } else {
                     let list = api.get("/api/webhooks").await?;
                     print_out(cli.json, &list, || {
@@ -1013,7 +1075,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &k, || {
-                    println!("Generated ACTIVE key {} ({})", k["key_id"], k["label"]);
+                    println!(
+                        "Generated ACTIVE key {} ({})",
+                        k["key_id"].as_str().unwrap_or(""),
+                        k["label"]
+                    );
                 });
                 Ok(true)
             }
@@ -1036,7 +1102,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &k, || {
-                    println!("Imported key {} [{}]", k["key_id"], k["status"]);
+                    println!(
+                        "Imported key {} [{}]",
+                        k["key_id"].as_str().unwrap_or(""),
+                        k["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -1058,7 +1128,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &k, || {
-                    println!("Trusted key {} [{}]", k["key_id"], k["status"]);
+                    println!(
+                        "Trusted key {} [{}]",
+                        k["key_id"].as_str().unwrap_or(""),
+                        k["status"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -1067,7 +1141,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     .post(&format!("/api/keys/{key_id}/rotate"), json!({}))
                     .await?;
                 print_out(cli.json, &k, || {
-                    println!("Rotated {key_id} -> new ACTIVE key {}", k["key_id"]);
+                    println!(
+                        "Rotated {key_id} -> new ACTIVE key {}",
+                        k["key_id"].as_str().unwrap_or("")
+                    );
                 });
                 Ok(true)
             }
@@ -1079,7 +1156,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &k, || {
-                    println!("Revoked key {} ({})", k["key_id"], reason);
+                    println!(
+                        "Revoked key {} ({})",
+                        k["key_id"].as_str().unwrap_or(""),
+                        reason
+                    );
                 });
                 Ok(true)
             }
@@ -1163,7 +1244,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     )
                     .await?;
                 print_out(cli.json, &res, || {
-                    println!("Plugin {id}/{action} -> {}", res["status"]);
+                    println!(
+                        "Plugin {id}/{action} -> {}",
+                        res["status"].as_str().unwrap_or("")
+                    );
                     for l in res["logs"].as_array().into_iter().flatten() {
                         if let Some(s) = l.as_str() {
                             println!("  {s}");
@@ -1687,17 +1771,29 @@ async fn cmd_log(state: &AppState, cli: &Cli, args: &LogArgs) -> Result<()> {
     });
     print_out(cli.json, &out, || {
         println!(
-            "Table {}.{} | main={:?} | held={}",
-            cat.id, dag.fqn, dag.main_snapshot_id, dag.held
+            "Table {}.{} | main={} | held={}",
+            cat.id,
+            dag.fqn,
+            dag.main_snapshot_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "none".into()),
+            dag.held
         );
         for n in dag.nodes.iter().rev().take(args.limit) {
             println!(
-                "  * {} | seq={} | op={} | refs={:?} | status={:?} | ver={} | signer={}",
+                "  * {} | seq={} | op={} | refs={} | status={} | ver={} | signer={}",
                 n.snapshot_id,
                 n.sequence_number,
                 n.operation.as_deref().unwrap_or("-"),
-                n.refs,
-                n.code_status,
+                if n.refs.is_empty() {
+                    "-".to_string()
+                } else {
+                    n.refs.join(",")
+                },
+                serde_json::to_value(&n.code_status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "-".into()),
                 n.code_version.as_deref().unwrap_or("-"),
                 n.signer
                     .as_deref()
@@ -1878,6 +1974,16 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
             let val = serde_json::to_value(&pr)?;
             print_out(cli.json, &val, || {
                 println!("Merged PR #{} onto main", pr.number);
+            });
+        }
+        PrCommands::UpdateBranch { id } | PrCommands::Recheck { id } => {
+            let details = iceage_cicd::pr::update_pr_branch(&cicd_ctx, id).await?;
+            let val = serde_json::to_value(&details.pr)?;
+            print_out(cli.json, &val, || {
+                println!(
+                    "Rebuilt PR #{} on current main [{}]",
+                    details.pr.number, details.pr.status
+                );
             });
         }
         PrCommands::Close { id, reject } => {
@@ -2168,6 +2274,9 @@ async fn cmd_run(state: &AppState, cli: &Cli, args: &RunArgs) -> Result<()> {
             base_snapshots: BTreeMap::new(),
             base_rows: BTreeMap::new(),
             polyglot: state.polyglot.clone(),
+            author: None,
+            diff_against: BTreeMap::new(),
+            weakened_checks: BTreeMap::new(),
         };
         let (run_res, _) = state
             .workflows
@@ -2512,7 +2621,7 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
                 .get_pull_request(pr_id)?
                 .ok_or_else(|| anyhow!("PR {pr_id:?} not found"))?;
             let targets: Vec<String> = serde_json::from_value(pr.targets_json)?;
-            let approvals: Vec<String> = serde_json::from_value(pr.approvals_json)?;
+            let approvals = iceage_cicd::pr::approver_names(&pr.approvals_json);
             let ds: PrDiffSummary = serde_json::from_value(pr.diff_summary_json)?;
             let created_at = chrono::DateTime::parse_from_rfc3339(&pr.created_at)
                 .map(|d| d.with_timezone(&chrono::Utc))
@@ -2528,6 +2637,7 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
                         .unwrap_or_else(SchemaDiff::none),
                     base_rows: ds.base_rows.get(t).copied(),
                     head_rows: ds.head_rows.get(t).copied(),
+                    weakened_checks: ds.weakened_checks.get(t).cloned().unwrap_or_default(),
                 })
                 .collect();
             let report = evaluate_guardrails(

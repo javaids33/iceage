@@ -1,4 +1,5 @@
 import type { BranchSummary, CommitNode, PullRequest, SnapshotRef } from '../api/types';
+import { isChecksFailing, isOpenPr } from '../utils/prStatus';
 
 /**
  * Pure model of an Iceberg table's refs (branches + tags) derived from the snapshot DAG.
@@ -134,7 +135,7 @@ export function buildTopology(
       (p) => p.branch_name === branch && (p.targets?.length ? p.targets.includes(fqn) : true)
     );
     // Prefer an open PR, else most recent.
-    const open = candidates.find((p) => ['OPEN', 'CHECKS_RUNNING', 'READY', 'BLOCKED'].includes(p.status));
+    const open = candidates.find((p) => isOpenPr(p));
     if (open) return open;
     return [...candidates].sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0];
   };
@@ -163,7 +164,7 @@ export function buildTopology(
       containedInMain: mainSet.has(r.snapshotId),
       fastForwardable: r.name !== 'main' && ahead > 0 && behind === 0 && !!mainTip,
       pr,
-      quarantined: role === 'quarantined' || pr?.status === 'BLOCKED',
+      quarantined: role === 'quarantined' || (!!pr && isChecksFailing(pr)),
     });
   }
 

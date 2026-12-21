@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Play, Puzzle, RefreshCw, Search, XCircle } from 'lucide-react';
 import { api } from '../api/client';
 import type { PluginExecuteResult, PluginItem } from '../api/types';
-import { errorMessage } from '../utils/format';
+import { errorMessage, plural } from '../utils/format';
 
 interface PluginsTabProps {
   catalogId: string;
@@ -44,7 +44,7 @@ export const PluginsTab: React.FC<PluginsTabProps> = ({
     setDiscovering(true);
     try {
       const found = await api.discoverPlugins();
-      notify('ok', 'Plugin Discovery Complete', `Discovered ${found.length} plugins`);
+      notify('ok', 'Plugin Discovery Complete', `Discovered ${plural(found.length, 'plugin')}`);
       await onRefresh();
     } catch (err) {
       notify('error', 'Discovery failed', errorMessage(err));

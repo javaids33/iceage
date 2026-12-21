@@ -374,6 +374,9 @@ pub struct TargetGuardrailInput {
     pub schema_diff: SchemaDiff,
     pub base_rows: Option<i64>,
     pub head_rows: Option<i64>,
+    /// Quality gates, post-merge checks or schema-contract entries this change removes or
+    /// relaxes compared with the code on `main` (see [`detect_weakened_checks`]).
+    pub weakened_checks: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -406,7 +409,146 @@ pub struct GuardrailViolation {
 /// (failed gates, bad signatures, breaking changes under `block_breaking`).
 pub fn is_review_pending(v: &GuardrailViolation) -> bool {
     v.rule == "require_approvals"
+        || v.rule == "check_weakening"
         || (v.rule == "schema_change_policy" && v.message.contains("requires explicit"))
+}
+
+fn describe_gate(g: &serde_json::Value) -> String {
+    let check = g.get("check").and_then(|v| v.as_str()).unwrap_or("?");
+    let col = g.get("column").and_then(|v| v.as_str());
+    let val = g
+        .get("value")
+        .or_else(|| g.get("max_percent"))
+        .map(|v| v.to_string());
+    match (check, col, val) {
+        ("sql_assert", _, _) => format!(
+            "sql_assert({})",
+            g.get("sql").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        ("plugin", _, _) => format!(
+            "plugin({}/{})",
+            g.get("plugin").and_then(|v| v.as_str()).unwrap_or("?"),
+            g.get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("quality_check")
+        ),
+        (c, Some(col), Some(v)) => format!("{c}({col}, {v})"),
+        (c, Some(col), None) => format!("{c}({col})"),
+        (c, None, Some(v)) => format!("{c}({v})"),
+        (c, None, None) => c.to_string(),
+    }
+}
+
+/// Is `head` at least as strict as `base` for the same check and column?
+fn gate_at_least_as_strict(base: &serde_json::Value, head: &serde_json::Value) -> bool {
+    let num = |g: &serde_json::Value, k: &str| g.get(k).and_then(|v| v.as_f64());
+    match base.get("check").and_then(|v| v.as_str()) {
+        Some("min_rows") => match (num(base, "value"), num(head, "value")) {
+            (Some(b), Some(h)) => h >= b,
+            _ => false,
+        },
+        Some("max_null_percent") => {
+            let b = num(base, "max_percent").or_else(|| num(base, "value"));
+            let h = num(head, "max_percent").or_else(|| num(head, "value"));
+            matches!((b, h), (Some(b), Some(h)) if h <= b)
+        }
+        _ => false,
+    }
+}
+
+fn contract_rank(c: &str) -> u8 {
+    match c {
+        "strict" => 3,
+        "additive" => 2,
+        _ => 1,
+    }
+}
+
+/// Compare the code on `main` (`base`) with a proposed change (`head`) and list, per target,
+/// every quality gate that was removed or relaxed, every post-merge (`after`) check that was
+/// removed, and every schema-contract column removed or compatibility level loosened.
+/// Weakening the checks that protect a table needs an independent approval.
+pub fn detect_weakened_checks(
+    base: &iceage_core::bundle::Manifest,
+    head: &iceage_core::bundle::Manifest,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let base_outs = base.resolved_outputs().unwrap_or_default();
+    let head_outs = head.resolved_outputs().unwrap_or_default();
+    for bo in &base_outs {
+        let Some(ho) = head_outs.iter().find(|h| h.target == bo.target) else {
+            continue;
+        };
+        let mut found = Vec::new();
+        for g in &bo.gates {
+            if ho.gates.contains(g) {
+                continue;
+            }
+            let same_kind: Vec<&serde_json::Value> = ho
+                .gates
+                .iter()
+                .filter(|h| h.get("check") == g.get("check") && h.get("column") == g.get("column"))
+                .collect();
+            if same_kind.iter().any(|h| gate_at_least_as_strict(g, h)) {
+                continue;
+            }
+            match same_kind.first() {
+                Some(h) => found.push(format!(
+                    "quality gate relaxed: {} -> {}",
+                    describe_gate(g),
+                    describe_gate(h)
+                )),
+                None => found.push(format!("quality gate removed: {}", describe_gate(g))),
+            }
+        }
+        if !found.is_empty() {
+            out.entry(bo.target.clone()).or_default().extend(found);
+        }
+    }
+    let primary = head
+        .targets()
+        .into_iter()
+        .next()
+        .or_else(|| base.targets().into_iter().next())
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    for rule in &base.after {
+        if !head.after.contains(rule) {
+            found.push(format!(
+                "post-merge check removed: {}{}",
+                rule.check,
+                rule.column
+                    .as_deref()
+                    .map(|c| format!("({c})"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    match (&base.schema_contract, &head.schema_contract) {
+        (Some(_), None) => found.push("schema contract removed".to_string()),
+        (Some(b), Some(h)) => {
+            for c in &b.columns {
+                if !h.columns.iter().any(|hc| hc.name == c.name) {
+                    found.push(format!("schema contract column removed: {}", c.name));
+                } else if let Some(hc) = h.columns.iter().find(|hc| hc.name == c.name) {
+                    if !c.nullable && hc.nullable {
+                        found.push(format!("schema contract column {} now allows NULL", c.name));
+                    }
+                }
+            }
+            if contract_rank(&h.compatibility) < contract_rank(&b.compatibility) {
+                found.push(format!(
+                    "schema contract loosened: {} -> {}",
+                    b.compatibility, h.compatibility
+                ));
+            }
+        }
+        _ => {}
+    }
+    if !found.is_empty() {
+        out.entry(primary).or_default().extend(found);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -577,6 +719,29 @@ pub fn evaluate_guardrails(db: &StateDb, input: &GuardrailEvalInput) -> Result<G
                     }
                 }
             }
+        }
+    }
+
+    // 4b. Weakened checks always need an approval from someone other than the author,
+    // whatever the table's policy says.
+    let independent_approvers = input
+        .approvals
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter(|a| author_norm.is_none_or(|au| !a.eq_ignore_ascii_case(au)))
+        .count();
+    for t in &input.targets {
+        if !t.weakened_checks.is_empty() && independent_approvers == 0 {
+            violations.push(GuardrailViolation {
+                rule: "check_weakening".into(),
+                target: Some(t.target.clone()),
+                message: format!(
+                    "{}: checks weakened ({}); needs an approval from someone other than the author",
+                    t.target,
+                    t.weakened_checks.join("; ")
+                ),
+            });
         }
     }
 
@@ -790,6 +955,7 @@ mod tests {
                     schema_diff: breaking_diff,
                     base_rows: Some(100),
                     head_rows: Some(160), // 60% delta > 20%
+                    weakened_checks: vec![],
                 }],
                 bundle_signed: true,
                 signer_status: Some(KeyStatus::HistoricalVerifyOnly), // fails require_active_signer
@@ -839,6 +1005,7 @@ mod tests {
                     schema_diff: additive_diff,
                     base_rows: Some(100),
                     head_rows: Some(115), // 15% <= 20%
+                    weakened_checks: vec![],
                 }],
                 bundle_signed: true,
                 signer_status: Some(KeyStatus::Active),
@@ -879,6 +1046,7 @@ mod tests {
                     schema_diff: SchemaDiff::none(),
                     base_rows: Some(100),
                     head_rows: Some(105),
+                    weakened_checks: vec![],
                 }],
                 bundle_signed: true,
                 signer_status: Some(KeyStatus::Active),
@@ -932,5 +1100,125 @@ mod review_pending_tests {
             "require_gates_pass",
             "quality gates failed: not_null(revenue)"
         )));
+    }
+}
+
+#[cfg(test)]
+mod weakened_check_tests {
+    use super::*;
+    use iceage_core::bundle::Manifest;
+
+    fn manifest(v: serde_json::Value) -> Manifest {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn base_manifest() -> Manifest {
+        manifest(serde_json::json!({
+            "name": "rev", "version": "1.0.0", "kind": "sql", "target": "mart.rev", "entrypoint": "q.sql",
+            "gates": [
+                {"check": "min_rows", "value": 100},
+                {"check": "not_null", "column": "order_id"},
+                {"check": "max_null_percent", "column": "region", "value": 5}
+            ],
+            "after": [{"check": "row_count_drop", "percent": 20.0}],
+            "schema_contract": {"compatibility": "strict", "columns": [
+                {"name": "order_id", "type": "long", "nullable": false},
+                {"name": "region", "type": "string"}
+            ]}
+        }))
+    }
+
+    #[test]
+    fn unchanged_or_stricter_checks_are_not_weakening() {
+        let base = base_manifest();
+        assert!(detect_weakened_checks(&base, &base).is_empty());
+        let mut stricter = base_manifest();
+        stricter.version = "1.1.0".into();
+        stricter.gates[0] = serde_json::json!({"check": "min_rows", "value": 500});
+        stricter.gates[2] =
+            serde_json::json!({"check": "max_null_percent", "column": "region", "value": 1});
+        assert!(detect_weakened_checks(&base, &stricter).is_empty());
+    }
+
+    #[test]
+    fn removed_relaxed_gates_and_loosened_contracts_are_reported() {
+        let base = base_manifest();
+        let head = manifest(serde_json::json!({
+            "name": "rev", "version": "2.0.0", "kind": "sql", "target": "mart.rev", "entrypoint": "q.sql",
+            "gates": [
+                {"check": "min_rows", "value": 10},
+                {"check": "max_null_percent", "column": "region", "value": 50}
+            ],
+            "schema_contract": {"compatibility": "additive", "columns": [
+                {"name": "order_id", "type": "long", "nullable": true}
+            ]}
+        }));
+        let w = detect_weakened_checks(&base, &head);
+        let items = &w["mart.rev"];
+        let has = |needle: &str| items.iter().any(|i| i.contains(needle));
+        assert!(has("quality gate relaxed: min_rows"), "{items:?}");
+        assert!(has("quality gate removed: not_null"), "{items:?}");
+        assert!(has("quality gate relaxed: max_null_percent"), "{items:?}");
+        assert!(has("post-merge check removed: row_count_drop"), "{items:?}");
+        assert!(has("schema contract column removed: region"), "{items:?}");
+        assert!(has("order_id now allows NULL"), "{items:?}");
+        assert!(
+            has("schema contract loosened: strict -> additive"),
+            "{items:?}"
+        );
+    }
+
+    fn eval(db: &StateDb, approvals: Vec<String>) -> GuardrailReport {
+        let now = Utc::now();
+        evaluate_guardrails(
+            db,
+            &GuardrailEvalInput {
+                catalog_id: "site-a".into(),
+                targets: vec![TargetGuardrailInput {
+                    target: "mart.rev".into(),
+                    schema_diff: SchemaDiff::none(),
+                    base_rows: Some(100),
+                    head_rows: Some(100),
+                    weakened_checks: vec!["quality gate removed: not_null(order_id)".into()],
+                }],
+                bundle_signed: true,
+                signer_status: Some(KeyStatus::Active),
+                signature_error: None,
+                gates_passed: true,
+                gate_failures: vec![],
+                git_provenance: None,
+                branch_created_at: now,
+                now,
+                approvals,
+                schema_change_approved: false,
+                author: Some("alice".into()),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn weakening_needs_an_approval_from_someone_other_than_the_author() {
+        let db = StateDb::open_in_memory().unwrap();
+        let none = eval(&db, vec![]);
+        let v = none
+            .violations
+            .iter()
+            .find(|v| v.rule == "check_weakening")
+            .expect("weakened checks are a guardrail violation");
+        assert!(is_review_pending(v), "an approval resolves it");
+        assert!(v.message.contains("someone other than the author"));
+
+        let self_only = eval(&db, vec!["alice".into()]);
+        assert!(self_only
+            .violations
+            .iter()
+            .any(|v| v.rule == "check_weakening"));
+
+        let independent = eval(&db, vec!["bob".into()]);
+        assert!(!independent
+            .violations
+            .iter()
+            .any(|v| v.rule == "check_weakening"));
     }
 }

@@ -25,12 +25,39 @@ interface ReleaseChannelsTabProps {
   seeding: boolean;
   onOpenTopology: (fqn: string, ref?: string | null) => void;
   notify: (tone: 'ok' | 'error' | 'info' | 'warn', title: string, detail?: string) => void;
+  /** Server runs with dev_header auth: show dev-only helpers such as simulated reads. */
+  devMode?: boolean;
 }
 
 const TIER_ORDER: Record<string, number> = { CURRENT: 0, CANARY: 1, LTS: 2, DEPRECATED: 3, RETIRED: 4 };
 const TIERS: ChannelTier[] = ['CURRENT', 'CANARY', 'LTS', 'DEPRECATED', 'RETIRED'];
 const CONSUMER_STATUSES: ConsumerStatus[] = ['ON_LTS', 'DUAL_READING', 'MIGRATED', 'WAIVED'];
 const BACKING_MODES: ChannelBackingMode[] = ['compat_view', 'iceberg_branch', 'dual_table'];
+const SUNSET_POLICIES = ['WARN_ONLY', 'BLOCK_NEW_CONSUMERS', 'HARD_BLOCK'] as const;
+
+/** Human label for a tier; CANARY is a manual tier only (nothing routes traffic to it). */
+function tierLabel(tier: string): string {
+  if (tier === 'CANARY') return 'Canary (manual tier — no traffic routing yet)';
+  return tier;
+}
+
+/** Migration progress only makes sense for channels readers are moving away from. */
+function showsMigrationProgress(tier: string): boolean {
+  return tier === 'LTS' || tier === 'DEPRECATED';
+}
+
+function sunsetPolicyDescription(policy?: string | null): string {
+  switch (policy) {
+    case 'WARN_ONLY':
+      return 'IceAge raises alerts after sunset; nothing is refused.';
+    case 'BLOCK_NEW_CONSUMERS':
+      return 'IceAge refuses to register new consumers.';
+    case 'HARD_BLOCK':
+      return 'After sunset IceAge refuses consumer registrations and heartbeats; it does not block reads in your query engine.';
+    default:
+      return '';
+  }
+}
 
 function sunsetLabel(c: ReleaseChannel): { text: string; tone: 'red' | 'yellow' | 'muted' | 'green' } {
   if (c.channel_tier === 'RETIRED') return { text: 'retired', tone: 'muted' };
@@ -54,7 +81,9 @@ const ChannelCard: React.FC<{ c: ReleaseChannel; selected: boolean; onClick: () 
         <span className="mono" style={{ fontWeight: 700 }}>
           {c.channel_name}
         </span>
-        <span className={`pill pill-${tierTone(c.channel_tier)}`}>{c.channel_tier}</span>
+        <span className={`pill pill-${tierTone(c.channel_tier)}`} title={tierLabel(c.channel_tier)}>
+          {c.channel_tier}
+        </span>
       </div>
       <div className="mono text-sm text-muted" style={{ overflowWrap: 'anywhere' }}>
         {c.target_fqn}
@@ -67,7 +96,14 @@ const ChannelCard: React.FC<{ c: ReleaseChannel; selected: boolean; onClick: () 
           <Clock size={10} /> {sunset.text}
         </span>
       </div>
-      {c.consumers_total > 0 ? (
+      {c.consumers_total > 0 && !showsMigrationProgress(c.channel_tier) ? (
+        <div className="flex-between text-sm">
+          <span>
+            <Users size={11} /> {c.consumers_total} registered consumer{c.consumers_total === 1 ? '' : 's'}
+          </span>
+          <span className="text-muted">{c.reads_24h} reads/24h</span>
+        </div>
+      ) : c.consumers_total > 0 ? (
         <div className="stack-sm">
           <div className="flex-between text-sm">
             <span>
@@ -99,6 +135,7 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
   seeding,
   onOpenTopology,
   notify,
+  devMode = false,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(focusChannelId ?? null);
   const [detail, setDetail] = useState<ChannelDetail | null>(null);
@@ -212,6 +249,35 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
     });
     if (!ok) return;
     await act('retire', () => api.retireChannel(selected.id, force), `Retired ${selected.channel_name}`);
+  }
+
+  async function handleBackport() {
+    if (!selected) return;
+    const isView = selected.backing_mode === 'compat_view';
+    const source = siblings.find((s) => s.id === backportSource);
+    const ok = await confirm({
+      title: isView ? `Refresh LTS view ${selected.channel_name}` : `Backport into ${selected.channel_name}`,
+      message: isView ? (
+        <>
+          Re-projects the v1 columns from main into{' '}
+          <code className="inline-code">{selected.target_fqn}</code>. Fails if a v1 column is gone.
+        </>
+      ) : (
+        <>
+          Refreshes <code className="inline-code">{selected.target_fqn}</code>
+          {selected.iceberg_ref ? ` @ ${selected.iceberg_ref}` : ''} from{' '}
+          {source ? `${source.channel_name} (${source.channel_tier})` : 'the CURRENT channel'} and records a backport.
+        </>
+      ),
+      confirmLabel: isView ? 'Refresh LTS view' : 'Backport',
+    });
+    if (!ok) return;
+    await act(
+      'backport',
+      () => api.backportChannel(selected.id, backportSource || undefined),
+      isView ? `Refresh LTS view ${selected.channel_name}` : `Backport into ${selected.channel_name}`,
+      (r) => `${r.status}${r.error ? ` — ${r.error}` : ''}`
+    );
   }
 
   if (loading && channels.length === 0) {
@@ -334,7 +400,7 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                   <div className="panel-header">
                     <div className="flex-row">
                       <span className="mono">{selected.channel_name}</span>
-                      <span className={`pill pill-${tierTone(selected.channel_tier)}`}>{selected.channel_tier}</span>
+                      <span className={`pill pill-${tierTone(selected.channel_tier)}`}>{tierLabel(selected.channel_tier)}</span>
                     </div>
                     <button type="button" className="btn btn-sm" onClick={() => setSelectedId(null)}>
                       <X size={12} />
@@ -363,6 +429,9 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                         {selected.sunset_at ? formatTimestamp(selected.sunset_at) : '—'}{' '}
                         <span className={`pill pill-${sunsetLabel(selected).tone}`}>{sunsetLabel(selected).text}</span>{' '}
                         <span className="text-muted text-sm">policy {selected.sunset_policy}</span>
+                        {sunsetPolicyDescription(selected.sunset_policy) && (
+                          <div className="text-muted text-sm">{sunsetPolicyDescription(selected.sunset_policy)}</div>
+                        )}
                       </dd>
                       <dt>auto-backport</dt>
                       <dd>{selected.auto_backport ? 'on' : 'off'}</dd>
@@ -379,7 +448,7 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                         <option value="">next tier (auto)</option>
                         {TIERS.filter((t) => t !== 'RETIRED').map((t) => (
                           <option key={t} value={t}>
-                            {t}
+                            {tierLabel(t)}
                           </option>
                         ))}
                       </select>
@@ -409,35 +478,35 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                     </div>
 
                     <div className="flex-row" style={{ flexWrap: 'wrap', gap: 6 }}>
-                      <select
-                        className="select"
-                        style={{ width: 200 }}
-                        value={backportSource}
-                        onChange={(e) => setBackportSource(e.target.value)}
-                        aria-label="Backport source"
-                      >
-                        <option value="">from CURRENT (default)</option>
-                        {siblings.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            from {s.channel_name} ({s.channel_tier})
-                          </option>
-                        ))}
-                      </select>
+                      {selected.backing_mode !== 'compat_view' && (
+                        <select
+                          className="select"
+                          style={{ width: 200 }}
+                          value={backportSource}
+                          onChange={(e) => setBackportSource(e.target.value)}
+                          aria-label="Backport source"
+                        >
+                          <option value="">from CURRENT (default)</option>
+                          {siblings.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              from {s.channel_name} ({s.channel_tier})
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       <button
                         type="button"
                         className="btn btn-sm"
                         disabled={busy !== null || selected.channel_tier === 'RETIRED'}
-                        title="Engineer: refresh this LTS channel from CURRENT and record a backport"
-                        onClick={() =>
-                          void act(
-                            'backport',
-                            () => api.backportChannel(selected.id, backportSource || undefined),
-                            `Backport into ${selected.channel_name}`,
-                            (r) => `${r.status}${r.error ? ` — ${r.error}` : ''}`
-                          )
+                        title={
+                          selected.backing_mode === 'compat_view'
+                            ? 'Re-projects the v1 columns from main. Fails if a v1 column is gone.'
+                            : 'Engineer: refresh this channel from CURRENT and record a backport'
                         }
+                        onClick={() => void handleBackport()}
                       >
-                        <History size={12} /> Backport
+                        <History size={12} />{' '}
+                        {selected.backing_mode === 'compat_view' ? 'Refresh LTS view' : 'Backport'}
                       </button>
                       <button
                         type="button"
@@ -467,14 +536,25 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                         </button>
                       )}
                     </div>
+                    {selected.backing_mode === 'compat_view' && (
+                      <div className="text-muted text-sm">
+                        Refresh LTS view: re-projects the v1 columns from main. Fails if a v1 column is gone.
+                      </div>
+                    )}
                   </div>
                 </div>
 
                 <div className="panel">
                   <div className="panel-header">
                     <span>
-                      Consumers ({detail.consumers.length}) · migrated {selected.consumer_progress_pct.toFixed(0)}% · traffic{' '}
-                      {selected.traffic_progress_pct.toFixed(0)}%
+                      Consumers ({detail.consumers.length})
+                      {showsMigrationProgress(selected.channel_tier) && (
+                        <>
+                          {' '}
+                          · migrated {selected.consumer_progress_pct.toFixed(0)}% · traffic{' '}
+                          {selected.traffic_progress_pct.toFixed(0)}%
+                        </>
+                      )}
                     </span>
                   </div>
                   {detail.consumers.length === 0 ? (
@@ -537,10 +617,11 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                                 {formatRelative(c.last_seen_at)}
                               </td>
                               <td>
+                                {devMode && (
                                 <button
                                   type="button"
                                   className="btn btn-sm"
-                                  title="Record a simulated read (heartbeat) from this consumer"
+                                  title="Dev only: record a simulated read (heartbeat) from this consumer"
                                   disabled={busy !== null}
                                   onClick={() =>
                                     void act(
@@ -556,8 +637,9 @@ export const ReleaseChannelsTab: React.FC<ReleaseChannelsTabProps> = ({
                                     )
                                   }
                                 >
-                                  <Activity size={11} /> Read
+                                  <Activity size={11} /> Simulate read (dev)
                                 </button>
+                                )}
                               </td>
                             </tr>
                           ))}
@@ -767,6 +849,7 @@ const CreateChannelModal: React.FC<{
   const [ref, setRef] = useState('lts_v1');
   const [schema, setSchema] = useState('1.0.0');
   const [sunset, setSunset] = useState('');
+  const [sunsetPolicy, setSunsetPolicy] = useState<string>('WARN_ONLY');
   const [compatCols, setCompatCols] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -798,6 +881,7 @@ const CreateChannelModal: React.FC<{
               iceberg_ref: mode === 'iceberg_branch' ? ref.trim() || undefined : undefined,
               schema_version: schema.trim() || '1.0.0',
               sunset_at: sunset ? new Date(sunset).toISOString() : undefined,
+              sunset_policy: sunsetPolicy,
               compat_columns: compatCols
                 .split(',')
                 .map((c) => c.trim())
@@ -829,7 +913,7 @@ const CreateChannelModal: React.FC<{
                 <select className="select" value={tier} onChange={(e) => setTier(e.target.value as ChannelTier)}>
                   {TIERS.filter((t) => t !== 'RETIRED').map((t) => (
                     <option key={t} value={t}>
-                      {t}
+                      {tierLabel(t)}
                     </option>
                   ))}
                 </select>
@@ -879,6 +963,19 @@ const CreateChannelModal: React.FC<{
               <div>
                 <label className="form-label">Sunset date (optional)</label>
                 <input className="input" type="date" value={sunset} onChange={(e) => setSunset(e.target.value)} />
+              </div>
+            </div>
+            <div>
+              <label className="form-label">Sunset policy</label>
+              <select className="select" value={sunsetPolicy} onChange={(e) => setSunsetPolicy(e.target.value)}>
+                {SUNSET_POLICIES.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+              <div className="text-muted text-sm" style={{ marginTop: 4 }}>
+                {sunsetPolicyDescription(sunsetPolicy)}
               </div>
             </div>
           </div>

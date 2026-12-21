@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IceAge: commit history for data engineers</title>
+  <meta name="description" content="IceAge is an open-source server around your Apache Iceberg tables. Branches, data pull requests, quality gates, scheduled jobs, LTS release channels and an audit log, in one Rust binary.">
+  <meta name="theme-color" content="#0b2545">
+  <link rel="canonical" href="https://iceage-git.pages.dev/">
+  <meta property="og:site_name" content="IceAge">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://iceage-git.pages.dev/">
+  <meta property="og:title" content="IceAge: commit history for data engineers">
+  <meta property="og:description" content="Branches, data pull requests, CI, jobs and LTS releases for Apache Iceberg tables. One open-source Rust binary.">
+  <meta property="og:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
+  <meta property="og:image:width" content="2880">
+  <meta property="og:image:height" content="1800">
+  <meta property="og:image:alt" content="IceAge Mission Control showing catalogs, pull requests, runs and alerts.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="IceAge: commit history for data engineers">
+  <meta name="twitter:description" content="Branches, data pull requests, CI, jobs and LTS releases for Apache Iceberg tables. One open-source Rust binary.">
+  <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="preload" as="image" href="assets/screens/mission-control.png">
+  <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
+  <link rel="stylesheet" href="css/site.css?v=20261221-2">
+  <script src="js/site.js?v=20261221-2" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<svg class="defs" aria-hidden="true" focusable="false" width="0" height="0">
+  <defs>
+    <linearGradient id="gem-lit" x1="0" y1="0" x2=".5" y2="1"><stop offset="0" stop-color="#f4fbff"/><stop offset="1" stop-color="#a9dff7"/></linearGradient>
+    <linearGradient id="gem-mid" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7fcff3"/><stop offset="1" stop-color="#2f97d2"/></linearGradient>
+    <linearGradient id="gem-dark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b6db3"/><stop offset="1" stop-color="#0b2545"/></linearGradient>
+  </defs>
+</svg>
+
+<header class="topbar">
+  <div class="topbar__inner wrap">
+    <a class="brand" href="#top" aria-label="IceAge home">
+      <img src="assets/iceage-logo.svg" alt="IceAge" width="210" height="48">
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+      <span class="nav-toggle__bars" aria-hidden="true"></span>
+      <span class="visually-hidden">Menu</span>
+    </button>
+    <nav id="site-nav" class="nav" aria-label="Main">
+      <ul class="nav__list">
+        <li><a href="#only">Only in IceAge</a></li>
+        <li><a href="#adopt">Adopt</a></li>
+        <li><a href="#pull-requests">Pull requests</a></li>
+        <li><a href="#quickstart">Quickstart</a></li>
+        <li><a href="https://github.com/javaids33/iceage/tree/main/docs">Docs</a></li>
+      </ul>
+      <a class="btn btn--ghost nav__gh" href="https://github.com/javaids33/iceage">
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        GitHub
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- HERO -->
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <canvas class="hero__snow" aria-hidden="true"></canvas>
+  <div class="hero__copy wrap">
+    <p class="hero__kicker"><span class="hero__kicker-gem" aria-hidden="true"></span>The open-source bid to become the git manager for Apache Iceberg™</p>
+    <h1 id="hero-title" class="hero__title">Commit history, for data engineers.</h1>
+    <p class="hero__lede">Software teams have had a log of every change, pull requests, CI, release lines and one-command rollbacks for decades. IceAge gives your Iceberg tables the same workflow, in one server you run yourself.</p>
+    <div class="hero__actions">
+      <a class="btn btn--primary" href="#quickstart">Get started</a>
+      <a class="btn btn--glass" href="https://github.com/javaids33/iceage">View on GitHub</a>
+    </div>
+    <p class="hero__meta">One binary · runs in your own environment · Apache-2.0</p>
+  </div>
+
+  <div class="hero__stage">
+    <svg class="hero__art" viewBox="0 0 1440 560" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="ice-lit" x1="0" y1="0" x2=".4" y2="1">
+          <stop offset="0" stop-color="#f4fbff"/>
+          <stop offset="1" stop-color="#b9e3f8"/>
+        </linearGradient>
+        <linearGradient id="ice-mid" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#8fd6f6"/>
+          <stop offset="1" stop-color="#3aa6dc"/>
+        </linearGradient>
+        <linearGradient id="ice-shade" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#1c7fbd"/>
+          <stop offset="1" stop-color="#0d4f86"/>
+        </linearGradient>
+        <linearGradient id="ice-hull" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#1a6ea8" stop-opacity=".55"/>
+          <stop offset="1" stop-color="#0a2a4d" stop-opacity="0"/>
+        </linearGradient>
+        <linearGradient id="waterline" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#7dd3fc" stop-opacity="0"/>
+          <stop offset=".2" stop-color="#9adcfb" stop-opacity=".9"/>
+          <stop offset=".5" stop-color="#f0f9ff"/>
+          <stop offset=".8" stop-color="#9adcfb" stop-opacity=".9"/>
+          <stop offset="1" stop-color="#7dd3fc" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      <!-- submerged mass: the part of the berg you never see -->
+      <polygon class="hull" points="40,260 1400,260 1330,370 1160,450 880,500 560,500 280,450 110,370" fill="url(#ice-hull)" stroke="#7dd3fc" stroke-opacity=".18"/>
+      <polyline class="hull" points="250,260 330,380 560,500" fill="none" stroke="#7dd3fc" stroke-opacity=".12"/>
+      <polyline class="hull" points="1190,260 1100,400 880,500" fill="none" stroke="#7dd3fc" stroke-opacity=".12"/>
+      <polyline class="hull" points="720,260 700,380 720,500" fill="none" stroke="#7dd3fc" stroke-opacity=".1"/>
+      <!-- left peak -->
+      <polygon class="shard" points="20,260 80,180 150,96 168,186 128,260" fill="url(#ice-lit)"/>
+      <polygon class="shard" points="150,96 168,186 128,260 250,260 206,162" fill="url(#ice-mid)"/>
+      <polygon class="shard" points="150,96 206,162 250,260 320,260 236,150" fill="url(#ice-shade)"/>
+      <!-- centre peak, rises behind the screenshot -->
+      <polygon class="shard" points="470,260 560,170 600,150 610,260" fill="url(#ice-lit)" opacity=".85"/>
+      <polygon class="shard" points="560,260 650,130 722,34 706,152 640,260" fill="url(#ice-lit)"/>
+      <polygon class="shard" points="722,34 706,152 640,260 804,260 772,140" fill="url(#ice-mid)"/>
+      <polygon class="shard" points="722,34 772,140 804,260 912,260 826,128" fill="url(#ice-shade)"/>
+      <!-- right peak -->
+      <polygon class="shard" points="1170,260 1246,156 1312,74 1300,182 1262,260" fill="url(#ice-lit)"/>
+      <polygon class="shard" points="1312,74 1300,182 1262,260 1384,260 1352,162" fill="url(#ice-mid)"/>
+      <polygon class="shard" points="1312,74 1352,162 1384,260 1440,260 1440,208 1400,152" fill="url(#ice-shade)"/>
+      <line x1="0" y1="260" x2="1440" y2="260" stroke="url(#waterline)" stroke-width="2"/>
+    </svg>
+
+    <figure class="frame frame--hero wrap-wide">
+      <div class="frame__glass">
+        <img src="assets/screens/mission-control.png" width="2880" height="1800" fetchpriority="high"
+             alt="IceAge Mission Control: catalog health, open pull requests, recent runs and alerts across the connected Iceberg catalogs.">
+      </div>
+      <figcaption>Mission Control: every catalog, table, pull request and run in one place.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ONLY IN ICEAGE -->
+<section class="section only" id="only" aria-labelledby="only-title">
+  <div class="wrap">
+    <h2 id="only-title" class="only__title">Only in IceAge</h2>
+    <p class="section__lede only__lede">Things we could not find in any other Iceberg tool.</p>
+
+    <ul class="only__grid">
+      <li class="crystal">
+        <div class="crystal__inner">
+          <svg class="gem" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+            <polygon points="32,3 57,17 32,30" fill="url(#gem-lit)"/>
+            <polygon points="32,3 7,17 32,30" fill="url(#gem-mid)"/>
+            <polygon points="7,17 32,30 32,61 7,47" fill="url(#gem-mid)" opacity=".9"/>
+            <polygon points="57,17 32,30 32,61 57,47" fill="url(#gem-dark)"/>
+            <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="22,37 16,43 22,49"/><polyline points="42,37 48,43 42,49"/><line x1="35" y1="34" x2="29" y2="52"/></g>
+          </svg>
+          <h3>Tables that carry their own code</h3>
+          <p>Every snapshot holds the Ed25519-signed code that built it, inside open Iceberg metadata (a Puffin file). Roll back and you restore the data and the code together. Any snapshot can be verified and rebuilt without a vendor service.</p>
+          <p class="crystal__proof"><code>iceage revert mart.orders_revenue --snapshot &lt;id&gt;</code></p>
+        </div>
+      </li>
+      <li class="crystal">
+        <div class="crystal__inner">
+          <svg class="gem" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+            <polygon points="32,3 57,17 32,30" fill="url(#gem-lit)"/>
+            <polygon points="32,3 7,17 32,30" fill="url(#gem-mid)"/>
+            <polygon points="7,17 32,30 32,61 7,47" fill="url(#gem-mid)" opacity=".9"/>
+            <polygon points="57,17 32,30 32,61 57,47" fill="url(#gem-dark)"/>
+            <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><line x1="14" y1="38" x2="50" y2="38"/><line x1="14" y1="48" x2="38" y2="48" stroke-dasharray="1 5"/><circle cx="50" cy="38" r="2.6" fill="#fff"/><circle cx="38" cy="48" r="2.6" fill="#fff"/></g>
+          </svg>
+          <h3>LTS release lines for tables</h3>
+          <p>Ship v2 while the CFO's dashboard keeps reading v1's exact columns on fresh data. A roster shows who still reads v1, and <code>retire</code> refuses until they have moved or you force it.</p>
+          <p class="crystal__proof"><code>v1-lts view columns : day, orders, revenue</code></p>
+        </div>
+      </li>
+      <li class="crystal">
+        <div class="crystal__inner">
+          <svg class="gem" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+            <polygon points="32,3 57,17 32,30" fill="url(#gem-lit)"/>
+            <polygon points="32,3 7,17 32,30" fill="url(#gem-mid)"/>
+            <polygon points="7,17 32,30 32,61 7,47" fill="url(#gem-mid)" opacity=".9"/>
+            <polygon points="57,17 32,30 32,61 57,47" fill="url(#gem-dark)"/>
+            <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="32,33 46,39 32,45 18,39"/><polyline points="18,45 32,51 46,45"/><polyline points="18,51 32,57 46,51" opacity=".75"/></g>
+          </svg>
+          <h3>One server for the whole lifecycle</h3>
+          <p>History, branches, data PRs, CI, a job runner (SQL on LakeSail, Rust to WebAssembly, Python, Node.js, Bash), releases and a hash-chained audit log in one binary. No stitching together git, an orchestrator, a catalog-versioning tool, a diff tool and an observability tool.</p>
+          <p class="crystal__proof"><code>iceage serve --bind 127.0.0.1:18095</code></p>
+        </div>
+      </li>
+      <li class="crystal">
+        <div class="crystal__inner">
+          <svg class="gem" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+            <polygon points="32,3 57,17 32,30" fill="url(#gem-lit)"/>
+            <polygon points="32,3 7,17 32,30" fill="url(#gem-mid)"/>
+            <polygon points="7,17 32,30 32,61 7,47" fill="url(#gem-mid)" opacity=".9"/>
+            <polygon points="57,17 32,30 32,61 57,47" fill="url(#gem-dark)"/>
+            <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><line x1="24" y1="34" x2="24" y2="56"/><circle cx="24" cy="56" r="2.4" fill="#fff"/><circle cx="24" cy="34" r="2.4" fill="#fff"/><path d="M24,48 C24,42 40,44 40,38"/><circle cx="40" cy="37" r="2.4" fill="#fff"/></g>
+          </svg>
+          <h3>Your deployment is a git branch</h3>
+          <p>Catalogs, guardrails, workflows, release channels, roles and public keys export to a branch, with secrets as placeholders. Import into a new instance with a dry-run plan first.</p>
+          <p class="crystal__proof"><code>gitops import --dry-run  create=3 update=0 unchanged=7</code></p>
+        </div>
+      </li>
+    </ul>
+
+    <div class="compare">
+      <h3 id="compare-title" class="compare__title">How it compares</h3>
+      <div class="compare__scroll" role="region" aria-labelledby="compare-title" tabindex="0">
+        <table class="compare__table">
+          <thead>
+            <tr>
+              <th scope="col"><span class="visually-hidden">Capability</span></th>
+              <th scope="col" class="is-us">IceAge</th>
+              <th scope="col">lakeFS</th>
+              <th scope="col">Project Nessie</th>
+              <th scope="col">dbt</th>
+              <th scope="col">SQLMesh</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Branches and merges for tables</th>
+              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--partial">Partial</span><small>virtual environments as views</small></td>
+            </tr>
+            <tr>
+              <th scope="row">Data diff on a pull request</th>
+              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--partial">Partial</span><small>via hooks</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--partial">Partial</span><small>with Datafold or similar</small></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>table_diff</small></td>
+            </tr>
+            <tr>
+              <th scope="row">Versioned releases kept alive for old consumers</th>
+              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>LTS channels and consumer roster</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--partial">Partial</span><small>model versions for dbt refs</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td>
+            </tr>
+            <tr>
+              <th scope="row">Runs the transformation jobs</th>
+              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>5 runtimes</small></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>SQL and Python</small></td><td><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span><small>SQL and Python</small></td>
+            </tr>
+            <tr>
+              <th scope="row">Signed code stored inside the table</th>
+              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td>
+            </tr>
+            <tr>
+              <th scope="row">Rollback restores data and code together</th>
+              <td class="is-us"><span class="mark mark--yes" aria-hidden="true">✓</span><span class="visually-hidden">Yes</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td><td><span class="mark mark--no" aria-hidden="true">—</span><span class="visually-hidden">No</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compare__note">Based on each project's public documentation, December 2026. Each of these is a good tool, and some do things IceAge doesn't. Spotted a mistake? <a href="https://github.com/javaids33/iceage/issues">Open an issue</a>. Sources: <a href="https://docs.lakefs.io/understand/use_cases/cicd_for_data/">lakeFS CI/CD for data</a>, <a href="https://iceberg.apache.org/docs/1.9.0/nessie/">Iceberg with Nessie</a>, <a href="https://docs.getdbt.com/docs/mesh/govern/model-versions">dbt model versions</a>, <a href="https://sqlmesh.readthedocs.io/en/latest/guides/tablediff/">SQLMesh table diff</a>.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ADOPTION -->
+<section class="section adopt" id="adopt" aria-labelledby="adopt-title">
+  <div class="wrap">
+    <h2 id="adopt-title">Start wherever you are</h2>
+    <p class="section__lede">IceAge works on the Iceberg tables you already have, or the ones you are about to create. Nothing has to move.</p>
+
+    <div class="journey" aria-hidden="true"><span>New to Iceberg</span><span>Fully invested</span></div>
+    <ul class="paths">
+      <li class="path path--fresh">
+        <h3>Starting fresh</h3>
+        <p class="path__who">Startups and new data teams</p>
+        <p>Run one binary, or one <code>docker compose up</code>. Your first tables carry their code, branches and pull requests from day one.</p>
+        <p>Snapshots, CI checks, scheduling and the review UI come in one server, instead of a catalog UI, an orchestrator and a CI system stitched together.</p>
+      </li>
+      <li class="path path--existing">
+        <h3>Already on Iceberg</h3>
+        <p class="path__who">Teams with Iceberg tables in production</p>
+        <p>Point IceAge at your existing Iceberg REST catalog and object storage. It lists every table and reads the snapshot history Iceberg already keeps: no backfill, no data copy, no migration.</p>
+        <ul class="ticks">
+          <li>Older snapshots show as commits with no code attached.</li>
+          <li>Spark, Trino and PyIceberg keep reading the same tables.</li>
+          <li>IceAge reads every table but only builds and schedules tables that carry code, so you adopt one table at a time. The first change you ship through a pull request attaches code to an existing table (<a href="https://github.com/javaids33/iceage/blob/main/docs/ADOPTING.md">see how</a>).</li>
+        </ul>
+      </li>
+      <li class="path path--enterprise">
+        <h3>Enterprise, already invested</h3>
+        <p class="path__who">Platform teams with existing engines and controls</p>
+        <p>IceAge runs as one container inside your own network, and keeps your catalog, engines and storage. It adds:</p>
+        <ul class="ticks">
+          <li>Roles and personal access tokens.</li>
+          <li>An independent-approver rule: the author cannot approve their own pull request, and the refusal is logged.</li>
+          <li>Guardrails per catalog, namespace or table.</li>
+          <li>A hash-chained audit log.</li>
+          <li>The whole deployment exported to a git branch, for review and restore.</li>
+          <li>LTS release lines, so existing dashboards keep reading v1 while v2 ships.</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<!-- LIFE OF A PULL REQUEST -->
+<section class="section section--rime lifecycle" id="pull-requests" aria-labelledby="pr-title">
+  <div class="wrap">
+    <h2 id="pr-title" class="lifecycle__title">The life of a data pull request</h2>
+    <p class="section__lede">Every change is built on its own Iceberg branch of the table and reviewed before <code>main</code> moves.</p>
+
+    <div class="lifecycle__grid">
+      <ol class="timeline">
+        <li class="timeline__step">
+          <span class="timeline__n" aria-hidden="true">1</span>
+          <div class="timeline__body">
+            <h3>Open</h3>
+            <p>Push code from a bundle directory, a connected git repo ref, or inline. IceAge builds it onto its own Iceberg branch of the table. Readers of <code>main</code> see nothing.</p>
+          </div>
+        </li>
+        <li class="timeline__step">
+          <span class="timeline__n" aria-hidden="true">2</span>
+          <div class="timeline__body">
+            <h3>See the impact immediately</h3>
+            <p>On the pull request itself:</p>
+            <ul class="ticks">
+              <li>The code diff.</li>
+              <li>The schema diff, with before and after column types.</li>
+              <li>A row diff against <code>main</code>, computed with <code>EXCEPT ALL</code>.</li>
+              <li>A sample of the rows the pull request adds and removes.</li>
+              <li>The downstream blast radius: dependent tables, affected schemas and held tables.</li>
+              <li>Guardrail results that separate what is blocking from what is awaiting review.</li>
+            </ul>
+          </div>
+        </li>
+        <li class="timeline__step">
+          <span class="timeline__n" aria-hidden="true">3</span>
+          <div class="timeline__body">
+            <h3>Review</h3>
+            <p>The reviewer sees exactly what blocks the merge, and approves. With independent approval on, self-approval is refused and audited.</p>
+            <p>A blocked pull request, such as a hotfix that introduces nulls in revenue, cannot merge. Even an admin fast-forward is refused while the branch has an open pull request.</p>
+            <pre class="code" tabindex="0"><code><span class="c-err">403</span> self-approval forbidden:
+PR #1 author 'iceage-release-bot' cannot
+approve their own PR</code></pre>
+          </div>
+        </li>
+        <li class="timeline__step">
+          <span class="timeline__n" aria-hidden="true">4</span>
+          <div class="timeline__body">
+            <h3>Merge</h3>
+            <p><code>main</code> fast-forwards to the pull request's snapshot, so the data and the code land in one commit, and the branch is dropped. If <code>main</code> moved in the meantime, Update branch rebuilds on the current <code>main</code> and re-runs the checks.</p>
+          </div>
+        </li>
+        <li class="timeline__step">
+          <span class="timeline__n" aria-hidden="true">5</span>
+          <div class="timeline__body">
+            <h3>After</h3>
+            <p>LTS readers keep v1 through a compatibility view. A one-commit revert restores the rows and the code together.</p>
+          </div>
+        </li>
+      </ol>
+
+      <figure class="frame lifecycle__media">
+        <div class="frame__glass"><img src="assets/screens/pull-requests.png" width="2880" height="1800" loading="lazy" decoding="async" alt="A data pull request in IceAge: the code diff, schema diff, row diff, guardrail results and approvals for one change."></div>
+        <figcaption>A data pull request: the diffs, the checks and the approvals on one page.</figcaption>
+      </figure>
+    </div>
+
+    <aside class="staging" aria-labelledby="staging-title">
+      <div class="staging__text">
+        <h3 id="staging-title">Where's the staging environment? It's the branch.</h3>
+        <ul class="ticks">
+          <li>The pull request branch is a real Iceberg branch of the same table, on the same storage, built by the same code that will run after the merge.</li>
+          <li>Any engine that reads Iceberg branches can query it before the merge.</li>
+          <li>No separate copy of production is needed.</li>
+        </ul>
+      </div>
+      <figure class="staging__code">
+        <pre class="code code--dark" tabindex="0"><code><span class="c-dim">-- Spark, before the merge</span>
+SELECT * FROM db.t
+VERSION AS OF
+  'feat_v2_enrichment';</code></pre>
+      </figure>
+    </aside>
+  </div>
+</section>
+
+<!-- THE FORMAT AND EVERYTHING AROUND IT -->
+<section class="section section--plain" id="what" aria-labelledby="what-title">
+  <div class="wrap what">
+    <div class="what__text">
+      <h2 id="what-title">Iceberg is the format. IceAge is everything around it.</h2>
+      <p>Apache Iceberg gives a table snapshots, branches and tags. That is the storage half of version control. IceAge adds the working half: review, checks, jobs, releases and an audit trail. Your tables stay standard Iceberg in your own bucket.</p>
+
+      <table class="mapping">
+        <caption class="visually-hidden">Software practices and what they are in IceAge</caption>
+        <thead>
+          <tr><th scope="col">What software teams use</th><th scope="col">What it is in IceAge</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">git log</th><td>Table history: every snapshot, who wrote it and the code that built it</td></tr>
+          <tr><th scope="row">Branches</th><td>Iceberg branches. Readers of <code>main</code> never see work in progress</td></tr>
+          <tr><th scope="row">Pull requests</th><td>Data pull requests with a code diff, a schema diff and a row diff</td></tr>
+          <tr><th scope="row">CI</th><td>Quality gates and workflows that run when a pull request opens</td></tr>
+          <tr><th scope="row">git revert</th><td>Revert, which restores the rows and the code together</td></tr>
+          <tr><th scope="row">LTS release lines</th><td>Release channels: ship v2 while old dashboards keep reading v1</td></tr>
+          <tr><th scope="row">Infrastructure as code</th><td>The whole deployment, exported to a git branch</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <figure class="strata" aria-labelledby="strata-cap">
+      <ol class="strata__layers">
+        <li class="stratum stratum--tools">
+          <span class="stratum__name">Your tools</span>
+          <span class="stratum__items">BI dashboards, dbt, notebooks, SQL clients</span>
+        </li>
+        <li class="stratum stratum--iceage">
+          <span class="stratum__name"><img src="assets/favicon.svg" alt="" width="22" height="22"> IceAge</span>
+          <ul class="stratum__chips">
+            <li>History and branches</li>
+            <li>Data pull requests</li>
+            <li>Quality gates and CI</li>
+            <li>Job runner and schedules</li>
+            <li>Release channels</li>
+            <li>Deployment in git</li>
+            <li>Access and audit</li>
+          </ul>
+        </li>
+        <li class="stratum stratum--iceberg">
+          <span class="stratum__name">Apache Iceberg tables</span>
+          <span class="stratum__items">Snapshots, branches, tags, Puffin files</span>
+        </li>
+        <li class="stratum stratum--storage">
+          <span class="stratum__name">Object storage</span>
+          <span class="stratum__items">Your bucket. v0.1 is tested on MinIO</span>
+        </li>
+      </ol>
+      <figcaption id="strata-cap">Read it like an ice core: each layer sits on the one below it, and IceAge never moves your data out of Iceberg.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- FEATURES -->
+<div id="features" class="features">
+
+  <section class="feature section" aria-labelledby="f-history">
+    <div class="wrap feature__grid">
+      <div class="feature__text">
+        <h2 id="f-history">Every change, and every branch in flight</h2>
+        <p>IceAge reads a table's Iceberg snapshots and draws them as a commit graph, with branches, tags, signers and the code version at each point. You can see every branch of a table and its pull request status at a glance.</p>
+        <ul class="legend" aria-label="Branches of mart.orders_revenue in the demo">
+          <li><span class="legend__mark legend__mark--main" aria-hidden="true"></span><code>main</code><span>what plain queries read</span></li>
+          <li><span class="legend__mark" aria-hidden="true"></span><code>lts_v1</code><span>the long-term-support line</span></li>
+          <li><span class="legend__mark legend__mark--tag" aria-hidden="true"></span><code>release_v1_0</code><span>an immutable tag</span></li>
+          <li><span class="legend__mark legend__mark--ready" aria-hidden="true"></span><code>feat_v2_enrichment</code><span>a pull request, ready to merge</span></li>
+          <li><span class="legend__mark legend__mark--blocked" aria-hidden="true"></span><code>hotfix_bad_nulls</code><span>a pull request blocked by a gate</span></li>
+        </ul>
+        <p>A branch is an Iceberg ref, so creating one is a metadata write, not a copy of the data. Tags never move, so a release stays queryable exactly as it shipped.</p>
+        <pre class="code" tabindex="0"><code>SELECT * FROM mart.orders_revenue
+VERSION AS OF 'release_v1_0';</code></pre>
+      </div>
+      <figure class="feature__media stack">
+        <div class="stack__frames">
+          <div class="frame__glass"><img src="assets/screens/commits.png" width="2880" height="1800" loading="lazy" decoding="async" alt="The Commits view: a git-style graph of a table's Iceberg snapshots across branches, with authors, code versions and a revert action."></div>
+          <div class="frame__glass stack__front"><img src="assets/screens/branches.png" width="2880" height="1800" loading="lazy" decoding="async" alt="The Branches view for mart.orders_revenue: main, lts_v1, the release_v1_0 tag, a ready pull request branch and a blocked hotfix branch, each with the snapshot it points at."></div>
+        </div>
+        <figcaption>Commits and Branches: the snapshot graph, and every branch in flight with its pull request status.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="feature feature--flip section section--rime" aria-labelledby="f-code">
+    <div class="wrap feature__grid">
+      <div class="feature__text">
+        <h2 id="f-code">Tables that carry their own code</h2>
+        <p>Every snapshot IceAge writes carries the code that built it: a bundle signed with Ed25519, stored in an Iceberg Puffin file next to the snapshot. Revert a table and you get back the rows and the query that produced them. Any snapshot can be rebuilt from what is in the table.</p>
+        <ul class="ticks">
+          <li>The signature and SHA-256 digest are checked before a single byte is unpacked.</li>
+          <li>Signing keys rotate from active, to verify-only for old snapshots, to revoked.</li>
+          <li>The tables stay loadable by stock PyIceberg 0.12.</li>
+        </ul>
+        <pre class="code" tabindex="0"><code>iceage revert mart.orders_revenue --snapshot &lt;id&gt;</code></pre>
+      </div>
+      <div class="feature__media">
+        <figure class="bundle" aria-labelledby="bundle-cap">
+          <div class="bundle__snap">
+            <span class="bundle__label">Iceberg snapshot</span>
+            <span class="bundle__id">8162</span>
+            <span class="bundle__sub">mart.orders_revenue, v2.0.0</span>
+          </div>
+          <div class="bundle__link" aria-hidden="true"></div>
+          <div class="bundle__puffin">
+            <span class="bundle__label">Puffin file</span>
+            <ul class="bundle__files">
+              <li><code>manifest.json</code><span>inputs, gates, schedule</span></li>
+              <li><code>query.sql</code><span>the code that built the rows</span></li>
+              <li><code>signature</code><span>Ed25519 over the SHA-256 digest</span></li>
+            </ul>
+          </div>
+          <figcaption id="bundle-cap">The code bundle travels with the snapshot. Roll back one and you roll back both.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="feature section" id="runs" aria-labelledby="f-jobs">
+    <div class="wrap feature__grid">
+      <div class="feature__text">
+        <h2 id="f-jobs">Code that runs anywhere, safely</h2>
+        <p>A table's code bundle is one of these kinds, and IceAge runs each one in its own way:</p>
+        <dl class="runtimes">
+          <div><dt>SQL</dt><dd>Run by LakeSail.</dd></div>
+          <div><dt>Rust to WebAssembly</dt><dd>Run in a Wasmtime sandbox: capped memory, a fuel limit that stops runaway loops, read-only inputs and no network.</dd></div>
+          <div><dt>Python, Node.js, Bash</dt><dd>Run in Docker containers.</dd></div>
+        </dl>
+        <p class="proof">In the companion <a href="https://github.com/javaids33/lakesail-whitepaper-demo">whitepaper demo</a>, the same transform written in SQL, Rust-WASM, Python, Node.js and Bash ran on five Iceberg branches with 0 row differences (<code>EXCEPT ALL</code>).</p>
+        <h3 class="runs__sub">Where it runs today</h3>
+        <p>One container, as in the Docker Compose quickstart. Its scheduler runs cron builds for tables and materialized-view style tables inside the server, with a leader lease so only one instance schedules. Kubernetes is <a href="#roadmap">on the roadmap</a>.</p>
+      </div>
+      <div class="feature__media">
+        <figure class="frame">
+          <div class="frame__glass"><img src="assets/screens/actions.png" width="2880" height="1800" loading="lazy" decoding="async" alt="Workflows and Actions: workflow runs with their jobs, steps, status and logs."></div>
+          <figcaption>Workflows: runs, steps and logs for each build.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="feature feature--flip section section--rime" aria-labelledby="f-lts">
+    <div class="wrap feature__grid">
+      <div class="feature__text">
+        <h2 id="f-lts">Ship v2 without breaking v1 dashboards</h2>
+        <p>Release channels work like software release lines. <code>v2-current</code> follows <code>main</code>. <code>v1-lts</code> is a view over the same fresh data, limited to the columns v1 promised, so the dashboards that cannot migrate yet keep working and nobody has to edit them.</p>
+        <div class="roster" role="region" aria-label="Who still reads v1-lts" tabindex="0">
+          <table>
+            <caption>Who still reads <code>v1-lts</code> (sunset 2027-06-01)</caption>
+            <thead><tr><th scope="col">Consumer</th><th scope="col">Status</th></tr></thead>
+            <tbody>
+              <tr><td><code>looker:cfo_daily_revenue</code></td><td><span class="pill pill--lts">On LTS</span></td></tr>
+              <tr><td><code>tableau:regional_ops</code></td><td><span class="pill pill--dual">Dual reading</span></td></tr>
+              <tr><td><code>dbt:finance_close_mart</code></td><td><span class="pill pill--ok">Migrated</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <ul class="ticks">
+          <li>Consumers send heartbeats, so the channel knows who would break at sunset.</li>
+          <li><code>retire</code> refuses while anyone is still on LTS, unless you force it.</li>
+          <li>If v2 drops or renames a v1 column, the backport fails and says why, instead of quietly changing the view.</li>
+        </ul>
+      </div>
+      <div class="feature__media">
+        <figure class="frame">
+          <div class="frame__glass"><img src="assets/screens/release-channels.png" width="2880" height="1800" loading="lazy" decoding="async" alt="Release Channels: v2-current and v1-lts for mart.orders_revenue, with migration progress, days to sunset and the list of consumers still reading v1."></div>
+          <figcaption>Release channels: migration progress and the consumer roster.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="feature section" aria-labelledby="f-gitops">
+    <div class="wrap feature__grid">
+      <div class="feature__text">
+        <h2 id="f-gitops">Keep the whole deployment in git</h2>
+        <p><code>iceage gitops export</code> writes catalogs, storage routes, guardrails, workflows, release channels, role bindings and public signing keys to a git branch. Secrets become placeholders in <code>SECRETS_TEMPLATE.env.example</code> and private keys stay on the machine. Import the branch into an empty instance to restore it, with a dry run first.</p>
+        <pre class="code" tabindex="0"><code>deploy/prod
+├── iceage-deployment.yaml
+├── SECRETS_TEMPLATE.env.example
+├── inventory/table-refs.yaml
+├── manifests/site-a/mart.orders_revenue.json
+└── workflows/iceage-data-ci.yaml</code></pre>
+      </div>
+      <div class="feature__media">
+        <figure class="frame">
+          <div class="frame__glass"><img src="assets/screens/gitops.png" width="2880" height="1800" loading="lazy" decoding="async" alt="GitOps: exporting the deployment to a git branch and previewing an import."></div>
+          <figcaption>GitOps: export to a branch, preview the import, then restore.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="feature feature--flip section section--rime" aria-labelledby="f-audit">
+    <div class="wrap feature__grid">
+      <div class="feature__text">
+        <h2 id="f-audit">Know who changed what</h2>
+        <p>Four roles: Viewer, Engineer, Approver and Admin. API tokens carry a role and are stored only as hashes. Every state-changing call is appended to a SHA-256 hash chain, and refused approvals, merges and fast-forwards are recorded with the reason.</p>
+        <pre class="code" tabindex="0"><code>curl -s localhost:18095/api/audit-events/verify
+<span class="c-dim">{"valid":true,"total_events":6,
+ "checked_events":6,"head_hash":"32ee…"}</span></code></pre>
+        <p class="note">Edit or delete a past event and <code>verify</code> names the first one that no longer fits the chain.</p>
+      </div>
+      <div class="feature__media">
+        <figure class="frame">
+          <div class="frame__glass"><img src="assets/screens/access-audit.png" width="2880" height="1800" loading="lazy" decoding="async" alt="Access and audit: role bindings, API tokens and the hash-chained audit log with allowed and denied events."></div>
+          <figcaption>Access and audit: roles, tokens and the verified event chain.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section--plain extras" aria-labelledby="extras-title">
+    <div class="wrap">
+      <h2 id="extras-title">Also in the box</h2>
+      <dl class="extras__list">
+        <div><dt>Asset health</dt><dd>A 0 to 100 score per table for freshness, quality, contract and maintenance.</dd></div>
+        <div><dt>Data integrations</dt><dd>Load from object storage, PostgreSQL, MySQL and HTTP APIs, and trigger downstream jobs.</dd></div>
+        <div><dt>Plugins</dt><dd>Extend IceAge over JSON-RPC, WebAssembly or HTTP. <code>dbt-iceage</code> is the first.</dd></div>
+        <div><dt>Alerts</dt><dd>An alert inbox, plus webhooks signed with HMAC-SHA256.</dd></div>
+        <div><dt>CLI and REST API</dt><dd>Script IceAge from the command line or over HTTP. The CLI prints JSON with <code>--json</code>.</dd></div>
+      </dl>
+    </div>
+  </section>
+</div>
+
+<!-- WALKTHROUGH -->
+<section class="section section--deep walk" id="release" aria-labelledby="release-title">
+  <div class="wrap">
+    <h2 id="release-title">A release, step by step</h2>
+    <p class="walk__intro">One table, <code>mart.orders_revenue</code>, goes from v1 to v2 while a v1 dashboard keeps running. Recorded from a real run of the quickstart demo. Snapshot ids are shortened to their last four digits.</p>
+
+    <div class="walk__body">
+      <div class="walk__tabs" role="tablist" aria-label="Release steps">
+        <button role="tab" id="tab-0" aria-controls="walk-panel" aria-selected="true"><span class="walk__n">0</span> Seed</button>
+        <button role="tab" id="tab-1" aria-controls="walk-panel" aria-selected="false" tabindex="-1"><span class="walk__n">1</span> Review</button>
+        <button role="tab" id="tab-2" aria-controls="walk-panel" aria-selected="false" tabindex="-1"><span class="walk__n">2</span> Merge</button>
+        <button role="tab" id="tab-3" aria-controls="walk-panel" aria-selected="false" tabindex="-1"><span class="walk__n">3</span> Keep v1 working</button>
+        <button role="tab" id="tab-4" aria-controls="walk-panel" aria-selected="false" tabindex="-1"><span class="walk__n">4</span> Save to git</button>
+        <button role="tab" id="tab-5" aria-controls="walk-panel" aria-selected="false" tabindex="-1"><span class="walk__n">5</span> Check the audit</button>
+      </div>
+
+      <div id="walk-panel" class="walk__panel" role="tabpanel" aria-labelledby="tab-0" tabindex="0">
+        <div class="walk__graph" aria-hidden="true">
+          <div class="refgraph">
+            <svg class="refgraph__edges"></svg>
+            <div class="refgraph__layer"></div>
+          </div>
+        </div>
+        <div class="walk__copy">
+          <h3 class="walk__title"></h3>
+          <p class="walk__text"></p>
+        </div>
+        <pre class="code code--dark walk__pre" tabindex="0"><code class="walk__out"></code></pre>
+      </div>
+    </div>
+    <p class="walk__more"><a href="https://github.com/javaids33/iceage/blob/main/docs/BRANCHES_AND_RELEASES.md">Read the full walkthrough with every command</a></p>
+  </div>
+</section>
+
+<!-- QUICKSTART -->
+<section class="section section--plain" id="quickstart" aria-labelledby="qs-title">
+  <div class="wrap quick">
+    <div class="quick__text">
+      <h2 id="qs-title">Run it on your laptop</h2>
+      <p>You need Docker with Compose v2. The quickstart starts MinIO, two Iceberg REST catalogs, LakeSail and IceAge, then seeds one table with <code>main</code>, an LTS branch, a release tag, a pull request that is ready to merge and one that its quality gate blocked.</p>
+      <p>Then open <a href="http://127.0.0.1:18095"><code>http://127.0.0.1:18095</code></a>.</p>
+      <aside class="honest" aria-label="What has been tested">
+        <p><strong>What v0.1 has been tested on.</strong> MinIO, the Iceberg REST catalog and LakeSail. Routes for AWS, Azure and Google Cloud storage are configured but not yet tested against the real clouds, and IceAge runs as a single instance today. Both are on the roadmap.</p>
+      </aside>
+    </div>
+    <div class="quick__code">
+      <div class="codecard">
+        <div class="codecard__bar">
+          <span class="codecard__title">Terminal</span>
+          <button class="copy" type="button" data-copy="#qs-cmd">Copy</button>
+          <span class="copy__status visually-hidden" aria-live="polite"></span>
+        </div>
+<pre class="code code--dark" tabindex="0"><code id="qs-cmd">git clone https://github.com/javaids33/iceage
+cd iceage
+docker compose -f docker-compose.quickstart.yml up -d --build
+docker compose -f docker-compose.quickstart.yml exec iceage \
+  iceage demo seed-multibranch</code></pre>
+      </div>
+      <p class="quick__links"><a href="https://github.com/javaids33/iceage/blob/main/docs/QUICKSTART.md">Quickstart guide</a> <a href="https://github.com/javaids33/iceage/blob/main/docs/ARCHITECTURE.md">Architecture and what is tested</a></p>
+    </div>
+  </div>
+</section>
+
+<!-- UPSTREAM -->
+<section class="section section--rime" id="upstream" aria-labelledby="up-title">
+  <div class="wrap">
+    <h2 id="up-title">Fixes we sent upstream</h2>
+    <p class="section__lede">Carrying code inside an Iceberg table meant making sure engines keep it. These changes came out of that work.</p>
+    <ul class="upstream">
+      <li>
+        <span class="status status--merged">Merged</span>
+        <div>
+          <a href="https://github.com/apache/iceberg-python/pull/4936">apache/iceberg-python #4936</a>
+          <p>PyIceberg opens tables whose statistics list blob types it does not know.</p>
+        </div>
+      </li>
+      <li>
+        <span class="status status--merged">Merged</span>
+        <div>
+          <a href="https://github.com/lakehq/sail/pull/3374">lakehq/sail #3374</a>
+          <p>LakeSail keeps existing Puffin blobs when it computes table statistics. Ships in the release after 0.8.0.</p>
+        </div>
+      </li>
+      <li>
+        <span class="status status--open">In review</span>
+        <div>
+          <a href="https://github.com/apache/iceberg/pull/19609">apache/iceberg #19609</a>
+          <p>Iceberg's Spark statistics action keeps the blobs it did not recompute.</p>
+        </div>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<!-- ROADMAP -->
+<section class="section section--plain" id="roadmap" aria-labelledby="rm-title">
+  <div class="wrap">
+    <h2 id="rm-title">What's next</h2>
+    <p class="section__lede">None of this is finished yet. These are the ideas we want to build next. Tell us which one matters most to you.</p>
+    <ul class="roadmap">
+      <li><h3>Fair A/B experiments</h3><p>Run two versions of a table's code on branches over the same inputs, and compare the results before picking one.</p></li>
+      <li><h3>Semantic versions and release notes</h3><p>Choose the version bump from the schema diff, and write release notes from the merged pull requests.</p></li>
+      <li><h3>Consumer contract tests</h3><p>Each consumer declares the columns and checks it relies on. A pull request that breaks one is blocked.</p></li>
+      <li><h3>Canary rollouts</h3><p>Move a share of readers to the new version first, and widen it as checks pass.</p></li>
+      <li><h3>Data bisect</h3><p>Find the snapshot where a number went wrong, the way <code>git bisect</code> finds a bad commit.</p></li>
+      <li><h3>Staging to production</h3><p>Promote a pull request built in a staging catalog into production.</p></li>
+      <li><h3>Kubernetes and EKS</h3><p>A Helm chart, and each scheduled build as its own Kubernetes Job. Python, Node.js and Bash bundles need a container runtime there, which is part of that work.</p></li>
+      <li><h3>Cloud deployments</h3><p>Tested runs on AWS, Azure and Google Cloud storage, and more than one server sharing a PostgreSQL control plane.</p></li>
+    </ul>
+    <p class="roadmap__cta"><a class="btn btn--primary" href="https://github.com/javaids33/iceage/issues">Suggest a feature</a></p>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap footer__inner">
+    <div class="footer__brand">
+      <img src="assets/iceage-logo.svg" alt="IceAge" width="168" height="38" loading="lazy">
+      <p>Commit history for data engineers. Open source under the Apache License 2.0.</p>
+    </div>
+    <ul class="footer__links">
+      <li><a href="https://github.com/javaids33/iceage">GitHub</a></li>
+      <li><a href="https://github.com/javaids33/iceage/tree/main/docs">Docs</a></li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/LICENSE">License</a></li>
+      <li><a href="https://github.com/javaids33/iceage/issues">Issues</a></li>
+    </ul>
+    <p class="footer__legal">Apache, Apache Iceberg, and the Iceberg logo are trademarks of The Apache Software Foundation. IceAge is not affiliated with or endorsed by the ASF.</p>
+  </div>
+</footer>
+</body>
+</html>

@@ -6,7 +6,8 @@ import { BranchTopologySvg, TopologyLegend } from '../components/BranchTopologyS
 import { buildTopology, roleColor, roleLabel, type RefInfo, type TopologyModel } from '../components/branchModel';
 import { EmptyState, LoadingState } from '../components/StateViews';
 import { useConfirm } from '../components/ConfirmDialog';
-import { codeStatusBadge, formatTimestamp, shortSha } from '../utils/format';
+import { codeStatusBadge, formatTimestamp, plural, shortSha } from '../utils/format';
+import { isTerminalPr, prStatusLabel } from '../utils/prStatus';
 
 interface BranchTopologyTabProps {
   catalogId: string;
@@ -30,9 +31,6 @@ function Snap({ id }: { id: string | null | undefined }) {
   return <code title={id}>{shortSha(id, 12)}</code>;
 }
 
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? '' : 's'}`;
-}
 
 /** Plain-English explanation of a ref's state for data engineers. */
 const RefExplanation: React.FC<{
@@ -87,7 +85,7 @@ const RefExplanation: React.FC<{
               <span key={o.name}>
                 {i > 0 ? ', ' : ''}
                 <code>{o.name}</code> (+{o.ahead}
-                {o.pr ? `, PR #${o.pr.number} ${o.pr.status}` : ''})
+                {o.pr ? `, PR #${o.pr.number} ${prStatusLabel(o.pr.status).toLowerCase()}` : ''})
               </span>
             ))}
             .
@@ -147,7 +145,7 @@ const RefExplanation: React.FC<{
       paragraphs.push(
         <p key="q" style={{ color: 'var(--accent-red)' }}>
           This branch is <strong>quarantined</strong>
-          {r.pr ? ` — PR #${r.pr.number} is ${r.pr.status}` : ''}
+          {r.pr ? ` — PR #${r.pr.number} is ${prStatusLabel(r.pr.status).toLowerCase()}` : ''}
           {violations.length > 0 ? `: ${violations.join('; ')}` : ' because a gate or guardrail failed'}. Its data stays isolated
           on the branch, so main and LTS readers are not affected. Push a fix and re-check, or drop the branch.
         </p>
@@ -158,14 +156,14 @@ const RefExplanation: React.FC<{
           Main has not moved since the fork, so merging is a <strong>fast-forward</strong>: main’s pointer moves from{' '}
           <Snap id={model.mainTip} /> to <Snap id={r.snapshotId} />. No data files are rewritten, and the previous main
           snapshot stays available for time travel and rollback.
-          {r.pr && ` PR #${r.pr.number} is ${r.pr.status}${r.pr.approvals?.length ? ` with ${plural(r.pr.approvals.length, 'approval')}` : ''}.`}
+          {r.pr && ` PR #${r.pr.number} is ${prStatusLabel(r.pr.status).toLowerCase()}${r.pr.approvals?.length ? ` with ${plural(r.pr.approvals.length, 'approval')}` : ''}.`}
         </p>
       );
     } else if (r.behind > 0) {
       paragraphs.push(
         <p key="div">
-          Main has moved {plural(r.behind, 'snapshot')} since this branch forked, so it can no longer be fast-forwarded. Re-run
-          the PR checks to rebuild it on top of the current main.
+          Main has moved {plural(r.behind, 'snapshot')} since this branch forked, so it can no longer be fast-forwarded.
+          {r.pr ? ' Update the PR branch (or re-run its checks) to rebuild it on top of the current main.' : ''}
         </p>
       );
     }
@@ -452,7 +450,7 @@ export const BranchTopologyTab: React.FC<BranchTopologyTabProps> = ({
                                 onOpenPr(r.pr!.id);
                               }}
                             >
-                              #{r.pr.number} {r.pr.status}
+                              #{r.pr.number} {prStatusLabel(r.pr.status)}
                             </button>
                           ) : (
                             <span className="text-muted text-sm">—</span>
@@ -463,7 +461,7 @@ export const BranchTopologyTab: React.FC<BranchTopologyTabProps> = ({
                             <div className="flex-row" style={{ gap: 4 }}>
                               {r.fastForwardable &&
                                 !r.quarantined &&
-                                !(r.pr && !['MERGED', 'CLOSED', 'REJECTED'].includes(r.pr.status)) && (
+                                !(r.pr && !isTerminalPr(r.pr)) && (
                                 <button
                                   type="button"
                                   className="btn btn-sm"

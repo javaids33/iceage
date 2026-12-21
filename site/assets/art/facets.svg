@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 260">
+  <!-- faceted crystal, drawn as a low-contrast overlay -->
+  <g fill="#ffffff">
+    <polygon points="170,10 120,90 180,120" fill-opacity=".14"/>
+    <polygon points="170,10 180,120 250,80" fill-opacity=".08"/>
+    <polygon points="120,90 60,170 180,120" fill-opacity=".06"/>
+    <polygon points="180,120 250,80 320,170" fill-opacity=".05"/>
+    <polygon points="60,170 180,120 200,250" fill-opacity=".04"/>
+    <polygon points="180,120 320,170 200,250" fill-opacity=".09"/>
+  </g>
+  <g fill="none" stroke="#bfeafc" stroke-opacity=".28" stroke-width="1">
+    <polyline points="170,10 120,90 60,170 200,250 320,170 250,80 170,10"/>
+    <polyline points="170,10 180,120 200,250"/>
+    <polyline points="120,90 180,120 250,80"/>
+    <polyline points="60,170 180,120 320,170"/>
+  </g>
+</svg>

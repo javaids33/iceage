@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   GitMerge,
   GitPullRequest,
+  Info,
   Plus,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   X,
   XCircle,
@@ -13,7 +15,15 @@ import {
 import { api } from '../api/client';
 import type { CodeKind, ExecRuntime, PullRequest, TreeNamespace } from '../api/types';
 import { CodeDiffView } from '../components/CodeDiffView';
-import { errorMessage, formatTimestamp, shortSha } from '../utils/format';
+import { errorMessage, formatRelative, formatTimestamp, shortSha } from '../utils/format';
+import {
+  isOpenPr,
+  isOutOfDate,
+  isTerminalPr,
+  prApprovals,
+  prStatusLabel,
+  prStatusTone,
+} from '../utils/prStatus';
 
 interface PullRequestsTabProps {
   catalogId: string;
@@ -23,6 +33,119 @@ interface PullRequestsTabProps {
   notify: (tone: 'ok' | 'error' | 'info' | 'warn', title: string, detail?: string) => void;
   /** Deep-link from Mission Control / Branch Topology. */
   focusPrId?: string | null;
+  /** Deep-link from the URL hash (#/prs/<number>). */
+  focusPrNumber?: number | null;
+}
+
+type PrFilter = 'ALL' | 'OPEN' | 'MERGED' | 'CLOSED';
+const FILTER_LABELS: Record<PrFilter, string> = {
+  ALL: 'All',
+  OPEN: 'Open',
+  MERGED: 'Merged',
+  CLOSED: 'Closed',
+};
+
+const SAMPLE_CAP = 10;
+
+function renderCell(v: unknown): string {
+  if (v === null || v === undefined) return 'NULL';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+function SampleTable({
+  title,
+  rows,
+  tone,
+}: {
+  title: string;
+  rows: Array<Record<string, unknown>>;
+  tone: 'added' | 'removed';
+}) {
+  const shown = rows.slice(0, SAMPLE_CAP);
+  const columns = Array.from(new Set(shown.flatMap((r) => Object.keys(r))));
+  return (
+    <div style={{ minWidth: 0 }}>
+      <div className="text-sm" style={{ fontWeight: 600, marginBottom: 6 }}>
+        {title}{' '}
+        <span className="text-muted">
+          ({rows.length > SAMPLE_CAP ? `first ${SAMPLE_CAP} of ${rows.length} sampled` : `${rows.length} sampled`})
+        </span>
+      </div>
+      {shown.length === 0 ? (
+        <div className="text-muted text-sm">None.</div>
+      ) : (
+        <div style={{ overflowX: 'auto' }}>
+          <table className="data-table" data-testid={`pr-sample-${tone}`}>
+            <thead>
+              <tr>
+                {columns.map((c) => (
+                  <th key={c}>{c}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((r, i) => (
+                <tr key={i}>
+                  {columns.map((c) => {
+                    const v = r[c];
+                    return (
+                      <td
+                        key={c}
+                        className="mono"
+                        style={v === null || v === undefined ? { color: 'var(--accent-red)' } : undefined}
+                      >
+                        {renderCell(v)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Sample of the rows the PR's branch adds and removes compared with the baseline. */
+function SampleRowsPanel({
+  added,
+  removed,
+  branch,
+}: {
+  added: Array<Record<string, unknown>>;
+  removed: Array<Record<string, unknown>>;
+  branch: string;
+}) {
+  return (
+    <div className="panel" data-testid="pr-sample-rows">
+      <div className="panel-header">Sample of rows this PR produces</div>
+      <div className="panel-body">
+        <div className="text-sm text-muted" style={{ marginBottom: 10 }}>
+          These rows were built on the PR&apos;s own Iceberg branch <span className="mono">{branch}</span>.
+          Readers of <span className="mono">main</span> do not see them until the PR is merged.
+        </div>
+        {added.length === 0 && removed.length === 0 ? (
+          <div className="text-muted text-sm">No row differences sampled.</div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <SampleTable title="Rows the branch adds" rows={added} tone="added" />
+            <SampleTable title="Rows the branch removes" rows={removed} tone="removed" />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function StatusPill({ status }: { status: PullRequest['status'] }) {
+  return (
+    <span className={`pill pill-${prStatusTone(status)}`} title={status}>
+      {prStatusLabel(status)}
+    </span>
+  );
 }
 
 export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
@@ -32,8 +155,9 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
   onRefreshPrs,
   notify,
   focusPrId,
+  focusPrNumber,
 }) => {
-  const [filterStatus, setFilterStatus] = useState<'ALL' | 'OPEN' | 'MERGED' | 'CLOSED'>('ALL');
+  const [filterStatus, setFilterStatus] = useState<PrFilter>('ALL');
   const [selectedPrId, setSelectedPrId] = useState<string | null>(focusPrId ?? null);
 
   useEffect(() => {
@@ -42,11 +166,23 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
       setSelectedPrId(focusPrId);
     }
   }, [focusPrId]);
+
+  // #/prs/<number> deep link: resolve the number once the PR list is loaded.
+  const appliedFocusNumber = useRef<number | null>(null);
+  useEffect(() => {
+    if (focusPrNumber == null || appliedFocusNumber.current === focusPrNumber) return;
+    const match = prs.find((p) => p.number === focusPrNumber);
+    if (!match) return;
+    appliedFocusNumber.current = focusPrNumber;
+    setFilterStatus('ALL');
+    setSelectedPrId(match.id);
+  }, [focusPrNumber, prs]);
+
   const [selectedPr, setSelectedPr] = useState<PullRequest | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Create PR / A-B modal
+  // Create PR modal
   const [showNewPr, setShowNewPr] = useState(false);
   const [prTitle, setPrTitle] = useState('');
   const [prDesc, setPrDesc] = useState('');
@@ -61,17 +197,27 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
 
   const filteredPrs = prs.filter((p) => {
     if (filterStatus === 'ALL') return true;
-    if (filterStatus === 'OPEN')
-      return ['OPEN', 'CHECKS_RUNNING', 'READY', 'BLOCKED'].includes(p.status);
+    if (filterStatus === 'OPEN') return isOpenPr(p);
     if (filterStatus === 'MERGED') return p.status === 'MERGED';
     return p.status === 'CLOSED' || p.status === 'REJECTED';
   });
 
   useEffect(() => {
-    if (!selectedPrId && filteredPrs.length > 0) {
-      setSelectedPrId(filteredPrs[0].id);
+    if (filteredPrs.length > 0) {
+      // Functional update so a deep-link selection made in the same render wins.
+      setSelectedPrId((cur) => cur ?? filteredPrs[0].id);
     }
-  }, [filteredPrs, selectedPrId]);
+  }, [filteredPrs]);
+
+  // Keep the URL in step with the selected PR so it can be shared / reloaded.
+  useEffect(() => {
+    const pr = prs.find((p) => p.id === selectedPrId);
+    if (!pr) return;
+    const want = `#/prs/${pr.number}`;
+    if (window.location.hash.startsWith('#/prs') && window.location.hash !== want) {
+      window.history.replaceState(null, '', want);
+    }
+  }, [selectedPrId, prs]);
 
   useEffect(() => {
     if (!selectedPrId) {
@@ -97,21 +243,19 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
     };
   }, [selectedPrId, prs]);
 
-  async function runPrAction(
-    fn: () => Promise<PullRequest>,
-    successTitle: string
-  ) {
+  async function runPrAction(fn: () => Promise<PullRequest>, successTitle: string) {
     if (!selectedPr) return;
     setActionBusy(true);
     try {
       const updated = await fn();
       setSelectedPr(updated);
-      notify('ok', successTitle, `PR #${updated.number} (${updated.status})`);
-      await onRefreshPrs();
+      notify('ok', successTitle, `PR #${updated.number} · ${prStatusLabel(updated.status)}`);
     } catch (err) {
       notify('error', 'PR action failed', errorMessage(err));
     } finally {
       setActionBusy(false);
+      // Refresh the list and header badge whether the action worked or not.
+      await onRefreshPrs();
     }
   }
 
@@ -128,6 +272,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
     setPrSubmitting(true);
     setPrError(null);
     try {
+      // No author field: the server records the authenticated actor as the author.
       const created = await api.createPr({
         title: prTitle.trim(),
         description: prDesc.trim() || undefined,
@@ -145,6 +290,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
       setPrDesc('');
       notify('ok', `Opened PR #${created.number}`, created.title);
       await onRefreshPrs();
+      setFilterStatus('ALL');
       setSelectedPrId(created.id);
     } catch (err) {
       setPrError(errorMessage(err));
@@ -153,30 +299,25 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
     }
   }
 
-  function prStatusPill(status: PullRequest['status']) {
-    switch (status) {
-      case 'READY':
-      case 'MERGED':
-        return <span className="pill pill-green">{status}</span>;
-      case 'BLOCKED':
-      case 'REJECTED':
-        return <span className="pill pill-red">{status}</span>;
-      case 'CHECKS_RUNNING':
-      case 'OPEN':
-        return <span className="pill pill-blue">{status}</span>;
-      default:
-        return <span className="pill pill-muted">{status}</span>;
-    }
-  }
-
   const allFqns = namespaces.flatMap((ns) => ns.assets.map((a) => a.fqn));
+
+  const terminal = selectedPr ? isTerminalPr(selectedPr) : false;
+  const stale = selectedPr ? isOutOfDate(selectedPr) : false;
+  const ds = selectedPr?.diff_summary ?? null;
+  const verdict = ds?.guardrail_verdict ?? null;
+  const weakened = ds?.weakened_checks ?? [];
+  const awaiting = ds?.awaiting_review ?? [];
+  const nonBlocking = new Set([...weakened, ...awaiting]);
+  const blocking = (verdict?.violations ?? []).filter((v) => !nonBlocking.has(v));
+  const comparison = ds?.comparison ?? null;
+  const approvals = selectedPr ? prApprovals(selectedPr) : [];
 
   return (
     <div className="split-explorer">
       {/* PR List */}
       <aside className="panel" data-testid="pr-list">
         <div className="panel-header">
-          <span>Data PRs & A/B</span>
+          <span>Data pull requests</span>
           <div className="flex-row">
             <button
               type="button"
@@ -199,14 +340,14 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                 className={`btn btn-sm ${filterStatus === st ? 'btn-primary' : ''}`}
                 onClick={() => setFilterStatus(st)}
               >
-                {st}
+                {FILTER_LABELS[st]}
               </button>
             ))}
           </div>
 
           {filteredPrs.length === 0 ? (
             <div className="text-muted text-sm" style={{ padding: 12 }}>
-              No Pull Requests match filter.
+              No pull requests match this filter.
             </div>
           ) : (
             filteredPrs.map((pr) => (
@@ -232,7 +373,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                   <span className="mono text-sm" style={{ fontWeight: 700 }}>
                     #{pr.number}
                   </span>
-                  {prStatusPill(pr.status)}
+                  <StatusPill status={pr.status} />
                 </div>
                 <div style={{ fontWeight: 600, fontSize: 13, marginTop: 4 }}>{pr.title}</div>
                 <div className="text-muted text-sm mono" style={{ marginTop: 2 }}>
@@ -249,8 +390,8 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
         {!selectedPr ? (
           <div className="panel">
             <div className="panel-body empty-state">
-              Select a Data Pull Request to inspect code diff, schema shape diff,{' '}
-              <code>EXCEPT ALL</code> row diff, workflow checks, and blast radius.
+              Select a data pull request to inspect its code diff, schema diff,{' '}
+              <code>EXCEPT ALL</code> row diff, workflow checks and blast radius.
             </div>
           </div>
         ) : (
@@ -262,7 +403,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                   <span style={{ fontSize: 15 }}>
                     #{selectedPr.number} {selectedPr.title}
                   </span>
-                  {prStatusPill(selectedPr.status)}
+                  <StatusPill status={selectedPr.status} />
                   {selectedPr.targets.length > 1 && (
                     <span className="pill pill-purple">
                       Multi-table ({selectedPr.targets.length})
@@ -272,67 +413,77 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                 <div className="text-muted text-sm mono" style={{ marginTop: 4, fontWeight: 400 }}>
                   branch: {selectedPr.branch_name} → main · catalog: {selectedPr.catalog_id} ·
                   author: {selectedPr.author}
-                  {selectedPr.expires_at
-                    ? ` · expires: ${formatTimestamp(selectedPr.expires_at)}`
+                  {!terminal && selectedPr.expires_at ? (
+                    <span title={formatTimestamp(selectedPr.expires_at)}>
+                      {' '}
+                      · expires {formatRelative(selectedPr.expires_at)}
+                    </span>
+                  ) : null}
+                  {selectedPr.status === 'MERGED' && selectedPr.merged_at
+                    ? ` · merged ${formatRelative(selectedPr.merged_at)}`
                     : ''}
+                </div>
+                <div className="text-sm" style={{ marginTop: 4, fontWeight: 400 }} data-testid="pr-approvals">
+                  {approvals.length === 0 ? (
+                    <span className="text-muted">No approvals yet</span>
+                  ) : (
+                    approvals.map((a, i) => (
+                      <span key={`${a.approver}-${i}`} className="text-muted">
+                        {i > 0 ? ' · ' : ''}
+                        <CheckCircle2 size={11} style={{ verticalAlign: 'middle', color: 'var(--accent-green)' }} />{' '}
+                        approved by <strong style={{ color: 'var(--text-primary)' }}>{a.approver}</strong>
+                        {a.approved_at ? (
+                          <span title={formatTimestamp(a.approved_at)}> · {formatRelative(a.approved_at)}</span>
+                        ) : null}
+                      </span>
+                    ))
+                  )}
                 </div>
               </div>
 
-              <div className="flex-row">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={actionBusy}
-                  onClick={() =>
-                    void runPrAction(() => api.recheckPr(selectedPr.id), 'Checks Re-Evaluated')
-                  }
-                >
-                  <RefreshCw size={12} /> Recheck
-                </button>
-                {!['MERGED', 'CLOSED', 'REJECTED'].includes(selectedPr.status) && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      data-testid="pr-approve-btn"
-                      disabled={actionBusy}
-                      onClick={() =>
-                        void runPrAction(() => api.approvePr(selectedPr.id), 'PR Approved')
-                      }
-                    >
-                      <CheckCircle2 size={12} /> Approve ({selectedPr.approvals.length})
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      data-testid="pr-merge-btn"
-                      disabled={actionBusy}
-                      onClick={() =>
-                        void runPrAction(
-                          () => api.mergePr(selectedPr.id),
-                          'Fast-Forward Merged to main'
-                        )
-                      }
-                    >
-                      <GitMerge size={12} /> Fast-Forward Merge
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      data-testid="pr-close-btn"
-                      disabled={actionBusy}
-                      onClick={() =>
-                        void runPrAction(
-                          () => api.closePr(selectedPr.id),
-                          'Closed & Dropped Ephemeral Branch'
-                        )
-                      }
-                    >
-                      <XCircle size={12} /> Close & Drop Branch
-                    </button>
-                  </>
-                )}
-              </div>
+              {!terminal && (
+                <div className="flex-row">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={actionBusy}
+                    onClick={() => void runPrAction(() => api.recheckPr(selectedPr.id), 'Checks re-run')}
+                  >
+                    <RefreshCw size={12} /> Recheck
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="pr-approve-btn"
+                    disabled={actionBusy}
+                    onClick={() => void runPrAction(() => api.approvePr(selectedPr.id), 'PR approved')}
+                  >
+                    <CheckCircle2 size={12} /> Approve ({approvals.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    data-testid="pr-merge-btn"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      void runPrAction(() => api.mergePr(selectedPr.id), 'Fast-forward merged to main')
+                    }
+                  >
+                    <GitMerge size={12} /> Fast-forward merge
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    data-testid="pr-close-btn"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      void runPrAction(() => api.closePr(selectedPr.id), 'Closed and dropped branch')
+                    }
+                  >
+                    <XCircle size={12} /> Close &amp; drop branch
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="panel-body stack-md">
@@ -340,22 +491,95 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
 
               {selectedPr.description && <div>{selectedPr.description}</div>}
 
-              {/* Guardrail Verdict */}
-              {selectedPr.diff_summary?.guardrail_verdict && (
-                <div
-                  className={`banner ${
-                    selectedPr.diff_summary.guardrail_verdict.passed ? 'banner-ok' : 'banner-error'
-                  }`}
-                >
+              {stale && (
+                <div className="banner banner-warn" data-testid="pr-out-of-date">
                   <div>
                     <strong>
-                      <ShieldCheck size={14} style={{ verticalAlign: 'middle' }} /> Guardrails:{' '}
-                      {selectedPr.diff_summary.guardrail_verdict.passed ? 'PASSED' : 'BLOCKED'}
+                      <AlertTriangle size={14} style={{ verticalAlign: 'middle' }} /> main has moved since this
+                      branch was built
                     </strong>
-                    {selectedPr.diff_summary.guardrail_verdict.violations.length > 0 && (
+                    <div className="text-sm" style={{ marginTop: 4 }}>
+                      Rebuild the branch on top of the current main so the checks and row diff reflect what a
+                      merge would actually do.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="pr-update-branch-btn"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      void runPrAction(() => api.updatePrBranch(selectedPr.id), 'Branch updated from main')
+                    }
+                  >
+                    <RefreshCw size={12} /> Update branch
+                  </button>
+                </div>
+              )}
+
+              {/* Blocking failures */}
+              {verdict && blocking.length > 0 && (
+                <div className="banner banner-error" data-testid="pr-blocking">
+                  <div>
+                    <strong>
+                      <ShieldAlert size={14} style={{ verticalAlign: 'middle' }} /> Blocking failures
+                    </strong>
+                    <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                      {blocking.map((v, i) => (
+                        <li key={i}>{v}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
+              {/* Weakened checks need an independent approval */}
+              {weakened.length > 0 && (
+                <div className="banner banner-warn" data-testid="pr-weakened-checks">
+                  <div>
+                    <strong>
+                      <AlertTriangle size={14} style={{ verticalAlign: 'middle' }} /> Checks weakened — needs an
+                      independent approval
+                    </strong>
+                    <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                      {weakened.map((v, i) => (
+                        <li key={i} className="mono text-sm">
+                          {v}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
+              {/* Awaiting review: an approval resolves these */}
+              {awaiting.length > 0 && (
+                <div className="banner banner-info" data-testid="pr-awaiting-review">
+                  <div>
+                    <strong>
+                      <Info size={14} style={{ verticalAlign: 'middle' }} /> Awaiting review — an approval resolves
+                      these
+                    </strong>
+                    <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                      {awaiting.map((v, i) => (
+                        <li key={i}>{v}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
+              {verdict && blocking.length === 0 && (
+                <div className="banner banner-ok">
+                  <div>
+                    <strong>
+                      <ShieldCheck size={14} style={{ verticalAlign: 'middle' }} /> Guardrails: no blocking
+                      failures
+                    </strong>
+                    {(verdict.warnings?.length ?? 0) > 0 && (
                       <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
-                        {selectedPr.diff_summary.guardrail_verdict.violations.map((v, i) => (
-                          <li key={i}>{v}</li>
+                        {verdict.warnings!.map((w, i) => (
+                          <li key={i}>{w}</li>
                         ))}
                       </ul>
                     )}
@@ -363,22 +587,45 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                 </div>
               )}
 
+              {/* How the row diff baseline was built */}
+              {comparison?.note && (
+                <div className="text-sm text-muted flex-row" style={{ gap: 6 }} data-testid="pr-comparison-note">
+                  <Info size={13} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>
+                      {comparison.mode === 'control_rebuild'
+                        ? 'Compared against a control rebuild'
+                        : comparison.mode === 'new_table'
+                          ? 'New table'
+                          : 'Compared against main'}
+                      :
+                    </strong>{' '}
+                    {comparison.note}
+                    {comparison.control_snapshot_id ? (
+                      <span className="mono"> (control snapshot {shortSha(comparison.control_snapshot_id, 14)})</span>
+                    ) : null}
+                  </span>
+                </div>
+              )}
+
               {/* Row Diff & Targets */}
               <div className="grid-4">
                 <div className="stat-card">
-                  <div className="stat-label">Base Rows (main)</div>
+                  <div className="stat-label">
+                    {comparison?.mode === 'control_rebuild' ? 'Base rows (control)' : 'Base rows (main)'}
+                  </div>
                   <div className="stat-value mono">
                     {selectedPr.diff_summary?.row_diff?.base_rows ?? '—'}
                   </div>
                 </div>
                 <div className="stat-card">
-                  <div className="stat-label">Branch Rows (head)</div>
+                  <div className="stat-label">Branch rows (head)</div>
                   <div className="stat-value mono">
                     {selectedPr.diff_summary?.row_diff?.head_rows ?? '—'}
                   </div>
                 </div>
                 <div className="stat-card">
-                  <div className="stat-label">EXCEPT ALL Diff Rows</div>
+                  <div className="stat-label">EXCEPT ALL diff rows</div>
                   <div className="stat-value mono">
                     {selectedPr.diff_summary?.row_diff?.except_all_count ?? '—'}
                   </div>
@@ -391,9 +638,16 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                 </div>
               </div>
 
+              {/* Sample of the rows this PR produces */}
+              <SampleRowsPanel
+                added={selectedPr.diff_summary?.row_diff?.sample_added ?? []}
+                removed={selectedPr.diff_summary?.row_diff?.sample_removed ?? []}
+                branch={selectedPr.branch_name}
+              />
+
               {/* Schema Shape Diff */}
               <div className="panel">
-                <div className="panel-header">Schema Shape Diff</div>
+                <div className="panel-header">Schema diff</div>
                 <div className="panel-body">
                   {!selectedPr.diff_summary?.schema_diff?.length ? (
                     <div className="text-muted text-sm">No schema shape changes detected.</div>
@@ -436,7 +690,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
 
               {/* Code Diff */}
               <div className="panel">
-                <div className="panel-header">Code Diff (Puffin / Git)</div>
+                <div className="panel-header">Code diff (Puffin / Git)</div>
                 <div className="panel-body">
                   <CodeDiffView
                     diffText={selectedPr.diff_summary?.code_diff}
@@ -448,7 +702,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
               {/* CI/CD Workflow Check Runs & Blast Radius */}
               <div className="grid-2">
                 <div className="panel">
-                  <div className="panel-header">CI/CD Workflow Check Runs</div>
+                  <div className="panel-header">Workflow check runs</div>
                   <div className="panel-body">
                     {!selectedPr.workflow_runs?.length ? (
                       <div className="text-muted text-sm">No workflow check runs attached yet.</div>
@@ -491,7 +745,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                 </div>
 
                 <div className="panel">
-                  <div className="panel-header">Downstream Blast Radius</div>
+                  <div className="panel-header">Downstream blast radius</div>
                   <div className="panel-body">
                     {!selectedPr.blast_radius ? (
                       <div className="text-muted text-sm">No downstream dependents affected.</div>
@@ -530,7 +784,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
         <div className="modal-backdrop" onClick={() => setShowNewPr(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <span>Open Data Pull Request / A-B Branch</span>
+              <span>Open data pull request</span>
               <button type="button" className="btn btn-sm" onClick={() => setShowNewPr(false)}>
                 <X size={14} />
               </button>
@@ -629,7 +883,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                   Cancel
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={prSubmitting}>
-                  {prSubmitting ? 'Creating PR...' : 'Create Data PR'}
+                  {prSubmitting ? 'Creating PR...' : 'Open pull request'}
                 </button>
               </div>
             </form>

@@ -176,7 +176,7 @@ impl ChannelEngine {
 
     pub fn get_channel_detail(&self, id_or_name: &str) -> Result<ChannelDetailView> {
         let ch = self.db.get_release_channel(id_or_name)?.ok_or_else(|| {
-            IceAgeError::NotFound(format!("release channel {id_or_name:?} not found"))
+            IceAgeError::NotFound(format!("release channel {id_or_name} not found"))
         })?;
         let consumers = self.db.list_channel_consumers(&ch.id)?;
         let backports = self.db.list_channel_backports(Some(&ch.id))?;
@@ -401,7 +401,7 @@ impl ChannelEngine {
             .db
             .get_release_channel(channel_id_or_name)?
             .ok_or_else(|| {
-                IceAgeError::NotFound(format!("release channel {channel_id_or_name:?} not found"))
+                IceAgeError::NotFound(format!("release channel {channel_id_or_name} not found"))
             })?;
         let status = req.migration_status.trim().to_ascii_uppercase();
         if !CONSUMER_STATUSES.contains(&status.as_str()) {
@@ -477,7 +477,7 @@ impl ChannelEngine {
             .db
             .get_release_channel(channel_id_or_name)?
             .ok_or_else(|| {
-                IceAgeError::NotFound(format!("release channel {channel_id_or_name:?} not found"))
+                IceAgeError::NotFound(format!("release channel {channel_id_or_name} not found"))
             })?;
         if ch.channel_tier == "RETIRED" {
             return Err(IceAgeError::Conflict(format!(
@@ -581,11 +581,15 @@ impl ChannelEngine {
         let Ok(channels) = self.db.list_release_channels(Some(catalog_id), None) else {
             return 0;
         };
-        let lower_sql = sql.to_ascii_lowercase();
-        let reader = consumer_name
+        // Only a caller that names itself (X-IceAge-Consumer) is a consumer. Ad-hoc studio
+        // queries are not, and must not hold a channel open or lower its migration progress.
+        let Some(reader) = consumer_name
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("studio:sql_preview");
+            .filter(|s| !s.is_empty() && !s.starts_with("studio:"))
+        else {
+            return 0;
+        };
+        let lower_sql = sql.to_ascii_lowercase();
         let mut recorded = 0usize;
         for ch in channels {
             if ch.channel_tier == "RETIRED" {
@@ -623,7 +627,7 @@ impl ChannelEngine {
             .db
             .get_release_channel(channel_id_or_name)?
             .ok_or_else(|| {
-                IceAgeError::NotFound(format!("release channel {channel_id_or_name:?} not found"))
+                IceAgeError::NotFound(format!("release channel {channel_id_or_name} not found"))
             })?;
         let status = new_status.trim().to_ascii_uppercase();
         if !CONSUMER_STATUSES.contains(&status.as_str()) {
@@ -689,11 +693,11 @@ impl ChannelEngine {
             .db
             .get_release_channel(target_channel_id)?
             .ok_or_else(|| {
-                IceAgeError::NotFound(format!("release channel {target_channel_id:?} not found"))
+                IceAgeError::NotFound(format!("release channel {target_channel_id} not found"))
             })?;
         let source = match source_channel_id {
             Some(sid) => self.db.get_release_channel(sid)?.ok_or_else(|| {
-                IceAgeError::NotFound(format!("source release channel {sid:?} not found"))
+                IceAgeError::NotFound(format!("source release channel {sid} not found"))
             })?,
             None => self
                 .db
@@ -770,24 +774,42 @@ impl ChannelEngine {
                     Ok((src_snap, src_snap))
                 }
                 "iceberg_branch" => {
+                    // Never move the LTS ref onto a snapshot with columns outside the LTS
+                    // contract: write a new snapshot on the LTS branch holding the source rows
+                    // projected to the contract columns.
                     let ref_name = target.iceberg_ref.as_deref().unwrap_or("lts_v1");
-                    let target_snap = if let Some(sid) = src_snap {
-                        if let Ok(committed) =
-                            rest.create_branch(&target.target_fqn, ref_name, Some(sid)).await
-                        {
-                            committed
-                                .metadata
-                                .refs
-                                .get(ref_name)
-                                .map(|r| r.snapshot_id)
-                                .or(Some(sid))
-                        } else {
-                            Some(sid)
-                        }
-                    } else {
-                        target.last_published_snapshot_id
+                    let Some(sid) = src_snap else {
+                        return Ok((None, target.last_published_snapshot_id));
                     };
-                    Ok((src_snap, target_snap))
+                    let src = src_loaded.as_ref().map_err(|e| {
+                        IceAgeError::Iceberg(format!(
+                            "cannot load source {} for backport: {e}",
+                            source.target_fqn
+                        ))
+                    })?;
+                    let tgt_loaded = rest.load_table_fqn(&target.target_fqn).await?;
+                    let cols = lts_contract_columns(&tgt_loaded.metadata, &target).ok_or_else(|| {
+                        IceAgeError::InvalidInput(format!(
+                            "cannot determine the LTS column contract for {}: ref {ref_name:?} has no snapshot schema",
+                            target.target_fqn
+                        ))
+                    })?;
+                    let batches =
+                        scan_table(router, &src.metadata, Some(&sid.to_string()), None).await?;
+                    let projected = project_columns(&batches, &cols, &source.target_fqn)?;
+                    let bridge = iceage_exec::sail::CatalogBridge {
+                        catalog_id: &target.catalog_id,
+                        rest,
+                        router,
+                        sail,
+                    };
+                    let mut props = BTreeMap::new();
+                    props.insert("iceage.backport-source-snapshot".to_string(), sid.to_string());
+                    props.insert("iceage.channel".to_string(), target.channel_name.clone());
+                    let new_snap = bridge
+                        .write_arrow_to_branch(&target.target_fqn, Some(ref_name), &projected, props)
+                        .await?;
+                    Ok((src_snap, Some(new_snap)))
                 }
                 "dual_table" => {
                     if let Ok(ref loaded) = src_loaded {
@@ -847,7 +869,7 @@ impl ChannelEngine {
             .db
             .get_release_channel(channel_id_or_name)?
             .ok_or_else(|| {
-                IceAgeError::NotFound(format!("release channel {channel_id_or_name:?} not found"))
+                IceAgeError::NotFound(format!("release channel {channel_id_or_name} not found"))
             })?;
         let target_tier = match new_tier {
             Some(t) => {
@@ -903,7 +925,7 @@ impl ChannelEngine {
             .db
             .get_release_channel(channel_id_or_name)?
             .ok_or_else(|| {
-                IceAgeError::NotFound(format!("release channel {channel_id_or_name:?} not found"))
+                IceAgeError::NotFound(format!("release channel {channel_id_or_name} not found"))
             })?;
         let consumers = self.db.list_channel_consumers(&ch.id)?;
         let active_lts: Vec<&ReleaseChannelConsumerRecord> = consumers
@@ -958,6 +980,34 @@ impl ChannelEngine {
 
         self.build_channel_view(ch)
     }
+}
+
+/// Keep only `cols` (in that order). Fails if a contract column is missing from the source.
+fn project_columns(
+    batches: &[arrow::record_batch::RecordBatch],
+    cols: &[String],
+    source: &str,
+) -> Result<Vec<arrow::record_batch::RecordBatch>> {
+    let mut out = Vec::with_capacity(batches.len());
+    for b in batches {
+        let mut fields = Vec::with_capacity(cols.len());
+        let mut arrays = Vec::with_capacity(cols.len());
+        for c in cols {
+            let idx = b.schema().index_of(c).map_err(|_| {
+                IceAgeError::InvalidInput(format!(
+                    "LTS contract column {c:?} no longer exists in {source}; backport refused"
+                ))
+            })?;
+            fields.push(b.schema().field(idx).clone());
+            arrays.push(b.column(idx).clone());
+        }
+        let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(fields));
+        out.push(
+            arrow::record_batch::RecordBatch::try_new(schema, arrays)
+                .map_err(|e| IceAgeError::Execution(format!("projecting LTS columns: {e}")))?,
+        );
+    }
+    Ok(out)
 }
 
 /// The columns an LTS channel promised its consumers: the schema of the snapshot its pinned
@@ -1262,5 +1312,204 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(retired.channel.channel_tier, "RETIRED");
+    }
+
+    fn revenue_batch(days: &[&str], with_avg: bool) -> RecordBatch {
+        let mut fields = vec![
+            Field::new("day", DataType::Utf8, false),
+            Field::new("orders", DataType::Int64, false),
+            Field::new("revenue", DataType::Float64, false),
+        ];
+        let n = days.len();
+        let mut cols: Vec<arrow::array::ArrayRef> = vec![
+            Arc::new(StringArray::from(days.to_vec())),
+            Arc::new(Int64Array::from(vec![10; n])),
+            Arc::new(Float64Array::from(vec![100.0; n])),
+        ];
+        if with_avg {
+            fields.push(Field::new("avg_order_value", DataType::Float64, true));
+            cols.push(Arc::new(Float64Array::from(vec![10.0; n])));
+        }
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), cols).unwrap()
+    }
+
+    /// Backporting onto an `iceberg_branch` LTS channel must keep the LTS ref on the v1 column
+    /// contract: it writes a new snapshot with the source rows projected to the v1 columns,
+    /// instead of moving the ref onto the v2 snapshot.
+    #[tokio::test]
+    async fn iceberg_branch_backport_keeps_lts_ref_on_v1_columns() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let engine = ChannelEngine::new(db.clone());
+        let (rest_url, _st) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+        let fqn = "mart.rev";
+
+        let v1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            fqn,
+            Some("main"),
+            &[revenue_batch(&["d1"], false)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let channel = |name: &str, tier: &str, r: &str| CreateChannelRequest {
+            catalog_id: "site-b".into(),
+            logical_asset: fqn.into(),
+            channel_name: name.into(),
+            channel_tier: tier.into(),
+            backing_mode: "iceberg_branch".into(),
+            target_fqn: fqn.into(),
+            source_table: Some(fqn.into()),
+            iceberg_ref: Some(r.into()),
+            schema_version: "1.0.0".into(),
+            pinned_bundle_sha256: None,
+            migration_id: None,
+            auto_backport: false,
+            sunset_at: None,
+            sunset_policy: "WARN_ONLY".into(),
+            compat_columns: vec![],
+            create_compat_view: false,
+        };
+        let lts = engine
+            .create_channel(&rest, None, channel("v1-lts", "LTS", "lts_v1"))
+            .await
+            .unwrap();
+        assert_eq!(lts.channel.last_published_snapshot_id, Some(v1));
+
+        // main moves to v2: one more day and a new column.
+        let v2 = write_arrow_snapshot(
+            &rest,
+            &router,
+            fqn,
+            Some("main"),
+            &[revenue_batch(&["d1", "d2"], true)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let current = engine
+            .create_channel(&rest, None, channel("v2", "CURRENT", "main"))
+            .await
+            .unwrap();
+
+        let bp = engine
+            .backport_to_lts(
+                &rest,
+                &router,
+                None,
+                &lts.channel.id,
+                Some(&current.channel.id),
+                "manual",
+            )
+            .await
+            .unwrap();
+        assert_eq!(bp.status, "SUCCEEDED");
+        assert_eq!(bp.source_snapshot_id, Some(v2));
+
+        let t = rest.load_table_fqn(fqn).await.unwrap().metadata;
+        let lts_snap = t.refs["lts_v1"].snapshot_id;
+        assert_ne!(
+            lts_snap, v2,
+            "the LTS ref must not move onto the v2 snapshot"
+        );
+        assert_eq!(bp.target_snapshot_id, Some(lts_snap));
+        let cols: Vec<String> = t
+            .snapshot_schema(lts_snap)
+            .unwrap()
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        assert_eq!(cols, vec!["day", "orders", "revenue"]);
+        let snap = t.snapshot_by_id(lts_snap).unwrap();
+        assert_eq!(
+            snap.summary
+                .additional_properties
+                .get("iceage.backport-source-snapshot"),
+            Some(&v2.to_string())
+        );
+        let rows: usize = scan_table(&router, &t, Some(&lts_snap.to_string()), None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 2, "LTS gets the fresh rows");
+        // main and the table's current schema are still v2.
+        assert_eq!(t.current_snapshot().unwrap().snapshot_id, v2);
+        assert_eq!(t.current_schema().unwrap().fields.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn ad_hoc_sql_reads_do_not_register_lts_consumers() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let engine = ChannelEngine::new(db.clone());
+        let (rest_url, _st) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.rev",
+            Some("main"),
+            &[revenue_batch(&["d1"], false)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let lts = engine
+            .create_channel(
+                &rest,
+                None,
+                CreateChannelRequest {
+                    catalog_id: "site-b".into(),
+                    logical_asset: "mart.rev".into(),
+                    channel_name: "v1-lts".into(),
+                    channel_tier: "LTS".into(),
+                    backing_mode: "iceberg_branch".into(),
+                    target_fqn: "mart.rev".into(),
+                    source_table: None,
+                    iceberg_ref: Some("lts_v1".into()),
+                    schema_version: "1.0.0".into(),
+                    pinned_bundle_sha256: None,
+                    migration_id: None,
+                    auto_backport: false,
+                    sunset_at: None,
+                    sunset_policy: "WARN_ONLY".into(),
+                    compat_columns: vec![],
+                    create_compat_view: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sql = "SELECT * FROM mart.rev";
+        assert_eq!(
+            engine.record_passive_sql_read("site-b", sql, None, "sail", 1),
+            0
+        );
+        assert_eq!(
+            engine.record_passive_sql_read("site-b", sql, Some("studio:sql-preview"), "sail", 1),
+            0
+        );
+        let detail = engine.get_channel_detail(&lts.channel.id).unwrap();
+        assert_eq!(
+            detail.channel.consumers_total, 0,
+            "ad-hoc reads are not consumers"
+        );
+
+        assert_eq!(
+            engine.record_passive_sql_read("site-b", sql, Some("looker:cfo_daily"), "sail", 1),
+            1
+        );
+        let detail = engine.get_channel_detail(&lts.channel.id).unwrap();
+        assert_eq!(
+            detail.channel.consumers_total, 1,
+            "a named reader is recorded"
+        );
     }
 }

@@ -34,9 +34,11 @@ import type {
   WorkflowRun,
 } from '../api/types';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
-import { formatRelative, HEALTH_HEALTHY_MIN, HEALTH_WARNING_MIN, shortSha } from '../utils/format';
+import { formatRelative, HEALTH_HEALTHY_MIN, HEALTH_WARNING_MIN, plural } from '../utils/format';
 import type { NavTarget } from '../components/Header';
 import { buildHumanQueue, type QueueKind, type QueueSeverity } from '../utils/humanQueue';
+import { isChecksFailing, isOpenPr, prStatusLabel } from '../utils/prStatus';
+import { auditResource } from '../utils/audit';
 
 interface MissionControlTabProps {
   catalogId: string;
@@ -139,10 +141,10 @@ export const MissionControlTab: React.FC<MissionControlTabProps> = ({
   const multiRefTables = tables.filter((t) => (t.branches?.length ?? 0) > 1);
 
   const catPrs = prs.filter((p) => !p.catalog_id || p.catalog_id === catalogId);
-  const openPrs = catPrs.filter((p) => ['OPEN', 'CHECKS_RUNNING', 'READY', 'BLOCKED'].includes(p.status));
+  const openPrs = catPrs.filter(isOpenPr);
   const readyPrs = openPrs.filter((p) => p.status === 'READY');
-  const blockedPrs = openPrs.filter((p) => p.status === 'BLOCKED');
-  const runningPrs = openPrs.filter((p) => p.status === 'CHECKS_RUNNING' || p.status === 'OPEN');
+  const blockedPrs = openPrs.filter(isChecksFailing);
+  const runningPrs = openPrs.filter((p) => !isChecksFailing(p) && p.status !== 'READY');
 
   const liveChannels = channels.filter((c) => c.channel_tier !== 'RETIRED');
   const ltsReaders = liveChannels
@@ -269,7 +271,7 @@ export const MissionControlTab: React.FC<MissionControlTabProps> = ({
           </div>
           <div className="text-sm" style={{ marginTop: 4 }}>
             refs: {seedResult.branches.map((b) => <code key={b} className="inline-code" style={{ marginRight: 4 }}>{b}</code>)} · channels:{' '}
-            {seedResult.channels.join(', ')} · PRs: {seedResult.prs.map((p) => `#${p.number} ${p.status}`).join(', ')}
+            {seedResult.channels.join(', ')} · PRs: {seedResult.prs.map((p) => `#${p.number} ${prStatusLabel(p.status)}`).join(', ')}
           </div>
           <div className="flex-row" style={{ marginTop: 8 }}>
             <button
@@ -306,7 +308,7 @@ export const MissionControlTab: React.FC<MissionControlTabProps> = ({
           label="Open PRs"
           icon={<GitPullRequest size={12} />}
           value={openPrs.length}
-          sub={`${readyPrs.length} ready · ${blockedPrs.length} blocked · ${runningPrs.length} running`}
+          sub={`${readyPrs.length} ready · ${blockedPrs.length} checks failing · ${runningPrs.length} in review`}
           tone={blockedPrs.length ? 'red' : readyPrs.length ? 'yellow' : undefined}
           onClick={() => onNavigate({ tab: 'prs' })}
           testId="kpi-prs"
@@ -374,7 +376,7 @@ export const MissionControlTab: React.FC<MissionControlTabProps> = ({
           label="Failed runs 24h"
           icon={<PlayCircle size={12} />}
           value={failedRuns.length}
-          sub={`${workflowRuns.length} runs recorded`}
+          sub={`${plural(workflowRuns.length, 'run')} recorded`}
           tone={failedRuns.length ? 'yellow' : undefined}
           onClick={() => onNavigate({ tab: 'actions' })}
           testId="kpi-runs"
@@ -396,7 +398,7 @@ export const MissionControlTab: React.FC<MissionControlTabProps> = ({
           {queue.length === 0 ? (
             <EmptyState
               title="Nothing needs you right now."
-              detail="No blocked or pending PRs, overdue sunsets, open alerts or failed runs."
+              detail="No PRs with failing checks or awaiting review, overdue sunsets, open alerts or failed runs."
             />
           ) : (
             <div className="queue-list">
@@ -521,8 +523,7 @@ export const MissionControlTab: React.FC<MissionControlTabProps> = ({
                         {ev.action}
                       </div>
                       <div className="queue-detail">
-                        {ev.actor} · {ev.resource_type}
-                        {ev.resource_id ? ` ${shortSha(ev.resource_id, 30)}` : ''}
+                        {ev.actor} · {auditResource(ev).primary}
                       </div>
                     </span>
                     <span className="text-muted text-sm">{formatRelative(ev.ts)}</span>

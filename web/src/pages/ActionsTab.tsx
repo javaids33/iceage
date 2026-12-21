@@ -24,6 +24,7 @@ import type {
   WorkflowRun,
 } from '../api/types';
 import { errorMessage, formatTimestamp, shortSha } from '../utils/format';
+import { isOpenPr, prStatusLabel, prStatusTone } from '../utils/prStatus';
 
 interface ActionsTabProps {
   catalogId: string;
@@ -76,13 +77,13 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
   const [creating, setCreating] = useState(false);
   const [createErr, setCreateErr] = useState<string | null>(null);
 
-  // Data-engineer Planned Release / A-B Candidate Push modal state
+  // Data-engineer planned release candidate push modal state
   const allTables = namespaces.flatMap((n) => n.assets.map((a) => a.fqn));
   const [showPush, setShowPush] = useState(false);
   const [pushTarget, setPushTarget] = useState(allTables[0] ?? 'story.anomalies');
-  const [pushVersion, setPushVersion] = useState('2.1.0-ab');
-  const [pushBranch, setPushBranch] = useState('ab_candidate_a');
-  const [pushTitle, setPushTitle] = useState('Planned release: A/B candidate');
+  const [pushVersion, setPushVersion] = useState('2.1.0-rc1');
+  const [pushBranch, setPushBranch] = useState('candidate_a');
+  const [pushTitle, setPushTitle] = useState('Planned release candidate');
   const [pushSchedule, setPushSchedule] = useState('cron(0 6 * * ? *)');
   const [pushKind, setPushKind] = useState<CodeKind>('sql');
   const [pushRuntime, setPushRuntime] = useState<ExecRuntime>('python');
@@ -105,9 +106,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
     }
   }, [keys, pushKeyId]);
 
-  const activeReleases = prs.filter((p) =>
-    ['OPEN', 'CHECKS_RUNNING', 'READY', 'BLOCKED'].includes(p.status)
-  );
+  const activeReleases = prs.filter(isOpenPr);
   const recentMerged = prs.filter((p) => p.status === 'MERGED').slice(0, 4);
 
   async function handlePushRelease(e: React.FormEvent) {
@@ -140,7 +139,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
         branch_name: pushBranch.trim() || undefined,
         open_pr: true,
         pr_title: pushTitle.trim() || `Planned release ${pushVersion.trim()}`,
-        pr_description: `Pushed from CI/CD Release Pipeline (${pushSchedule.trim() || 'manual'}). Ready for A/B validation before promoting to main.`,
+        pr_description: `Pushed from CI/CD Release Pipeline (${pushSchedule.trim() || 'manual'}). Compare against main and review before promoting.`,
       });
       notify(
         'ok',
@@ -172,7 +171,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
         await api.mergePr(pr.id);
         notify('ok', `Promoted PR #${pr.number} -> main`, `${pr.branch_name} fast-forwarded`);
       } else {
-        await api.closePr(pr.id, 'Dropped A/B candidate from CI/CD pipeline', true);
+        await api.closePr(pr.id, 'Dropped release candidate from CI/CD pipeline', true);
         notify('warn', `Dropped candidate PR #${pr.number}`, `${pr.branch_name} removed`);
       }
       await onRefresh();
@@ -258,16 +257,16 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
 
   return (
     <div className="stack-md">
-      {/* Planned Releases & Live A/B CI/CD Pipeline */}
+      {/* Planned releases & candidate pipeline */}
       <div className="panel" data-testid="release-pipeline-panel">
         <div className="panel-header">
           <span className="flex-row">
             <Rocket size={14} />
-            <strong>Planned Releases &amp; A/B Testing Pipeline ({activeReleases.length} active)</strong>
+            <strong>Planned releases &amp; candidate pipeline ({activeReleases.length} active)</strong>
           </span>
           <div className="flex-row">
             <button type="button" className="btn btn-sm" onClick={onOpenPrs}>
-              <GitBranch size={12} /> Open PRs ({prs.length})
+              <GitBranch size={12} /> View all PRs ({prs.length})
             </button>
             <button
               type="button"
@@ -275,7 +274,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
               data-testid="push-planned-release-btn"
               onClick={() => setShowPush(true)}
             >
-              <Rocket size={12} /> Push Planned Release / A-B Candidate
+              <Rocket size={12} /> Push release candidate
             </button>
           </div>
         </div>
@@ -293,7 +292,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
               ['2. Sign & Verify', 'Ed25519 + Puffin .stats'],
               ['3. Branch Build', 'Isolated Iceberg WAP branch'],
               ['4. Gates & Hooks', 'Quality + Schema guardrails'],
-              ['5. A/B Compare', 'EXCEPT ALL diff vs main'],
+              ['5. Compare', 'EXCEPT ALL row diff vs main'],
               ['6. Promote / Revert', 'Fast-forward or 1-commit undo'],
             ].map(([stage, desc]) => (
               <div
@@ -315,11 +314,11 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
             ))}
           </div>
 
-          {/* Active A/B Candidates & Planned Releases Table */}
+          {/* Active candidates & planned releases table */}
           {activeReleases.length === 0 ? (
             <div className="empty-state">
-              No active planned releases or A/B candidate branches right now. Click{' '}
-              <strong>Push Planned Release / A-B Candidate</strong> to commit a change onto an
+              No active planned releases or candidate branches right now. Click{' '}
+              <strong>Push release candidate</strong> to commit a change onto an
               Iceberg branch, run guardrails, compare against <code>main</code>, and promote when
               ready.
             </div>
@@ -331,7 +330,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                     <th>Release / PR</th>
                     <th>Target Table(s)</th>
                     <th>Iceberg Branch</th>
-                    <th>A/B Row Diff</th>
+                    <th>Row diff vs main</th>
                     <th>Schema</th>
                     <th>Guardrails</th>
                     <th>Status</th>
@@ -396,15 +395,9 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                         </td>
                         <td>
                           <span
-                            className={`pill ${
-                              pr.status === 'READY'
-                                ? 'pill-green'
-                                : pr.status === 'BLOCKED'
-                                  ? 'pill-red'
-                                  : 'pill-blue'
-                            }`}
+                            className={`pill pill-${prStatusTone(pr.status)}`}
                           >
-                            {pr.status}
+                            {prStatusLabel(pr.status)}
                           </span>
                         </td>
                         <td>
@@ -672,12 +665,12 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
         </div>
       </div>
 
-      {/* Push Planned Release / A-B Candidate Modal */}
+      {/* Push release candidate modal */}
       {showPush && (
         <div className="modal-backdrop" onClick={() => setShowPush(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <span>Push Planned Release / A-B Candidate to IceAge</span>
+              <span>Push release candidate to IceAge</span>
               <button type="button" className="btn btn-sm" onClick={() => setShowPush(false)}>
                 <X size={14} />
               </button>
@@ -701,7 +694,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                     </datalist>
                   </div>
                   <div>
-                    <label className="form-label">Iceberg Branch (A/B Candidate)</label>
+                    <label className="form-label">Iceberg branch (candidate)</label>
                     <input
                       className="input mono"
                       value={pushBranch}

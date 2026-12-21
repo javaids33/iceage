@@ -4,7 +4,7 @@ import { api, describeApiError } from '../api/client';
 import type { GitOpsBundle, GitOpsExportResult, GitOpsImportInput, GitOpsPlan, GitRepo } from '../api/types';
 import { useConfirm } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
-import { formatTimestamp, shortSha } from '../utils/format';
+import { formatTimestamp, shortSha, plural } from '../utils/format';
 
 interface GitOpsPanelProps {
   gitRepos: GitRepo[];
@@ -232,7 +232,7 @@ export const GitOpsPanel: React.FC<GitOpsPanelProps> = ({ gitRepos, onRefreshAll
             </div>
             <div className="grid-2" style={{ gridTemplateColumns: 'minmax(0, 280px) minmax(0, 1fr)' }}>
               <div className="stack-sm" style={{ maxHeight: 340, overflowY: 'auto', overflowX: 'hidden' }}>
-                <div className="form-label">{Object.keys(bundle.files).length} files</div>
+                <div className="form-label">{plural(Object.keys(bundle.files).length, 'file')}</div>
                 {Object.keys(bundle.files).map((f) => (
                   <button
                     key={f}

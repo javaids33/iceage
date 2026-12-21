@@ -46,7 +46,7 @@ pub enum IceAgeError {
     #[error("Sandbox unavailable: {0}")]
     SandboxUnavailable(String),
 
-    #[error("Guardrail blocked operation: {0:?}")]
+    #[error("Blocked by guardrails: {}", .0.join("; "))]
     GuardrailBlocked(Vec<String>),
 
     #[error("Lifecycle hook '{hook}' failed: {message}")]

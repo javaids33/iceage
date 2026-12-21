@@ -60,6 +60,7 @@ import type {
   WorkflowDef,
   WorkflowRun,
 } from './types';
+import { humanizeError } from '../utils/format';
 
 export class ApiError extends Error {
   status: number;
@@ -143,8 +144,25 @@ export function describeApiError(err: unknown): string {
     if (err.status === 0) return err.message;
     return err.message;
   }
-  if (err instanceof Error) return err.message;
-  return typeof err === 'string' ? err : 'Unexpected error';
+  if (err instanceof Error) return humanizeError(err.message);
+  return typeof err === 'string' ? humanizeError(err) : 'Unexpected error';
+}
+
+/** Window event fired after any successful state-changing API call. */
+export const MUTATION_EVENT = 'iceage:mutated';
+
+// POST endpoints that only read or preview; they do not change server state.
+const READ_ONLY_POST = /\/(sql|reproduce|plan|bundle|test|verify)$/;
+
+function announceMutation(path: string, method: string): void {
+  if (method === 'GET' || method === 'HEAD') return;
+  const bare = path.split('?')[0];
+  if (READ_ONLY_POST.test(bare)) return;
+  try {
+    window.dispatchEvent(new CustomEvent(MUTATION_EVENT, { detail: { path: bare, method } }));
+  } catch {
+    /* non-browser environment */
+  }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -181,9 +199,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       (typeof parsed === 'string' && parsed) ||
       `HTTP ${res.status} ${res.statusText}`;
     const code = (obj?.code as string) || undefined;
-    throw new ApiError(message, res.status, code, parsed);
+    throw new ApiError(humanizeError(message), res.status, code, parsed);
   }
 
+  announceMutation(path, (init?.method ?? 'GET').toUpperCase());
   return parsed as T;
 }
 
@@ -273,7 +292,7 @@ export const api = {
   retireMigration: (id: string) =>
     request<MigrationRecord>(`/api/migrations/${enc(id)}/retire`, { method: 'POST', body: '{}' }),
 
-  // Pull Requests & A/B
+  // Pull Requests
   listPrs: async (): Promise<PullRequest[]> =>
     unwrapArray<PullRequest>(await request('/api/prs'), 'prs'),
   createPr: (input: CreatePrInput) =>
@@ -295,6 +314,9 @@ export const api = {
     }),
   recheckPr: (id: string) =>
     request<PullRequest>(`/api/prs/${enc(id)}/recheck`, { method: 'POST', body: '{}' }),
+  /** Rebuild the PR branch on top of current main (used when the PR is out of date). */
+  updatePrBranch: (id: string) =>
+    request<PullRequest>(`/api/prs/${enc(id)}/update-branch`, { method: 'POST' }),
 
   // Workflows / Actions
   listWorkflows: async (): Promise<WorkflowDef[]> =>

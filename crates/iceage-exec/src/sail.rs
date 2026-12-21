@@ -758,6 +758,15 @@ pub fn spark_connect_uri_to_http(uri: &str) -> Result<String> {
 
 /// Validate `ns.table` or `ns.table.branch_<name>` Spark Connect Iceberg table reference.
 pub fn validate_table_or_branch_ref(ref_str: &str) -> Result<&str> {
+    if let Some((base, snap)) = ref_str.split_once(" VERSION AS OF ") {
+        validate_identifier(base, true)?;
+        if snap.is_empty() || !snap.chars().all(|c| c.is_ascii_digit()) {
+            return Err(IceAgeError::InvalidInput(format!(
+                "invalid snapshot reference {ref_str:?}"
+            )));
+        }
+        return Ok(ref_str);
+    }
     if let Some((base, branch_part)) = ref_str.rsplit_once(".branch_") {
         validate_identifier(base, true)?;
         validate_identifier(branch_part, false)?;
@@ -1153,7 +1162,8 @@ impl<'a> CatalogBridge<'a> {
                     )));
                 }
             }
-            sail.fast_forward_branch(fqn, branch).await
+            sail.fast_forward_branch(fqn, branch).await?;
+            self.rest.sync_current_schema_to_main(fqn).await
         } else {
             self.rest
                 .fast_forward_branch(fqn, branch, expected_main_snapshot)
@@ -1173,7 +1183,8 @@ impl<'a> CatalogBridge<'a> {
 
     pub async fn rollback_to_snapshot(&self, fqn: &str, snapshot_id: i64) -> Result<()> {
         if let Some(sail) = self.sail {
-            sail.rollback_to_snapshot(fqn, snapshot_id).await
+            sail.rollback_to_snapshot(fqn, snapshot_id).await?;
+            self.rest.sync_current_schema_to_main(fqn).await
         } else {
             self.rest.rollback_to_snapshot(fqn, snapshot_id).await?;
             Ok(())
@@ -1210,6 +1221,9 @@ impl<'a> CatalogBridge<'a> {
             }
             sail.write_arrow_to_branch(fqn, branch, &aligned, snapshot_props, false)
                 .await?;
+            if branch.is_some_and(|b| b != "main") {
+                self.rest.sync_current_schema_to_main(fqn).await?;
+            }
             let refreshed = self.rest.load_table_fqn(fqn).await?;
             let snap_id = if let Some(b) = branch {
                 refreshed
@@ -1251,8 +1265,16 @@ impl<'a> CatalogBridge<'a> {
         gates: &[serde_json::Value],
     ) -> Result<Vec<String>> {
         if let Some(sail) = self.sail {
+            // Read a branch by snapshot id: Iceberg reads a branch name through the table's
+            // current schema (main's), which would hide columns the branch added.
             let target_ref = match branch {
-                Some(b) => format!("{fqn}.branch_{b}"),
+                Some(b) => {
+                    let loaded = self.rest.load_table_fqn(fqn).await?;
+                    match loaded.metadata.refs.get(b) {
+                        Some(r) => format!("{fqn} VERSION AS OF {}", r.snapshot_id),
+                        None => format!("{fqn}.branch_{b}"),
+                    }
+                }
                 None => fqn.to_string(),
             };
             sail.check_gates(&target_ref, gates).await
@@ -1269,18 +1291,40 @@ impl<'a> CatalogBridge<'a> {
         validate_identifier(fqn, true)?;
         validate_identifier(branch, false)?;
         let loaded = self.rest.load_table_fqn(fqn).await?;
-        let has_main = loaded.metadata.refs.contains_key("main")
-            || loaded.metadata.current_snapshot().is_some();
+        let left = loaded
+            .metadata
+            .refs
+            .get(branch)
+            .map(|r| r.snapshot_id)
+            .ok_or_else(|| IceAgeError::NotFound(format!("branch {branch:?} on {fqn}")))?;
+        let right = loaded.metadata.current_snapshot().map(|s| s.snapshot_id);
+        self.diff_snapshots(fqn, left, right, limit).await
+    }
+
+    /// Multiset (`EXCEPT ALL`) row diff between two snapshots of one table. `left` rows missing
+    /// from `right` are "added", the reverse "removed". Each side is read by snapshot id with the
+    /// schema it was written with; columns only one side has are compared against NULL.
+    pub async fn diff_snapshots(
+        &self,
+        fqn: &str,
+        left: i64,
+        right: Option<i64>,
+        limit: usize,
+    ) -> Result<DiffPreview> {
+        validate_identifier(fqn, true)?;
+        let loaded = self.rest.load_table_fqn(fqn).await?;
 
         if let Some(sail) = self.sail {
-            if !has_main {
+            let Some(right) = right else {
                 let count_batches = sail
-                    .sql_query(&format!("SELECT COUNT(*) AS n FROM {fqn}.branch_{branch}"))
+                    .sql_query(&format!(
+                        "SELECT COUNT(*) AS n FROM {fqn} VERSION AS OF {left}"
+                    ))
                     .await?;
                 let left_only_count = extract_scalar_i64(&count_batches)?;
                 let added_batches = if left_only_count > 0 && limit > 0 {
                     sail.sql_query(&format!(
-                        "SELECT * FROM {fqn}.branch_{branch} LIMIT {limit}"
+                        "SELECT * FROM {fqn} VERSION AS OF {left} LIMIT {limit}"
                     ))
                     .await?
                 } else {
@@ -1293,36 +1337,11 @@ impl<'a> CatalogBridge<'a> {
                     added_sample: batches_to_json_rows(&added_batches, limit),
                     removed_sample: Vec::new(),
                 });
-            }
+            };
 
-            let branch_schema = loaded
-                .metadata
-                .refs
-                .get(branch)
-                .and_then(|r| loaded.metadata.snapshot_by_id(r.snapshot_id))
-                .and_then(|s| s.schema_id)
-                .and_then(|sid| {
-                    loaded
-                        .metadata
-                        .schemas
-                        .iter()
-                        .find(|sc| sc.schema_id == sid)
-                })
-                .or_else(|| loaded.metadata.current_schema());
-            let main_schema = loaded
-                .metadata
-                .current_snapshot()
-                .and_then(|s| s.schema_id)
-                .and_then(|sid| {
-                    loaded
-                        .metadata
-                        .schemas
-                        .iter()
-                        .find(|sc| sc.schema_id == sid)
-                })
-                .or_else(|| loaded.metadata.current_schema());
-
-            let (left_proj, right_proj) = match (branch_schema, main_schema) {
+            let left_schema = loaded.metadata.snapshot_schema(left);
+            let right_schema = loaded.metadata.snapshot_schema(right);
+            let (left_proj, right_proj) = match (left_schema, right_schema) {
                 (Some(bs), Some(ms))
                     if bs.fields.len() != ms.fields.len()
                         || bs
@@ -1336,17 +1355,19 @@ impl<'a> CatalogBridge<'a> {
                 _ => ("*".to_string(), "*".to_string()),
             };
 
-            let left = format!("SELECT {left_proj} FROM {fqn}.branch_{branch}");
-            let right = format!("SELECT {right_proj} FROM {fqn}");
-            sail.sample_diff_rows(&left, &right, limit).await
+            let left_sql = format!("SELECT {left_proj} FROM {fqn} VERSION AS OF {left}");
+            let right_sql = format!("SELECT {right_proj} FROM {fqn} VERSION AS OF {right}");
+            sail.sample_diff_rows(&left_sql, &right_sql, limit).await
         } else {
-            let left = scan_table(self.router, &loaded.metadata, Some(branch), None).await?;
-            let right = if has_main {
-                scan_table(self.router, &loaded.metadata, Some("main"), None).await?
-            } else {
-                Vec::new()
+            let left_b =
+                scan_table(self.router, &loaded.metadata, Some(&left.to_string()), None).await?;
+            let right_b = match right {
+                Some(r) => {
+                    scan_table(self.router, &loaded.metadata, Some(&r.to_string()), None).await?
+                }
+                None => Vec::new(),
             };
-            arrow_diff_rows(&left, &right, limit)
+            arrow_diff_rows(&left_b, &right_b, limit)
         }
     }
 }

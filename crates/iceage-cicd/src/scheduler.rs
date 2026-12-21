@@ -36,7 +36,30 @@ pub struct SchedulerTickReport {
     pub triggered_bundles: Vec<TriggeredRefresh>,
     pub skipped_held: Vec<String>,
     pub skipped_untrusted: Vec<String>,
+    /// Tables whose scheduled run produced exactly the rows and schema already on `main`;
+    /// nothing was committed, so open PR branches stay current.
+    #[serde(default)]
+    pub unchanged: Vec<String>,
     pub errors: Vec<String>,
+}
+
+fn sched_key(catalog_id: &str, fqn: &str) -> String {
+    format!("sched:{catalog_id}:{fqn}")
+}
+
+/// Last scheduled run that found nothing to commit for this table, if `main` has not moved since.
+fn last_unchanged_run(
+    ctx: &CicdContext<'_>,
+    fqn: &str,
+    main_snapshot: Option<i64>,
+) -> Option<(i64, BTreeMap<String, i64>)> {
+    let v = ctx.db.get_kv(&sched_key(ctx.catalog_id, fqn)).ok()??;
+    if v.get("main_snapshot").and_then(|x| x.as_i64()) != main_snapshot {
+        return None;
+    }
+    let at = v.get("checked_at_ms")?.as_i64()?;
+    let pins = serde_json::from_value(v.get("pins")?.clone()).ok()?;
+    Some((at, pins))
 }
 
 pub async fn tick_schedules(
@@ -119,6 +142,9 @@ pub async fn tick_schedules(
                 continue;
             }
 
+            let main_snap = loaded.metadata.current_snapshot().map(|s| s.snapshot_id);
+            let unchanged_run = last_unchanged_run(ctx, &fqn, main_snap);
+
             // Check if inputs advanced or cron schedule is due
             let reason = if force {
                 Some("forced".to_string())
@@ -139,7 +165,14 @@ pub async fn tick_schedules(
                             .keys()
                             .map(|a| (a.clone(), current_pins.get(a).copied()))
                             .collect();
-                        if stored_ext != current_ext {
+                        let checked_ext = unchanged_run.as_ref().map(|(_, p)| {
+                            manifest
+                                .inputs
+                                .keys()
+                                .map(|a| (a.clone(), p.get(a).copied()))
+                                .collect::<BTreeMap<String, Option<i64>>>()
+                        });
+                        if stored_ext != current_ext && checked_ext.as_ref() != Some(&current_ext) {
                             why = Some("inputs_changed".to_string());
                         }
                     }
@@ -149,7 +182,8 @@ pub async fn tick_schedules(
                         let snap_ts = loaded
                             .metadata
                             .snapshot_by_id(code.snapshot_id)
-                            .map(|s| s.timestamp_ms);
+                            .map(|s| s.timestamp_ms)
+                            .max(unchanged_run.as_ref().map(|(at, _)| *at));
                         match cron::is_due(sched_expr, snap_ts, Some(cur_time)) {
                             Ok(true) => why = Some(format!("schedule_due({sched_expr})")),
                             Ok(false) => {}
@@ -233,6 +267,7 @@ pub async fn tick_schedules(
                 polyglot: ctx.polyglot.clone(),
                 fuel: None,
                 fail_on_gate: true,
+                pins_override: None,
             },
         )
         .await
@@ -284,6 +319,9 @@ pub async fn tick_schedules(
                 .collect(),
             base_rows,
             polyglot: ctx.polyglot.clone(),
+            author: None,
+            diff_against: BTreeMap::new(),
+            weakened_checks: BTreeMap::new(),
         };
         let _ = ctx
             .workflows
@@ -299,6 +337,57 @@ pub async fn tick_schedules(
         let mut head_snapshots = BTreeMap::new();
         for o in &build_res.outputs {
             head_snapshots.insert(o.target.clone(), o.snapshot_id);
+        }
+
+        // A run that reproduces main exactly (same columns, same rows) commits nothing, so open
+        // PRs built on the current main stay mergeable.
+        let mut identical = !base_snapshots.is_empty();
+        for t in &targets {
+            let (Some(&base), Some(&head)) = (base_snapshots.get(t), head_snapshots.get(t)) else {
+                identical = false;
+                break;
+            };
+            let same_schema = match ctx.rest.load_table_fqn(t).await {
+                Ok(l) => {
+                    let shape = |id: i64| {
+                        l.metadata.snapshot_schema(id).map(|sc| {
+                            sc.fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.field_type.to_string()))
+                                .collect::<Vec<_>>()
+                        })
+                    };
+                    shape(base).is_some() && shape(base) == shape(head)
+                }
+                Err(_) => false,
+            };
+            if !same_schema {
+                identical = false;
+                break;
+            }
+            match bridge.diff_snapshots(t, head, Some(base), 0).await {
+                Ok(d) if d.symmetric_diff_count == 0 => {}
+                _ => {
+                    identical = false;
+                    break;
+                }
+            }
+        }
+        if identical {
+            let now_ms = Utc::now().timestamp_millis();
+            for t in &targets {
+                let _ = bridge.drop_branch(t, &branch).await;
+                let _ = ctx.db.put_kv(
+                    &sched_key(ctx.catalog_id, t),
+                    &serde_json::json!({
+                        "main_snapshot": base_snapshots.get(t),
+                        "checked_at_ms": now_ms,
+                        "pins": build_res.pins,
+                    }),
+                );
+                report.unchanged.push(t.clone());
+            }
+            continue;
         }
 
         let mut ff_ok = true;
@@ -514,5 +603,136 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
             .unwrap();
         assert!(r2.triggered_bundles.is_empty());
         assert_eq!(r2.skipped_held, vec!["mart.dst"]);
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_commit_when_output_is_identical() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _st) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = signing_key_from_hex(&priv_hex).unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let rows =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        let in_snap1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.src",
+            Some("main"),
+            std::slice::from_ref(&rows),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{"name":"dst","version":"1.0.0","kind":"exec","runtime":"python","protocol":"jsonl","target":"mart.dst","entrypoint":"run.py","inputs":{"src":"raw.src"},"schedule":"@hourly"}"#.to_vec(),
+        );
+        files.insert(
+            "run.py".into(),
+            br#"import os, sys
+with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
+    for line in f:
+        sys.stdout.write(line)
+"#
+            .to_vec(),
+        );
+        let bundle = Bundle::new(files).unwrap();
+        let signed = sign_bundle(&bundle, &sk).unwrap();
+        let dst_snap1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.dst",
+            Some("main"),
+            std::slice::from_ref(&rows),
+            signed.clone(),
+        )
+        .await
+        .unwrap();
+        let mut blob_props = signed.clone();
+        blob_props.insert(
+            "inputs".into(),
+            serde_json::json!({"src": in_snap1}).to_string(),
+        );
+        attach_code(
+            &rest,
+            &router,
+            "mart.dst",
+            dst_snap1,
+            bundle.pack().unwrap(),
+            blob_props,
+        )
+        .await
+        .unwrap();
+        let ctx = CicdContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+
+        // The input gets a new snapshot with the same rows: the scheduled run reproduces main.
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.src",
+            Some("main"),
+            &[rows],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let r1 = tick_schedules(&ctx, Some("mart"), false, None)
+            .await
+            .unwrap();
+        assert!(
+            r1.triggered_bundles.is_empty(),
+            "{:?}",
+            r1.triggered_bundles
+        );
+        assert_eq!(r1.unchanged, vec!["mart.dst"]);
+        let after = rest.load_table_fqn("mart.dst").await.unwrap();
+        assert_eq!(
+            after.metadata.current_snapshot().unwrap().snapshot_id,
+            dst_snap1,
+            "an identical scheduled run must not commit a new main snapshot"
+        );
+        assert_eq!(
+            after.metadata.refs.len(),
+            1,
+            "the scheduled branch is dropped: {:?}",
+            after.metadata.refs.keys().collect::<Vec<_>>()
+        );
+
+        // Nothing changed since that check, so the next tick does not run it again.
+        let r2 = tick_schedules(&ctx, Some("mart"), false, None)
+            .await
+            .unwrap();
+        assert!(r2.triggered_bundles.is_empty());
+        assert!(r2.unchanged.is_empty(), "{:?}", r2.unchanged);
     }
 }

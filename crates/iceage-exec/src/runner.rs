@@ -12,8 +12,8 @@ use iceage_core::plugin::{PluginActionRequest, PluginExecutor};
 use iceage_core::security::validate_identifier;
 use iceage_core::{IceAgeError, Result};
 use iceage_storage::iceberg::{
-    attach_code, find_code, scan_table, IcebergRestClient, SUMMARY_RUN, SUMMARY_SHA,
-    SUMMARY_VERSION,
+    attach_code, find_code, scan_table, IcebergRestClient, SUMMARY_INPUTS, SUMMARY_RUN,
+    SUMMARY_SHA, SUMMARY_VERSION,
 };
 use iceage_storage::routes::StorageRouter;
 
@@ -29,6 +29,9 @@ pub struct BuildBranchOptions {
     pub polyglot: PolyglotConfig,
     pub fuel: Option<u64>,
     pub fail_on_gate: bool,
+    /// Use these input snapshot ids instead of the inputs' current `main` snapshots
+    /// (used to rebuild a control on the same inputs as a candidate).
+    pub pins_override: Option<BTreeMap<String, i64>>,
 }
 
 impl Default for BuildBranchOptions {
@@ -40,6 +43,7 @@ impl Default for BuildBranchOptions {
             polyglot: PolyglotConfig::default(),
             fuel: None,
             fail_on_gate: true,
+            pins_override: None,
         }
     }
 }
@@ -161,7 +165,19 @@ pub async fn execute_bundle_on_branch(
     }
 
     // 2. Pin external inputs and prepare intra-bundle name map
-    let mut pins = pin_external_inputs(ctx.rest, &manifest).await?;
+    let mut pins = match &opts.pins_override {
+        Some(forced) => {
+            let mut p = BTreeMap::new();
+            for alias in manifest.inputs.keys() {
+                let id = forced.get(alias).copied().ok_or_else(|| {
+                    IceAgeError::InvalidInput(format!("pinned inputs are missing input {alias:?}"))
+                })?;
+                p.insert(alias.clone(), id);
+            }
+            p
+        }
+        None => pin_external_inputs(ctx.rest, &manifest).await?,
+    };
     let all_names = resolve_bundle_names(&manifest)?;
     let outputs_spec = manifest.resolved_outputs()?;
     let is_multi = !manifest.outputs.is_empty() || outputs_spec.len() > 1;
@@ -278,6 +294,8 @@ pub async fn execute_bundle_on_branch(
         if is_multi || opts.run_id.is_some() {
             snap_props.insert(SUMMARY_RUN.to_string(), run_id.clone());
         }
+        // Record the input snapshot ids this output was built from, so any engine can see them.
+        snap_props.insert(SUMMARY_INPUTS.to_string(), serde_json::to_string(&pins)?);
 
         let snapshot_id = bridge
             .write_arrow_to_branch(&out_spec.target, Some(&opts.branch), &batches, snap_props)
