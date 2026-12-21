@@ -30,7 +30,7 @@ flowchart LR
       disk[("Local volume<br/>signing keys, plugins,<br/>git cache, bundles")]
     end
 
-    sail["LakeSail<br/>(Spark Connect)<br/>runs SQL builds and gates"]
+    sail["LakeSail, optional<br/>(Spark Connect)<br/>runs SQL transforms"]
     docker["Docker daemon<br/>(optional container sandbox<br/>for Python, Node, Bash)"]
     catalog["Iceberg REST catalog<br/>(Apache REST, Polaris, Gravitino,<br/>Nessie, …)"]
     store[("Object storage<br/>MinIO / S3-compatible")]
@@ -54,6 +54,7 @@ flowchart LR
   api --> sail
   sail --> catalog
   sail --> store
+  api --> store
   wasm --- disk
   api -. optional .-> docker
   api --> git
@@ -94,8 +95,10 @@ flowchart LR
 
 ## Can IceAge run serverless?
 
-**Short answer:** the control plane can, after three changes. Builds will still need a container
-that starts on demand, because Spark-style SQL does not fit in a function.
+**Short answer:** the control plane can, after three changes. SQL builds will still need a Spark
+Connect engine (a container that starts on demand, or a managed Spark), because Spark-style SQL does
+not fit in a function. WebAssembly and Python/Node/Bash transforms do not need an engine; see
+[EXECUTION.md](EXECUTION.md).
 
 **What is already proven:**
 - The review rules (PR rules, guardrails, approvals, signing checks, audit chain, lineage) compile
@@ -110,10 +113,11 @@ that starts on demand, because Spark-style SQL does not fit in a function.
 |---|---|---|
 | `state.db` on a local disk | Functions and scale-to-zero containers have no lasting disk | A hosted database. Because the state is SQLite, a SQLite-compatible service (Cloudflare D1, Turso/libSQL) is the shortest port; Postgres is already planned for multi-replica HA |
 | Scheduler loop inside the process | Nothing runs between requests | A platform cron (Cloudflare Cron Triggers, EventBridge Scheduler, Cloud Scheduler) calling a "tick" endpoint. `iceage-core` already converts cron expressions to EventBridge syntax |
-| LakeSail as a long-running Spark Connect server | Too heavy for a function | Start Sail in a container per build (Cloudflare Containers, Cloud Run Jobs, ECS Fargate tasks), or point at a managed Spark |
+| LakeSail as a long-running Spark Connect server (only for SQL transforms) | Too heavy for a function | Start a Spark Connect engine in a container per SQL build (Cloudflare Containers, Cloud Run Jobs, ECS Fargate tasks), or point at a managed Spark. Without an engine, IceAge commits through the REST API itself |
 | Plugins, git cache and bundles on a local volume | No lasting disk | Object storage (R2 / S3), addressed by digest, as plugins already are |
 | Signing keys as files on the local volume (or `ICEAGE_SIGNING_KEY`) | No lasting disk | A secrets store, or Vault Transit, which IceAge can already sign through (`VaultTransitSigner`) |
-| Merge serialized by one process | Several function instances can race | The catalog's ref assertion already makes merges safe; a lock per table (a Durable Object, or a database row) keeps the UI consistent |
+| Merge serialized by one process | Several function instances can race | Every merge is one catalog commit with an `assert-ref-snapshot-id` requirement (fixed after 0.1.1; before that, with Sail configured, IceAge checked `main` and then moved it in two steps), so the catalog rejects a stale merge. A lock per table (a Durable Object, or a database row) keeps the UI consistent |
+| `git` and `docker` CLIs on the host; AWS credentials only from static keys | Functions have neither; IRSA, ECS task roles and Lambda roles are not read today | Fetch code with a git library or from object storage; run jobs through an executor backend; read the platform credential chain (see [EXECUTION.md](EXECUTION.md)) |
 
 ### Three ways to get there (ideas, not built)
 

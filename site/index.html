@@ -22,9 +22,9 @@
   <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
-  <script src="js/theme.js?v=20261221-10"></script>
-  <link rel="stylesheet" href="css/site.css?v=20261221-10">
-  <script src="js/site.js?v=20261221-10" defer></script>
+  <script src="js/theme.js?v=20261221-11"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-11">
+  <script src="js/site.js?v=20261221-11" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -343,7 +343,7 @@
             <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="32,33 46,39 32,45 18,39"/><polyline points="18,45 32,51 46,45"/><polyline points="18,51 32,57 46,51" opacity=".75"/></g>
           </svg>
           <h3>One server for the whole lifecycle</h3>
-          <p>History, branches, data PRs, CI, a job runner (SQL on LakeSail, Rust to WebAssembly, Python, Node.js, Bash), releases and a hash-chained audit log in one binary. No stitching together git, an orchestrator, a catalog-versioning tool, a diff tool and an observability tool.</p>
+          <p>History, branches, data PRs, CI, a job runner (SQL on a Spark Connect engine such as LakeSail; Rust to WebAssembly, Python, Node.js and Bash run without one), releases and a hash-chained audit log in one binary. No stitching together git, an orchestrator, a catalog-versioning tool, a diff tool and an observability tool.</p>
           <p class="crystal__proof"><code>iceage serve --bind 127.0.0.1:18095</code></p>
         </div>
       </li>
@@ -540,8 +540,8 @@
         <li class="int-tile int-tile--works">
           <span class="int-tile__mono" aria-hidden="true">LS</span>
           <h4 class="int-tile__name">LakeSail (Spark Connect)</h4>
-          <p class="int-tile__line">Runs IceAge&#x27;s SQL builds and quality gates.</p>
-          <p class="int-tile__note">Tested with Sail 0.8.0.</p>
+          <p class="int-tile__line">Optional. Runs SQL transforms, <code>sql_assert</code> gates and SQL preview. Pull requests, merges, reverts, diffs and non-SQL transforms run without it.</p>
+          <p class="int-tile__note">The Spark Connect engine we test and demo with: Sail 0.8.0. Other Spark Connect servers should work but are not tested.</p>
           <span class="ipill ipill--works">Works today</span>
         </li>
         <li class="int-tile int-tile--branch">
@@ -929,7 +929,7 @@ VERSION AS OF 'release_v1_0';</code></pre>
         <h2 id="f-jobs">Code that runs anywhere, safely</h2>
         <p>A table's code bundle is one of these kinds, and IceAge runs each one in its own way:</p>
         <dl class="runtimes">
-          <div><dt>SQL</dt><dd>Run by LakeSail.</dd></div>
+          <div><dt>SQL</dt><dd>Run by a Spark Connect engine; tested with LakeSail 0.8.0.</dd></div>
           <div><dt>Rust to WebAssembly</dt><dd>Run in a Wasmtime sandbox: capped memory, a fuel limit that stops runaway loops, read-only inputs and no network.</dd></div>
           <div><dt>Python, Node.js, Bash</dt><dd>Run in a locked-down Docker container (no network, read-only) when you mount the Docker socket. The quickstart leaves that off and runs these scripts directly, without the container sandbox.</dd></div>
         </dl>
@@ -1106,9 +1106,9 @@ VERSION AS OF 'release_v1_0';</code></pre>
         <text class="dg-t" x="588.0" y="290.0">Local volume</text>
         <text class="dg-s" x="588.0" y="306.0">keys, plugins, git cache</text>
         <rect class="dg-box" x="720" y="60" width="172" height="64" rx="6"/>
-        <text class="dg-t" x="806.0" y="80.0">LakeSail</text>
+        <text class="dg-t" x="806.0" y="80.0">LakeSail (optional)</text>
         <text class="dg-s" x="806.0" y="96.0">Spark Connect</text>
-        <text class="dg-s" x="806.0" y="111.0">SQL builds and gates</text>
+        <text class="dg-s" x="806.0" y="111.0">for SQL transforms</text>
         <rect class="dg-box" x="720" y="200" width="172" height="64" rx="6"/>
         <text class="dg-t" x="806.0" y="228.0">Iceberg REST catalog</text>
         <text class="dg-s" x="806.0" y="244.0">any REST catalog</text>
@@ -1188,9 +1188,9 @@ VERSION AS OF 'release_v1_0';</code></pre>
         <text class="dg-t" x="262.0" y="387.0">Local volume</text>
         <text class="dg-s" x="262.0" y="403.0">keys, plugins, git cache</text>
         <rect class="dg-box" x="10" y="474" width="160" height="60" rx="6"/>
-        <text class="dg-t" x="90.0" y="492.0">LakeSail</text>
+        <text class="dg-t" x="90.0" y="492.0">LakeSail (optional)</text>
         <text class="dg-s" x="90.0" y="508.0">Spark Connect</text>
-        <text class="dg-s" x="90.0" y="523.0">SQL builds and gates</text>
+        <text class="dg-s" x="90.0" y="523.0">for SQL transforms</text>
         <rect class="dg-eng" x="190" y="460" width="166" height="92" rx="10"/>
         <text class="dg-label dg-label--read" x="197" y="478">Your engines (unchanged)</text>
         <text class="dg-t" x="273" y="504">Spark · Trino · Flink</text>
@@ -1223,13 +1223,13 @@ VERSION AS OF 'release_v1_0';</code></pre>
         <line class="dg-a dg-a--key" x1="10" y1="934" x2="40" y2="934"/><text class="dg-s dg-s--start" x="46" y="938">IceAge control path</text>
         <line class="dg-read dg-a--key" x1="190" y1="934" x2="220" y2="934"/><text class="dg-s dg-s--start" x="226" y="938">your reads</text>
       </svg>
-      <figcaption id="deploy-cap">An on-premises install of IceAge v0.1. People reach IceAge through your reverse proxy; IceAge talks to your catalog and LakeSail; your engines read the catalog exactly as before.</figcaption>
+      <figcaption id="deploy-cap">An on-premises install of IceAge v0.1. People reach IceAge through your reverse proxy; IceAge talks to your catalog and object storage, and optionally to a Spark Connect engine for SQL; your engines read the catalog exactly as before.</figcaption>
     </figure>
     <dl class="visually-hidden">
       <dt>People and tools</dt><dd>A browser (the web UI) and the iceage CLI reach IceAge through a reverse proxy that terminates TLS.</dd>
       <dt>IceAge container, one instance</dt><dd>API and web UI on port 18095, the scheduler, PR rules with the audit chain and lineage, a Wasmtime sandbox, state.db in SQLite and a local volume for keys, plugins and the git cache.</dd>
       <dt>Iceberg REST catalog</dt><dd>IceAge reads history, creates PR branches, fast-forwards main on merge and reverts through it. It stores data in MinIO or S3-compatible object storage.</dd>
-      <dt>LakeSail (Spark Connect)</dt><dd>IceAge runs SQL builds and quality gates on it. LakeSail writes to the catalog and object storage.</dd>
+      <dt>LakeSail (Spark Connect), optional</dt><dd>Used for SQL transforms, SQL gates and SQL preview. Without it, IceAge writes data files and commits through the catalog's REST API itself; that path was tested on Cloudflare Basin.</dd>
       <dt>Your engines, unchanged</dt><dd>Spark, Trino, Flink, PyIceberg and BI tools read the catalog directly. IceAge is not in the read path.</dd>
       <dt>Optional connections</dt><dd>A Docker daemon for a container sandbox, a git server, sources such as Postgres, MySQL and HTTP APIs, and webhooks.</dd>
     </dl>
@@ -1260,7 +1260,7 @@ VERSION AS OF 'release_v1_0';</code></pre>
   <div class="wrap quick">
     <div class="quick__text">
       <h2 id="qs-title">Run it on your laptop</h2>
-      <p>You need Docker with Compose v2. The quickstart starts MinIO, two Iceberg REST catalogs, LakeSail and IceAge. Its seed step then creates one table with <code>main</code>, an LTS branch, a release tag, a pull request that is ready to merge and one that its quality gate blocked.</p>
+      <p>You need Docker with Compose v2. The quickstart starts MinIO, two Iceberg REST catalogs, LakeSail and IceAge. LakeSail is included so SQL transforms work out of the box; IceAge does not need it for pull requests, merges, reverts or non-SQL transforms. Its seed step then creates one table with <code>main</code>, an LTS branch, a release tag, a pull request that is ready to merge and one that its quality gate blocked.</p>
       <p>The first <code>up -d --build</code> compiles IceAge from Rust and takes several minutes. When it is up, run the seed step (<code>iceage demo seed-multibranch</code>, the last command here; running it again resets the demo), then open <a href="http://127.0.0.1:18095"><code>http://127.0.0.1:18095</code></a>.</p>
       <h3 class="quick__next-title">What to try next</h3>
       <ul class="ticks quick__next">

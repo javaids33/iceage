@@ -9,3 +9,17 @@ test-results/
 *.log
 *.db-wal
 *.db-shm
+
+# Local agent and assistant config, and credentials: never commit (public repo)
+.claude/
+.agents/
+.cursor/
+.mcp.json
+GEMINI.md
+AGENTS.local.md
+.env
+.env.*
+*.env
+basin.env
+*.pem
+*.key

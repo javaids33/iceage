@@ -1152,24 +1152,15 @@ impl<'a> CatalogBridge<'a> {
         branch: &str,
         expected_main_snapshot: Option<i64>,
     ) -> Result<()> {
-        if let Some(sail) = self.sail {
-            if let Some(expected) = expected_main_snapshot {
-                let loaded = self.rest.load_table_fqn(fqn).await?;
-                let actual = loaded.metadata.current_snapshot().map(|s| s.snapshot_id);
-                if actual != Some(expected) {
-                    return Err(IceAgeError::Conflict(format!(
-                        "main snapshot on {fqn} moved from {expected} to {actual:?}"
-                    )));
-                }
-            }
-            sail.fast_forward_branch(fqn, branch).await?;
-            self.rest.sync_current_schema_to_main(fqn).await
-        } else {
-            self.rest
-                .fast_forward_branch(fqn, branch, expected_main_snapshot)
-                .await?;
-            Ok(())
-        }
+        // Always merge through the catalog, even when Sail is configured: one commit carries the
+        // `assert-ref-snapshot-id` requirement, the `set-snapshot-ref` and the schema update, so a
+        // concurrent commit to `main` makes the catalog reject the merge instead of being
+        // overwritten. (Checking `main` first and then calling Sail's fast_forward procedure left
+        // a window between the check and the move.)
+        self.rest
+            .fast_forward_branch(fqn, branch, expected_main_snapshot)
+            .await?;
+        Ok(())
     }
 
     pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<()> {

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
+  that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
+  commit landing in between could be overwritten. Merges now always go through one REST commit that
+  carries `assert-ref-snapshot-id`, and the catalog refuses a stale merge.
+
+### Docs
+
+- `docs/EXECUTION.md`: which features need a Spark Connect engine (only SQL transforms,
+  `sql_assert` gates and SQL preview), what runs without one, how close the scheduler is to an
+  orchestrator, and a design sketch (not built) for Kubernetes, ECS and Lambda executors.
+- LakeSail is described as optional on the site and in the README.
+
 ## 0.1.1 - 2026-12-21
 
 ### Security

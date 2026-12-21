@@ -12,7 +12,9 @@ IceAge is an open-source bid to become the git manager for Apache Iceberg: the p
 
 It is an independent project. It is not part of, or endorsed by, the Apache Software Foundation or the Apache Iceberg project. Fixes found along the way go upstream: [apache/iceberg-python#4936](https://github.com/apache/iceberg-python/pull/4936) and [lakehq/sail#3374](https://github.com/lakehq/sail/pull/3374) are merged, and [apache/iceberg#19609](https://github.com/apache/iceberg/pull/19609) is in review. Any shared convention IceAge relies on, such as a standard blob type for a table's code, will be proposed on the Iceberg dev list rather than assumed.
 
-What v0.1 does, all of it run against MinIO, two Iceberg REST catalogs and LakeSail 0.8.0:
+What v0.1 does, all of it tested against MinIO, two Iceberg REST catalogs and LakeSail 0.8.0. LakeSail is
+the Spark Connect engine we test and demo SQL with; it is optional. Pull requests, merges, reverts, diffs and
+non-SQL transforms also ran without it on Cloudflare Basin Catalog (see [docs/EXECUTION.md](docs/EXECUTION.md)):
 
 - **Code travels with the data.** Each table snapshot can carry the signed code that built it
   (an Ed25519-signed bundle in a Puffin file), so you can see, diff and re-run what produced any
@@ -159,7 +161,7 @@ design. Real AWS (S3 Tables, Glue) has not been tested.
         |                               |                               |
 +-------v--------+             +--------v--------+             +--------v--------+
 | iceage-storage |             |   iceage-exec   |             | iceage-cicd/ops |
-| object_store   |             | LakeSail gRPC   |             | Workflows/Hooks |
+| object_store   |             | Spark Connect*  |             | Workflows/Hooks |
 | (S3/Az/GCS/    |             | Wasmtime WASI   |             | Guardrails/PRs  |
 |  MinIO) + REST |             | Polyglot Docker |             | Integrations &  |
 | SQLite state   |             | Git provenance  |             | Asset Health    |
@@ -174,13 +176,15 @@ design. Real AWS (S3 Tables, Glue) has not been tested.
           - LakeSail Spark Conn:  sc://127.0.0.1:15051
 ```
 
+\* Optional: only SQL transforms, `sql_assert` gates and SQL preview need a Spark Connect engine (tested with LakeSail 0.8.0).
+
 ### Workspace Crates (Acyclic DAG)
 
 | Crate | Responsibility |
 | --- | --- |
 | `iceage-core` | Puffin v1 (`PFA1` + 64 MiB bomb cap), deterministic USTAR bundles & `manifest.json`, Ed25519 keyring (`ACTIVE`, `HISTORICAL_VERIFY_ONLY`, `REVOKED`), cron/EventBridge parser, SQL/path security, `PluginExecutor` trait |
 | `iceage-storage` | Multi-cloud `object_store` routing (`storage_routes`), Iceberg REST catalog & view client, Avro/Parquet snapshot reader, Git-style commit DAG & cross-bucket lineage, `.iceage/state.db` SQLite store |
-| `iceage-exec` | LakeSail Spark Connect gRPC bridge + non-Sail Arrow parity, `wasmtime` WASI sandbox, container-isolated & `dev_fallback` polyglot runners (`python`/`node`/`bash`), connected Git repo commit/diff/`--from-git` |
+| `iceage-exec` | Spark Connect client for SQL (optional; tested with LakeSail) + native REST/Parquet path when no engine is configured, `wasmtime` WASI sandbox, container-isolated & `dev_fallback` polyglot runners (`python`/`node`/`bash`), connected Git repo commit/diff/`--from-git` |
 | `iceage-cicd` | Declarative YAML workflows/actions, branch-protection guardrails, lifecycle hooks (`pre-build`, `pre-merge`, `post-merge` with rollback + hold), alert inbox + HMAC webhooks, data PRs, scheduler, LTS channels, 1-commit revert, `v1`/`v2` migrations |
 | `iceage-ops` | Built-in connectors (`object_store`, Postgres, MySQL, HTTP API) with downstream DAG triggering, 0–100 Asset Health scoring, `PluginRegistry` (`cli_jsonrpc`, `wasi`, `http`) |
 | `iceage-server` | Axum REST API (`:18095`), `rust-embed` React/Vite/TS SPA, background cron & health loop |
