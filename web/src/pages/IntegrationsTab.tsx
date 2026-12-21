@@ -289,10 +289,16 @@ export const IntegrationsTab: React.FC<IntegrationsTabProps> = ({
                         {r.downstream_triggered.length > 0
                           ? r.downstream_triggered.join(', ')
                           : '—'}
+                        {r.downstream_status === 'FAILED' && (
+                          <span className="pill pill-red" style={{ marginLeft: 6 }}>
+                            downstream failed
+                          </span>
+                        )}
                       </td>
                       <td className="text-sm text-muted">{formatTimestamp(r.started_at)}</td>
                       <td className="text-sm" style={{ color: 'var(--accent-red)' }}>
-                        {r.error || '—'}
+                        {[r.error, ...(r.downstream_errors ?? [])].filter(Boolean).join('; ') ||
+                          '—'}
                       </td>
                     </tr>
                   ))}

@@ -278,7 +278,8 @@ pub struct PrAbArgs {
 pub struct RevertArgs {
     /// Table FQN (optional if --run is provided)
     pub table_fqn: Option<String>,
-    /// Target snapshot ID to revert to (defaults to prior code snapshot)
+    /// Target snapshot ID to revert to. Default: main as it was before the last merged PR in
+    /// main's history, or else the previous IceAge-written snapshot (printed before reverting)
     #[arg(long)]
     pub snapshot: Option<i64>,
     /// Revert all tables belonging to multi-table run ID
@@ -290,6 +291,9 @@ pub struct RevertArgs {
     /// Do not set table-code.hold=true after revert
     #[arg(long)]
     pub no_hold: bool,
+    /// Print which snapshot a revert without --snapshot would restore, and why; change nothing
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Subcommand)]

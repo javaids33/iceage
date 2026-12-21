@@ -2144,10 +2144,24 @@ async fn cmd_revert(state: &AppState, cli: &Cli, args: &RevertArgs) -> Result<()
         polyglot: state.polyglot.clone(),
     };
     let hold = !args.no_hold && args.hold;
+    // Without --snapshot, say which snapshot will be restored and why before doing it.
+    let mut snapshot = args.snapshot;
+    if let (None, None, Some(fqn)) = (snapshot, args.run.as_deref(), args.table_fqn.as_deref()) {
+        let loaded = rest.load_table_fqn(fqn).await?;
+        let (id, why) = iceage_cicd::pr::default_revert_target(&cicd_ctx, fqn, &loaded.metadata)?;
+        eprintln!("Restoring {fqn} to snapshot {id}: {why}");
+        if args.dry_run {
+            return Ok(());
+        }
+        snapshot = Some(id);
+    } else if args.dry_run {
+        eprintln!("--dry-run only applies to `iceage revert <table>` without --snapshot or --run");
+        return Ok(());
+    }
     let outcome = revert_table(
         &cicd_ctx,
         args.table_fqn.as_deref(),
-        args.snapshot,
+        snapshot,
         args.run.as_deref(),
         hold,
     )
@@ -2158,6 +2172,12 @@ async fn cmd_revert(state: &AppState, cli: &Cli, args: &RevertArgs) -> Result<()
             "1-commit revert complete (hold={}): {:?}",
             outcome.hold_applied, outcome.reverted_targets
         );
+        for (t, why) in &outcome.explanations {
+            println!("  {t}: {why}");
+        }
+        if outcome.hold_applied {
+            println!("  {}", iceage_cicd::pr::HOLD_NOTE);
+        }
     });
     Ok(())
 }

@@ -15,6 +15,44 @@
   409) re-reads the table and re-applies the snapshot with a fresh sequence number and parent, at
   most 3 times with jitter. Snapshot writes now assert the ref they move, so a write computed from
   an old position of a ref is refused rather than silently replacing a newer one.
+- **A sync whose downstream rebuild fails records what it really did (B3).** Once the ingest has
+  committed, the run is `SUCCEEDED` with its rows and snapshot and `last_run_at` moves, so a
+  scheduled sync no longer re-ingests on every tick. Downstream rebuilds have their own result:
+  `downstream_status` (`SUCCEEDED`, `FAILED`, `SKIPPED`) and `downstream_errors` on
+  `GET /api/integrations/{id}/runs` and in the Integrations tab. One failing dependent no longer
+  stops the others. `POST /api/integrations/{id}/run` now answers 200 with that record instead of
+  an error when only the downstream part failed.
+- **Temporary `integ_*` branches are always dropped (B2)**, whichever step of a downstream rebuild
+  fails (build, gate, workflow, fast-forward or post-merge rule).
+- **Failed scheduled jobs back off and alert once (B4).** A failing scheduled build, downstream
+  rebuild or connector ingest waits 1, 2, 4 … minutes (at most 1 h) before the next attempt, raises
+  one alert when a failure streak starts, and one recovery alert (resolving the first) on the next
+  success. The streak is kept in SQLite, so it survives a restart. Forced runs ignore the backoff.
+  The scheduler and a sync share a table's streak, so they no longer both rebuild a failing table
+  every tick. Scheduled builds are now recorded in a new `scheduled_runs` table, readable at
+  `GET /api/scheduler/runs?catalog_id=&table=` together with the table's open failure streak.
+- **A scheduled result discarded because `main` moved is reported (B7).** The run is recorded as
+  `SKIPPED_MAIN_MOVED`, one alert is raised ("Scheduled result discarded … main moved"), the tick
+  logs it at `warn`, and the job stays eligible on the next tick (no backoff). The tick log now
+  also shows failures and backoffs, not only successes.
+- **The scheduler no longer races this server's own PR builds and merges on a table (B8).** Builds,
+  merges and downstream rebuilds take an in-process lock per table; the scheduler skips a busy
+  table until the next tick (`skipped_busy` in the tick report). Connector appends recompute from
+  the new `main` when another writer commits first, instead of replacing that commit.
+- **`auto_backport` on LTS channels now does something.** After a merge to `main` (PR merge,
+  scheduled build or downstream rebuild), each LTS channel with `auto_backport: true` whose CURRENT
+  channel publishes that table is backported (`channel_backports` row with trigger
+  `auto:pr|scheduled|integration`). A failing auto-backport raises one alert per failure streak.
+- **A bundle can no longer read the table it writes.** Such a manifest rebuilt itself on every
+  tick after a merge (each run moved its own input). Manifest validation, PR open and the
+  scheduler now refuse it: "a bundle cannot read its own target".
+- **`iceage revert <table>` without `--snapshot` restores the state before the last merged PR.**
+  It used to go back one IceAge commit, which after a scheduled run is just the previous run. It
+  now looks for the newest merged IceAge PR in `main`'s history and restores `main` as it was just
+  before that merge (the PR's recorded base), undoing the PR and the runs on top of it; with no
+  such PR it falls back to the previous IceAge-written snapshot. The CLI prints which snapshot it
+  will restore and why before reverting (`--dry-run` prints only), and the API returns it as
+  `explanation`. Both say that the revert set `table-code.hold=true` and how to clear it.
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
   commit landing in between could be overwritten. Merges now always go through one REST commit that

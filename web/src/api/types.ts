@@ -563,6 +563,9 @@ export interface IntegrationRun {
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+  /** Outcome of the downstream rebuilds; `status` is the ingest's. */
+  downstream_status?: 'SUCCEEDED' | 'FAILED' | 'SKIPPED' | null;
+  downstream_errors?: string[];
 }
 
 export interface AssetHealthItem {

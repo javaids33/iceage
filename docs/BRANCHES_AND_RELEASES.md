@@ -133,6 +133,12 @@ that snapshot. The UI asks you to confirm and give a reason, which goes into the
 iceage revert mart.orders_revenue --snapshot <id of 4014>
 ```
 
+Without `--snapshot`, `iceage revert mart.orders_revenue` restores `main` as it was just before the
+newest merged PR in its history (here 4014), and prints that choice and the reason first
+(`--dry-run` prints only). The revert sets `table-code.hold=true`, which pauses scheduled runs of the
+table; clear it with `POST /api/catalogs/<catalog>/tables/mart.orders_revenue/hold` and
+`{"hold": false}`, or revert with `--no-hold`.
+
 ## Step 3: Keep old dashboards working (the LTS channel)
 
 The seed also creates two release channels for the table, the same way software ships an LTS line

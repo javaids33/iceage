@@ -130,11 +130,21 @@ IceAge decouples **table evolution** from **consumer upgrade schedules** using n
      or refuse heartbeats after the sunset date. None of them stops a query engine from reading the table.
 3. **Promote or roll back:**
    - Merge a Data PR (`iceage pr merge <id>`) to advance `v2-current` (`main`).
-   - If a `critical: true` post-merge check fails, IceAge reverts each target table to its pre-merge snapshot (one commit per table, not atomic across tables), sets `table-code.hold=true` to pause scheduled runs, and dispatches an HMAC-signed webhook alert.
+   - If a `critical: true` post-merge check fails, IceAge reverts each target table to its pre-merge snapshot (one commit per table, not atomic across tables), sets `table-code.hold=true` to pause scheduled runs, and dispatches an HMAC-signed webhook alert. If another writer moved `main` after the merge, the rollback is refused (the newer commit is kept), audited, and the alert says so; the table is still put on hold.
    - Manually roll back both data rows and attached Puffin code in one command:
      ```bash
      iceage revert <table_fqn> --snapshot <snapshot_id>
+     iceage revert <table_fqn> --dry-run   # which snapshot a revert without --snapshot restores, and why
+     iceage revert <table_fqn>             # prints that, then reverts
      ```
+     Without `--snapshot`, IceAge restores `main` as it was just before the newest merged IceAge PR in
+     `main`'s history (the PR's recorded base), which also undoes scheduled runs of that PR's code on top.
+     With no merged PR in the history, it goes back one IceAge-written snapshot.
+   - **A revert pauses the table's schedule.** By default it sets `table-code.hold=true`, so cron and
+     input-triggered runs stop (the scheduler lists the table under `skipped_held`) until you clear it:
+     `POST /api/catalogs/<catalog>/tables/<table>/hold` with `{"hold": false}`, or the Hold toggle on the
+     table page. Pass `--no-hold` to revert without pausing. A revert refuses (HTTP 409) if `main` moved
+     after it was planned.
 
 ---
 

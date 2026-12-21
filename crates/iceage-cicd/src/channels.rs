@@ -859,6 +859,98 @@ impl ChannelEngine {
         }
     }
 
+    /// Run `backport_to_lts` for every LTS channel with `auto_backport` whose CURRENT channel
+    /// (same catalog and logical asset) publishes one of `merged_targets`. Called after a merge to
+    /// `main` (PR, scheduled build, downstream rebuild). Each result is recorded as a
+    /// `channel_backports` row with trigger `auto:<trigger>`; a failure raises one alert per
+    /// failure streak of that channel, and the next success raises one recovery alert.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn auto_backport_after_merge(
+        &self,
+        rest: &IcebergRestClient,
+        router: &StorageRouter,
+        sail: Option<&SailClient>,
+        alerts: &AlertEngine,
+        catalog_id: &str,
+        merged_targets: &[String],
+        trigger: &str,
+    ) -> Vec<std::result::Result<ChannelBackportRecord, String>> {
+        let Ok(channels) = self.db.list_release_channels(Some(catalog_id), None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for lts in channels
+            .iter()
+            .filter(|c| c.channel_tier == "LTS" && c.auto_backport)
+        {
+            let Some(current) = channels.iter().find(|c| {
+                c.channel_tier == "CURRENT"
+                    && c.logical_asset == lts.logical_asset
+                    && c.id != lts.id
+            }) else {
+                continue;
+            };
+            if !merged_targets.contains(&current.target_fqn) {
+                continue;
+            }
+            let job = format!("backport:{}", lts.id);
+            let kind = format!("auto:{trigger}");
+            match self
+                .backport_to_lts(rest, router, sail, &lts.id, Some(&current.id), &kind)
+                .await
+            {
+                Ok(bp) => {
+                    crate::job_state::record_success(&self.db, alerts, &job, |streak| NewAlert {
+                        severity: AlertSeverity::Info,
+                        category: AlertCategory::Migration,
+                        catalog_id: Some(catalog_id.to_string()),
+                        asset_fqn: Some(lts.target_fqn.clone()),
+                        title: format!(
+                            "Auto-backport to LTS channel '{}' recovered",
+                            lts.channel_name
+                        ),
+                        message: format!(
+                            "Backport succeeded after {} failed attempt(s)",
+                            streak.failures
+                        ),
+                        details_json: serde_json::json!({ "channel_id": lts.id, "backport_id": bp.id }),
+                    });
+                    out.push(Ok(bp));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    crate::job_state::record_failure(
+                        &self.db,
+                        alerts,
+                        &job,
+                        Utc::now(),
+                        &msg,
+                        false,
+                        |_| NewAlert {
+                            severity: AlertSeverity::Warning,
+                            category: AlertCategory::Migration,
+                            catalog_id: Some(catalog_id.to_string()),
+                            asset_fqn: Some(lts.target_fqn.clone()),
+                            title: format!(
+                                "Auto-backport to LTS channel '{}' failed",
+                                lts.channel_name
+                            ),
+                            message: msg.clone(),
+                            details_json: serde_json::json!({
+                                "channel_id": lts.id,
+                                "source_channel_id": current.id,
+                                "trigger": kind,
+                            }),
+                        },
+                    );
+                    tracing::warn!(channel = %lts.channel_name, "auto-backport failed: {msg}");
+                    out.push(Err(format!("{}: {msg}", lts.channel_name)));
+                }
+            }
+        }
+        out
+    }
+
     pub fn promote_channel(
         &self,
         channel_id_or_name: &str,
@@ -1511,5 +1603,114 @@ mod tests {
             detail.channel.consumers_total, 1,
             "a named reader is recorded"
         );
+    }
+
+    /// auto_backport: after a merge to main, LTS channels with `auto_backport` are refreshed;
+    /// channels without it, or on other tables, are not.
+    #[tokio::test]
+    async fn auto_backport_runs_after_a_merge_for_flagged_channels_only() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let engine = ChannelEngine::new(db.clone());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let (rest_url, _st) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let fqn = "mart.rev";
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            fqn,
+            Some("main"),
+            &[revenue_batch(&["d1"], false)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let channel = |name: &str, tier: &str, r: &str, auto: bool| CreateChannelRequest {
+            catalog_id: "site-b".into(),
+            logical_asset: fqn.into(),
+            channel_name: name.into(),
+            channel_tier: tier.into(),
+            backing_mode: "iceberg_branch".into(),
+            target_fqn: fqn.into(),
+            source_table: Some(fqn.into()),
+            iceberg_ref: Some(r.into()),
+            schema_version: "1.0.0".into(),
+            pinned_bundle_sha256: None,
+            migration_id: None,
+            auto_backport: auto,
+            sunset_at: None,
+            sunset_policy: "WARN_ONLY".into(),
+            compat_columns: vec![],
+            create_compat_view: false,
+        };
+        let auto = engine
+            .create_channel(&rest, None, channel("v1-lts", "LTS", "lts_v1", true))
+            .await
+            .unwrap();
+        let manual = engine
+            .create_channel(&rest, None, channel("v0-lts", "LTS", "lts_v0", false))
+            .await
+            .unwrap();
+        engine
+            .create_channel(&rest, None, channel("v1", "CURRENT", "main", false))
+            .await
+            .unwrap();
+        let lts_before =
+            rest.load_table_fqn(fqn).await.unwrap().metadata.refs["lts_v1"].snapshot_id;
+
+        // A merge moves main.
+        let merged = write_arrow_snapshot(
+            &rest,
+            &router,
+            fqn,
+            Some("main"),
+            &[revenue_batch(&["d1", "d2"], false)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+        // A merge on another table does nothing.
+        let none = engine
+            .auto_backport_after_merge(
+                &rest,
+                &router,
+                None,
+                &alerts,
+                "site-b",
+                &["mart.other".into()],
+                "pr",
+            )
+            .await;
+        assert!(none.is_empty());
+
+        let res = engine
+            .auto_backport_after_merge(
+                &rest,
+                &router,
+                None,
+                &alerts,
+                "site-b",
+                &[fqn.into()],
+                "scheduled",
+            )
+            .await;
+        assert_eq!(res.len(), 1, "{res:?}");
+        let bp = res[0].as_ref().unwrap();
+        assert_eq!(bp.status, "SUCCEEDED");
+        assert_eq!(bp.trigger_kind, "auto:scheduled");
+        assert_eq!(bp.target_channel_id, auto.channel.id);
+        assert_eq!(bp.source_snapshot_id, Some(merged));
+        let t = rest.load_table_fqn(fqn).await.unwrap().metadata;
+        assert_ne!(
+            t.refs["lts_v1"].snapshot_id, lts_before,
+            "LTS ref refreshed"
+        );
+        assert!(db
+            .list_channel_backports(Some(&manual.channel.id))
+            .unwrap()
+            .is_empty());
     }
 }

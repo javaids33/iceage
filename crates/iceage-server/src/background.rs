@@ -1,13 +1,12 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use tokio::sync::watch;
 
 use iceage_cicd::pr::CicdContext;
 use iceage_cicd::scheduler::tick_schedules;
-use iceage_core::cron;
 use iceage_ops::health::{evaluate_catalog_health, HealthEvalContext};
-use iceage_ops::integrations::{run_integration, IntegrationExecContext};
+use iceage_ops::integrations::{integration_due, run_integration, IntegrationExecContext};
 
 use crate::state::{AppState, SCHEDULER_LEASE_NAME, SCHEDULER_LEASE_TTL_SECS};
 
@@ -147,20 +146,35 @@ pub async fn run_background_tick(state: &AppState) {
         };
 
         match tick_schedules(&cicd_ctx, None, false, None).await {
-            Ok(r) if !r.triggered_bundles.is_empty() || !r.unchanged.is_empty() => {
-                let committed: Vec<String> = r
-                    .triggered_bundles
-                    .iter()
-                    .map(|t| format!("{} ({})", t.targets.join(","), t.reason))
-                    .collect();
-                tracing::info!(
-                    catalog = %cat.id,
-                    committed = ?committed,
-                    unchanged = ?r.unchanged,
-                    "scheduler tick"
-                );
+            Ok(r) => {
+                // Failures, refused fast-forwards and backoffs are visible, not only successes.
+                if !r.errors.is_empty()
+                    || !r.skipped_main_moved.is_empty()
+                    || !r.skipped_backoff.is_empty()
+                {
+                    tracing::warn!(
+                        catalog = %cat.id,
+                        errors = ?r.errors,
+                        main_moved = ?r.skipped_main_moved,
+                        backoff = ?r.skipped_backoff,
+                        busy = ?r.skipped_busy,
+                        "scheduler tick problems"
+                    );
+                }
+                if !r.triggered_bundles.is_empty() || !r.unchanged.is_empty() {
+                    let committed: Vec<String> = r
+                        .triggered_bundles
+                        .iter()
+                        .map(|t| format!("{} ({})", t.targets.join(","), t.reason))
+                        .collect();
+                    tracing::info!(
+                        catalog = %cat.id,
+                        committed = ?committed,
+                        unchanged = ?r.unchanged,
+                        "scheduler tick"
+                    );
+                }
             }
-            Ok(_) => {}
             Err(e) => {
                 tracing::debug!(catalog = %cat.id, "background scheduler tick skipped: {e}");
             }
@@ -184,18 +198,8 @@ pub async fn run_background_tick(state: &AppState) {
     if let Ok(integrations) = state.db.list_integrations() {
         let now = Utc::now();
         for integ in integrations {
-            if !integ.enabled {
-                continue;
-            }
-            let Some(ref sched_expr) = integ.schedule else {
-                continue;
-            };
-            let last_run_ms = integ
-                .last_run_at
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp_millis());
-            if !cron::is_due(sched_expr, last_run_ms, Some(now)).unwrap_or(false) {
+            // Cron due since the last successful ingest, and not backing off after failures.
+            if !integration_due(&state.db, &integ, now) {
                 continue;
             }
             if let Ok(cat) = state.catalog_record(&integ.target_catalog_id) {

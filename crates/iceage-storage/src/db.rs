@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -240,6 +241,28 @@ pub struct IntegrationRunRecord {
     pub error: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// Outcome of the downstream rebuilds, separate from the ingest's `status`:
+    /// `SUCCEEDED`, `FAILED` (at least one dependent failed), `SKIPPED` or `None` (not run).
+    #[serde(default)]
+    pub downstream_status: Option<String>,
+    /// One line per dependent that failed or was skipped.
+    #[serde(default)]
+    pub downstream_errors_json: serde_json::Value,
+}
+
+/// One scheduled (cron or input-triggered) build attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledRunRecord {
+    pub id: String,
+    pub catalog_id: String,
+    pub targets: Vec<String>,
+    pub reason: String,
+    /// `SUCCEEDED`, `UNCHANGED`, `FAILED`, `ROLLED_BACK` or `SKIPPED_MAIN_MOVED`.
+    pub status: String,
+    pub error: Option<String>,
+    pub snapshots: BTreeMap<String, String>,
+    pub started_at: String,
+    pub finished_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -654,6 +677,18 @@ impl StateDb {
                 finished_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS scheduled_runs (
+                id TEXT PRIMARY KEY,
+                catalog_id TEXT NOT NULL,
+                targets_json TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                snapshots_json TEXT NOT NULL DEFAULT '{}',
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS asset_health_snapshots (
                 id TEXT PRIMARY KEY,
                 catalog_id TEXT NOT NULL,
@@ -837,6 +872,13 @@ impl StateDb {
         )
         .map_err(map_sql)?;
 
+        ensure_column(&conn, "integration_runs", "downstream_status", "TEXT")?;
+        ensure_column(
+            &conn,
+            "integration_runs",
+            "downstream_errors_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         ensure_column(
             &conn,
             "guardrails",
@@ -1974,14 +2016,17 @@ jobs:
     pub fn upsert_integration_run(&self, run: &IntegrationRunRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO integration_runs (id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO integration_runs (id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at, downstream_status, downstream_errors_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET
                 status=excluded.status, rows_ingested=excluded.rows_ingested, snapshot_id=excluded.snapshot_id,
-                downstream_triggered_json=excluded.downstream_triggered_json, error=excluded.error, finished_at=excluded.finished_at",
+                downstream_triggered_json=excluded.downstream_triggered_json, error=excluded.error, finished_at=excluded.finished_at,
+                downstream_status=excluded.downstream_status, downstream_errors_json=excluded.downstream_errors_json",
             params![
                 run.id, run.integration_id, run.status, run.rows_ingested, run.snapshot_id,
-                run.downstream_triggered_json.to_string(), run.error, run.started_at, run.finished_at
+                run.downstream_triggered_json.to_string(), run.error, run.started_at, run.finished_at,
+                run.downstream_status,
+                if run.downstream_errors_json.is_null() { "[]".to_string() } else { run.downstream_errors_json.to_string() }
             ],
         )
         .map_err(map_sql)?;
@@ -1991,7 +2036,7 @@ jobs:
     pub fn list_integration_runs(&self, integration_id: &str) -> Result<Vec<IntegrationRunRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at FROM integration_runs WHERE integration_id = ?1 ORDER BY started_at DESC LIMIT 50")
+            .prepare("SELECT id, integration_id, status, rows_ingested, snapshot_id, downstream_triggered_json, error, started_at, finished_at, downstream_status, downstream_errors_json FROM integration_runs WHERE integration_id = ?1 ORDER BY started_at DESC LIMIT 50")
             .map_err(map_sql)?;
         let rows = stmt
             .query_map(params![integration_id], |r| {
@@ -2006,6 +2051,9 @@ jobs:
                     error: r.get(6)?,
                     started_at: r.get(7)?,
                     finished_at: r.get(8)?,
+                    downstream_status: r.get(9)?,
+                    downstream_errors_json: serde_json::from_str(&r.get::<_, String>(10)?)
+                        .unwrap_or_default(),
                 })
             })
             .map_err(map_sql)?;
@@ -2774,6 +2822,80 @@ jobs:
         )
         .map_err(map_sql)?;
         Ok(())
+    }
+
+    pub fn delete_kv(&self, key: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM kv_state WHERE key = ?1", params![key])
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    // ---- Scheduled build history ----
+    pub fn insert_scheduled_run(&self, run: &ScheduledRunRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO scheduled_runs (id, catalog_id, targets_json, reason, status, error, snapshots_json, started_at, finished_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                run.id,
+                run.catalog_id,
+                serde_json::to_string(&run.targets)?,
+                run.reason,
+                run.status,
+                run.error,
+                serde_json::to_string(&run.snapshots)?,
+                run.started_at,
+                run.finished_at
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    /// Most recent first. `target` keeps runs whose targets include that table.
+    pub fn list_scheduled_runs(
+        &self,
+        catalog_id: Option<&str>,
+        target: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduledRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, catalog_id, targets_json, reason, status, error, snapshots_json, started_at, finished_at
+                 FROM scheduled_runs WHERE (?1 IS NULL OR catalog_id = ?1)
+                 ORDER BY finished_at DESC, rowid DESC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![catalog_id], |r| {
+                Ok(ScheduledRunRecord {
+                    id: r.get(0)?,
+                    catalog_id: r.get(1)?,
+                    targets: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    reason: r.get(3)?,
+                    status: r.get(4)?,
+                    error: r.get(5)?,
+                    snapshots: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                    started_at: r.get(7)?,
+                    finished_at: r.get(8)?,
+                })
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row.map_err(map_sql)?;
+            if target.is_some_and(|t| !row.targets.iter().any(|x| x == t)) {
+                continue;
+            }
+            out.push(row);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_kv_prefix(&self, prefix: &str) -> Result<usize> {

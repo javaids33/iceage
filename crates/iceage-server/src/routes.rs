@@ -77,6 +77,7 @@ pub fn build_router(state: AppState) -> Router {
         // System & Scheduler
         .route("/api/healthz", get(healthz))
         .route("/api/scheduler/status", get(scheduler_status_handler))
+        .route("/api/scheduler/runs", get(scheduler_runs_handler))
         .route("/api/scheduler/pause", post(scheduler_pause_handler))
         .route("/api/scheduler/resume", post(scheduler_resume_handler))
         // Enterprise Auth, RBAC & Tamper-Evident Audit Log
@@ -1662,6 +1663,10 @@ struct RevertResponseDto {
     reverted_to_snapshot_id: String,
     hold: bool,
     elapsed_ms: u64,
+    /// Why that snapshot was chosen.
+    explanation: Option<String>,
+    /// Set when `hold` is true: scheduled runs are paused and how to resume them.
+    hold_note: Option<String>,
 }
 
 async fn revert_table_handler(
@@ -1754,12 +1759,21 @@ async fn revert_table_handler(
         }),
     );
 
+    let explanation = outcome
+        .explanations
+        .get(&fqn)
+        .or_else(|| outcome.explanations.values().next())
+        .cloned();
     Ok(Json(RevertResponseDto {
         ok: true,
         fqn,
         reverted_to_snapshot_id: reverted_snap.to_string(),
         hold: outcome.hold_applied,
         elapsed_ms: t0.elapsed().as_millis() as u64,
+        explanation,
+        hold_note: outcome
+            .hold_applied
+            .then(|| iceage_cicd::pr::HOLD_NOTE.to_string()),
     }))
 }
 
@@ -3633,6 +3647,9 @@ struct IntegrationRunDto {
     error: Option<String>,
     started_at: String,
     finished_at: Option<String>,
+    /// `SUCCEEDED`, `FAILED`, `SKIPPED`, or absent when no rebuild ran. `status` is the ingest's.
+    downstream_status: Option<String>,
+    downstream_errors: Vec<String>,
 }
 
 impl From<IntegrationRunRecord> for IntegrationRunDto {
@@ -3648,6 +3665,8 @@ impl From<IntegrationRunRecord> for IntegrationRunDto {
             error: r.error,
             started_at: r.started_at,
             finished_at: r.finished_at,
+            downstream_status: r.downstream_status,
+            downstream_errors: serde_json::from_value(r.downstream_errors_json).unwrap_or_default(),
         }
     }
 }
@@ -4526,6 +4545,38 @@ async fn execute_plugin_handler(
 // ---------------------------------------------------------------------------
 // 11. HA Scheduler Status, Pause & Resume
 // ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SchedulerRunsQuery {
+    #[serde(default)]
+    catalog_id: Option<String>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Scheduled build history (most recent first), with any open failure streak per table.
+async fn scheduler_runs_handler(
+    State(state): State<AppState>,
+    _user: AuthenticatedUser,
+    Query(q): Query<SchedulerRunsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let runs = state.db.list_scheduled_runs(
+        q.catalog_id.as_deref(),
+        q.table.as_deref(),
+        q.limit.unwrap_or(100).min(1000),
+    )?;
+    let streak = match (&q.catalog_id, &q.table) {
+        (Some(c), Some(t)) => {
+            iceage_cicd::job_state::load_streak(&state.db, &iceage_cicd::job_state::build_job(c, t))
+        }
+        _ => None,
+    };
+    Ok(Json(
+        serde_json::json!({ "runs": runs, "failure_streak": streak }),
+    ))
+}
 
 async fn scheduler_status_handler(
     State(state): State<AppState>,
