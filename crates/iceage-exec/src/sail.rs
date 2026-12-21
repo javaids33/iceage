@@ -558,12 +558,7 @@ impl SailClient {
 
     pub async fn drop_branch(&self, target: &str, branch: &str) -> Result<()> {
         validate_identifier(target, true)?;
-        validate_identifier(branch, false)?;
-        if branch == "main" {
-            return Err(IceAgeError::InvalidInput(
-                "cannot drop 'main' branch".into(),
-            ));
-        }
+        iceage_storage::iceberg::refuse_protected_ref_name(branch)?;
         self.sql_exec(&format!("ALTER TABLE {target} DROP BRANCH {branch}"))
             .await?;
         Ok(())
@@ -1174,8 +1169,11 @@ impl<'a> CatalogBridge<'a> {
         Ok(())
     }
 
+    /// Drops a branch. Refuses `main` and tags on both paths: the ref type is read from the
+    /// catalog before Spark Connect's `DROP BRANCH` runs.
     pub async fn drop_branch(&self, fqn: &str, branch: &str) -> Result<()> {
         if let Some(sail) = self.sail {
+            self.rest.check_branch_droppable(fqn, branch).await?;
             sail.drop_branch(fqn, branch).await
         } else {
             self.rest.drop_branch(fqn, branch).await?;
@@ -2310,5 +2308,108 @@ mod tests {
         let batches = client.sql_query("SELECT 1 AS ok").await.unwrap();
         assert_eq!(extract_scalar_i64(&batches).unwrap(), 1);
         client.release_session().await.unwrap();
+    }
+}
+
+/// Dropping refs through `CatalogBridge`, with and without a Spark Connect engine, against an
+/// in-process REST catalog whose table has a branch and a tag.
+#[cfg(test)]
+mod drop_ref_tests {
+    use super::*;
+    use axum::extract::{OriginalUri, State};
+    use axum::http::Method;
+    use axum::Router;
+    use std::sync::{Arc, Mutex};
+
+    type Commits = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    async fn handler(
+        State(commits): State<Commits>,
+        method: Method,
+        OriginalUri(uri): OriginalUri,
+        body: axum::body::Bytes,
+    ) -> axum::Json<serde_json::Value> {
+        if uri.path().ends_with("/v1/config") {
+            return axum::Json(serde_json::json!({"defaults": {}, "overrides": {}}));
+        }
+        if method == Method::POST {
+            commits
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap_or_default());
+        }
+        axum::Json(serde_json::json!({
+            "metadata-location": "s3://bucket/ns/t/metadata/2.metadata.json",
+            "metadata": {
+                "refs": {
+                    "main": {"snapshot-id": 1, "type": "branch"},
+                    "feat": {"snapshot-id": 2, "type": "branch"},
+                    "v1": {"snapshot-id": 1, "type": "tag"}
+                }
+            }
+        }))
+    }
+
+    async fn mock_catalog() -> (IcebergRestClient, Commits) {
+        let commits: Commits = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().fallback(handler).with_state(commits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let rest = IcebergRestClient::new(format!("http://{addr}"), "none", serde_json::json!({}));
+        (rest, commits)
+    }
+
+    #[tokio::test]
+    async fn tags_and_main_are_refused_with_and_without_spark_connect() {
+        let (rest, commits) = mock_catalog().await;
+        let router = StorageRouter::new(vec![]);
+        // Nothing listens on port 1: a call that reached the engine would fail with an
+        // execution error, not the refusals checked below.
+        let sail = SailClient::connect_lazy("sc://127.0.0.1:1").unwrap();
+        for sail in [None, Some(&sail)] {
+            let bridge = CatalogBridge {
+                catalog_id: "test",
+                rest: &rest,
+                router: &router,
+                sail,
+            };
+            let err = bridge.drop_branch("ns.t", "v1").await.unwrap_err();
+            assert!(
+                matches!(err, IceAgeError::Conflict(ref m) if m.contains("is a tag")),
+                "sail={}: {err}",
+                sail.is_some()
+            );
+            let err = bridge.drop_branch("ns.t", "main").await.unwrap_err();
+            assert!(
+                matches!(err, IceAgeError::InvalidInput(_)),
+                "sail={}: {err}",
+                sail.is_some()
+            );
+        }
+        assert!(
+            commits.lock().unwrap().is_empty(),
+            "a refused drop reached the catalog"
+        );
+
+        // A real branch is dropped, guarded by its current snapshot.
+        let bridge = CatalogBridge {
+            catalog_id: "test",
+            rest: &rest,
+            router: &router,
+            sail: None,
+        };
+        bridge.drop_branch("ns.t", "feat").await.unwrap();
+        let commits = commits.lock().unwrap().clone();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0]["updates"][0]["action"], "remove-snapshot-ref");
+        assert_eq!(commits[0]["updates"][0]["ref-name"], "feat");
+        assert_eq!(
+            commits[0]["requirements"][0]["type"],
+            "assert-ref-snapshot-id"
+        );
+        assert_eq!(commits[0]["requirements"][0]["snapshot-id"], 2);
     }
 }

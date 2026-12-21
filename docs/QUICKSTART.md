@@ -22,7 +22,8 @@ machine (set `ICEAGE_VERSION=0.1.0` to pin a release), and only builds the small
 > non-loopback address unless `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` is set; the compose file sets it
 > because the container listens on `0.0.0.0`, and publishes every port on `127.0.0.1` only. Python,
 > Node and Bash transforms run in `dev_fallback` mode (no container sandbox) unless you mount the
-> Docker socket. See the README's Security Model before exposing anything.
+> Docker socket; IceAge allows that mode only because the compose file sets
+> `ICEAGE_POLYGLOT_SANDBOX=dev_fallback`. See the README's Security Model before exposing anything.
 
 > **Note:** Do not pass `--no-deps` when starting or restarting services; letting Compose manage dependencies ensures `minio-init` creates the buckets before `iceberg-rest` and `sail` connect.
 

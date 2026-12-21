@@ -33,3 +33,4 @@ tar = { workspace = true }
 [dev-dependencies]
 apache-avro = { workspace = true }
 object_store = { workspace = true }
+axum = { workspace = true }

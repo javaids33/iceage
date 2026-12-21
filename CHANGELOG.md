@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+### Security
+
+- **Every state-changing API route now has a minimum role.** Before, any valid token, including a
+  Viewer's, could create and delete catalogs, add storage routes, register webhooks (including on
+  every event), run plugins, trigger workflows and open PRs from git. One middleware now checks a
+  route table (`crates/iceage-server/src/guard.rs`, listed in `docs/SECURITY.md`) and refuses any
+  state-changing route that is not in it. Catalogs, storage routes, webhooks, plugins, workflow
+  definitions, git repos, integrations, the demo seeder and the existing key, guardrail, hook,
+  token and GitOps-import routes need Admin; opening and updating PRs, triggering workflows and
+  running integrations need Engineer; approving, merging, reverting and dropping branches need
+  Approver. A test fails if a new route has no policy. **Upgrading:** tokens with the Viewer or
+  Engineer role that were used for these settings now get 403; use an Admin token.
+- **Every state-changing call is audited, including refusals.** About 25 routes (catalogs, storage
+  routes, webhooks, git repos, workflows, plugins, integrations, migrations, alerts, channel
+  heartbeats, PR open from git) wrote no audit event. Each now records `SUCCESS`, `FAILED` or
+  `DENIED` with the reason, and role refusals on every route are recorded as `DENIED`. Request
+  bodies are stored with secrets replaced by `***`.
+- **`POST /api/git-repos/{id}/open-pr` takes the author from the token.** It accepted `author` from
+  the request body (or the git commit), so a caller could open a PR under another name and then
+  approve it, getting round `require_independent_approver`. It now records the caller, refuses a
+  different `author`, needs Engineer, and is audited.
+- **Repeated guard refusals are coalesced in the audit log**: one event per caller, method, route
+  and code per minute, with the number of refusals in between recorded on the next event.
+- **`iceage pr open` and `pr ab` no longer send a default author (`cli-user`).** With `--api-url`
+  the server records the token's identity (`pr open --from-git` would otherwise get 403); locally
+  the author defaults to the OS user.
+- **Local `iceage pr approve` refuses the PR's author and is audited.** Without `--api-url` the CLI
+  writes `state.db` directly; it now records an audit event (`local_cli`, with the OS user) for the
+  approval or refusal, and defaults the approver to the OS user instead of `cli-reviewer`. With
+  `--api-url` it no longer sends a default approver name, so the server records the token's
+  identity (the old default made token-authenticated approvals fail).
+- **The drop-branch endpoint refuses tags.** It refused only `main`, so it could delete a tag. It
+  now reads the ref's type from the catalog first and refuses tags with 409, with or without a
+  Spark Connect engine, and the REST drop asserts the ref's snapshot.
+- **SQL preview accepts only one read-only query, and is audited.** It checked only the first
+  word, so `WITH … INSERT …` (also with a backslash-escaped quote such as `'\''`) could write to
+  `main` through the Spark Connect engine with any token. A query must now pass three layers
+  (`iceage_core::sql_guard`): no comments (`--`, `/*`, `*/` anywhere, `#` outside strings), closed
+  literals read with Spark's quoting rules and a first token of `SELECT`, `WITH`, `VALUES` or `(`;
+  no Spark, Delta or Iceberg statement verb anywhere in the text (`INSERT`, `REPLACE`, `SET`,
+  `USE`, `ADD`, `LOAD`, `COMMENT` and more, listed in `docs/SECURITY.md`); and it must parse as a
+  single query with no statement nested in it. Anything else, including text that does not parse,
+  `SHOW`, `DESCRIBE` and `EXPLAIN`, is refused before it reaches the engine. Harmless queries that
+  use one of those words (the `replace()` function, a column named `comment`) are refused too.
+  Engine functions with side effects cannot be blocked by a text check. Every call is audited with
+  a hash and prefix of the SQL.
+- **A long SQL preview cannot crash the server.** The parser builds `a + b + …` and `UNION ALL`
+  chains as trees with no depth limit, and a 100,000-term chain overflowed a 2 MiB stack, which
+  aborts the process. The preview now refuses more than 64 KiB of text or 3,000 tokens before
+  parsing, keeps the parser's recursion limit of 50, and parses on its own thread with an 8 MiB
+  stack. A query at the token cap parses on a 2 MiB stack in a debug build.
+- **No cross-origin access by default.** The API used permissive CORS, and in `dev_header` mode a
+  page on any site could send requests to `127.0.0.1:18095` that ran as the local admin. CORS now
+  allows no other origin unless `ICEAGE_CORS_ALLOWED_ORIGINS` lists it, and a state-changing
+  request whose `Origin` is not the server's own (or listed) is refused and audited. **Upgrading:**
+  a UI served from another origin (including the Vite dev server) needs that variable.
+
 ### Fixed
 
 - **Native reads ignored delete files.** On merge-on-read tables, IceAge's own Iceberg reader
@@ -65,11 +122,24 @@
   builds on a generated branch name that already exists on a target: a taken `pr_<n>` is skipped
   (the PR gets the next number), and a taken `try_<sha>` (a second A/B trial of the same bundle) or
   a branch still there after an update's drop is refused with `409`.
-
+- **Live integration tests run again.** `tests/Cargo.lock` was out of date (`--locked` refused to
+  build) and `live_cicd` still expected the old `BLOCKED` status for a PR waiting for review
+  (`AWAITING_REVIEW`). `ICEAGE_TEST_NAMESPACE_PREFIX` sets the prefix of the namespaces the live
+  tests create and drop (default `iceage_test`).
 - **Merge race when a Spark Connect engine is configured.** With `sail_remote` set, a merge checked
   that `main` had not moved and then called Sail's `fast_forward` procedure in a second step, so a
   commit landing in between could be overwritten. Merges now always go through one REST commit that
   carries `assert-ref-snapshot-id`, and the catalog refuses a stale merge.
+
+### Security
+
+- **The server no longer runs `exec` scripts as its own subprocess unless asked.** `iceage serve`
+  used to enable the host-subprocess fallback by itself whenever Docker was unavailable, so a
+  Python, Node or Bash transform ran as the IceAge process, with access to its state database and
+  signing keys. The fallback now needs `ICEAGE_POLYGLOT_SANDBOX=dev_fallback`; without it such runs
+  fail with `SandboxUnavailable`. **Upgrading:** the Docker Compose files already set it. If you
+  run `iceage serve` or local CLI builds without Docker, set it for local evaluation only, or make
+  Docker available.
 
 ### Docs
 

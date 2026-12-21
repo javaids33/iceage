@@ -215,7 +215,9 @@ impl AppState {
         let migrations = MigrationEngine::new(db.clone());
         let channels = ChannelEngine::new(db.clone());
         let plugins = Arc::new(PluginRegistry::new(db.clone()));
-        let polyglot = PolyglotConfig::from_env(true);
+        // Host-subprocess fallback only with an explicit ICEAGE_POLYGLOT_SANDBOX=dev_fallback:
+        // a fallback script runs as IceAge itself, next to state.db and the signing keys.
+        let polyglot = PolyglotConfig::from_env(false);
         let auth_config = AuthConfig::from_env();
         let scheduler = SchedulerRuntimeState::new();
 
@@ -417,5 +419,26 @@ impl AppState {
             "private key for '{}' is not stored locally (import-only or missing key file)",
             entry.key_id
         )))
+    }
+}
+
+#[cfg(test)]
+mod dev_fallback_tests {
+    use super::*;
+
+    /// The server must not run exec scripts as its own subprocess unless the operator opts in
+    /// with ICEAGE_POLYGLOT_SANDBOX=dev_fallback.
+    #[test]
+    fn server_does_not_enable_dev_fallback_by_itself() {
+        if std::env::var("ICEAGE_POLYGLOT_SANDBOX").is_ok()
+            || std::env::var("ICEAGE_POLYGLOT_FALLBACK").is_ok()
+        {
+            eprintln!("ICEAGE_POLYGLOT_SANDBOX is set in this environment; skipping");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        assert!(!state.polyglot.allow_dev_fallback);
+        assert!(!state.polyglot.force_dev_fallback);
     }
 }
