@@ -66,7 +66,8 @@ iceage --api-url http://127.0.0.1:18095 demo seed-multibranch
 
 Open **http://127.0.0.1:18095** to explore:
 - **Code & Tables** — Inspect schemas, embedded Ed25519-signed Puffin code bundles (blob type `rustlake-table-code-v1`, a legacy wire name, kept for compatibility), and active schedules across `site-a` and `site-b`.
-- **Commits & Branches** — Inspect the Git-style Iceberg snapshot DAG across all seeded branches and revert a table (you are asked to confirm and give a reason, which goes into the audit log).
+- **Commits** — Inspect the Iceberg snapshot history and revert a table (you are asked to confirm and give a reason, which goes into the audit log).
+- **Branches** — See the seeded branches and tags (`main`, `lts_v1`, `release_v1_0` and the two PR branches) and the snapshots they point to.
 - **Pull Requests** — Review side-by-side code diffs, schema evolution verdicts, and LakeSail `EXCEPT ALL` row diffs before merging.
 
 ### Multi-Branch Iceberg State Diagram

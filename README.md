@@ -29,7 +29,7 @@ non-SQL transforms also ran without it on Cloudflare Basin Catalog (see [docs/EX
 - **LTS release channels.** Keep a `v1-lts` view or branch on the v1 columns while `main` moves to v2,
   track the readers you register, and refuse to retire a channel while they still read it.
 - **Scheduled rebuilds** that skip the commit when the output is unchanged.
-- **Web UI and CLI** served on port `18095`; an audit log with a verifiable hash chain.
+- **Web UI** served on port `18095`, an `iceage` CLI, and an audit log with a verifiable hash chain.
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release changed and v0.1's known limitations, and
 [docs/ROADMAP.md](docs/ROADMAP.md) for what is planned but not built (A/B and canary releases,
@@ -113,8 +113,8 @@ Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding
 
 - Open **Pull Requests**: try to merge PR #2 and see it refused because its `not_null(revenue)`
   check fails, then merge PR #1.
-- Open **Commits & Branches** and revert `mart.orders_revenue`; the reason you give goes into the
-  audit log.
+- Open **Commits** and revert `mart.orders_revenue`; the reason you give goes into the audit log.
+  **Branches** shows the table's `main`, LTS, tag and PR refs.
 - Follow [docs/BRANCHES_AND_RELEASES.md](docs/BRANCHES_AND_RELEASES.md) for review, merge, LTS
   backport and restore, step by step, with the Iceberg refs at each step.
 - Point IceAge at a table you already have: [docs/ADOPTING.md](docs/ADOPTING.md).
@@ -227,9 +227,9 @@ gives the IceAge container control of the host's Docker daemon.
 
 Prerequisites: **Rust (stable)**, **Node.js 20+**, and `protoc` (Protocol Buffers compiler).
 
-```bash
-cd iceage
+From the repository root:
 
+```bash
 # 1. Build the Web UI bundle (embedded into the Rust binary)
 cd web && npm ci && npm run build && cd ..
 
@@ -270,6 +270,10 @@ Global flags: `--catalog <id>`, `--json`, `--state-db <path>`, `--api-url <url>`
 | `iceage alerts <list\|ack\|resolve\|webhooks\|test-webhook>` | Inspect alerts and test HMAC-signed HTTP webhooks |
 | `iceage keys <list\|generate\|import\|trust\|rotate\|revoke\|export>` | Manage Ed25519 keyring (`ACTIVE`, `HISTORICAL_VERIFY_ONLY`, `REVOKED`) |
 | `iceage plugins <list\|discover\|enable\|disable\|run>` | Discover and execute plugins (`dbt-iceage`, custom extensions) |
+| `iceage channels <list\|create\|show\|backport\|promote\|retire\|consumers\|heartbeat\|mark-migrated>` | LTS and release channels: registered readers, backports, and retiring a channel |
+| `iceage gitops <export\|diff\|import>` | Export settings to a git branch or directory with secrets replaced by placeholders; preview (`diff`, `import --dry-run`) and apply a restore |
+| `iceage audit <list\|verify>` | List audit events and verify the hash chain |
+| `iceage demo seed-multibranch` | Reset and seed the quickstart demo (`mart.orders_revenue`, branches, LTS channels, two PRs) |
 | `iceage serve [--bind 127.0.0.1:18095]` | Launch Axum REST API + embedded React/TS Web UI + background scheduler |
 
 ---
@@ -389,7 +393,7 @@ cargo test --workspace
 # Web UI build check
 cd web && npm run build
 
-# Starter plugin smoke test
+# Starter plugin smoke test (on Windows, use `python` instead of `python3`)
 echo '{"jsonrpc":"2.0","id":"1","method":"execute_action","params":{"action":"compile_and_test","inputs":{},"context":{}}}' \
   | python3 plugins/dbt-iceage/run.py --iceage-plugin
 ```
