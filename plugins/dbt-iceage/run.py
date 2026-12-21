@@ -258,6 +258,10 @@ def resolve_project_dir(raw_dir: str | None) -> Path:
         rel_cwd = (cwd_root / candidate).resolve()
         if rel_cwd.is_relative_to(cwd_root) and rel_cwd.exists():
             return rel_cwd
+        workspace_root = plugin_root.parent.parent
+        rel_ws = (workspace_root / candidate).resolve()
+        if rel_ws.is_relative_to(workspace_root) and rel_ws.exists():
+            return rel_ws
         if rel_plugin.is_relative_to(plugin_root):
             return rel_plugin
         if rel_cwd.is_relative_to(cwd_root):

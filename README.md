@@ -1,8 +1,35 @@
+<p align="center">
+  <img src="assets/iceage-logo.svg" alt="IceAge — Executable Iceberg Git & CI/CD Platform" width="320" />
+</p>
+
 # IceAge (`iceage`)
 
 **Git-native CI/CD, Data Pull Requests, Executable Iceberg Tables, Data Integrations, and Asset Health Monitoring in a single Rust binary.**
 
 IceAge unifies **Iceberg Git** (snapshots, branches, Puffin `rustlake-table-code-v1` code bundles, Ed25519 keyring verification), **GitHub Workflows/Actions-style CI/CD**, **A/B branch testing**, **WASI WebAssembly & container-isolated polyglot execution**, **LakeSail Spark Connect SQL**, **built-in Data Integrations**, and **Asset Health observability** across AWS S3, Azure Blob Storage, GCP Cloud Storage, MinIO, and Iceberg REST catalogs—all embedded with a React/TypeScript GitHub-style Web UI served on port `18095`.
+
+---
+
+## Live Platform Walkthrough (Narrated HD Video)
+
+[![IceAge Live Narrated Walkthrough](docs/demo/iceage-walkthrough-preview.gif)](docs/demo/iceage-walkthrough.mp4)
+
+> **[Watch / Download the full 3m 27s narrated HD walkthrough with voiceover (`docs/demo/iceage-walkthrough.mp4`, 7.8 MB)](docs/demo/iceage-walkthrough.mp4)** — recorded live against IceAge (`:18095`), MinIO (`s3://warehouse/` + `s3://othersite/`), Iceberg REST (`site-a` + `site-b`), LakeSail, Wasmtime, and the `dbt-iceage` plugin. Re-record anytime with `python scripts/record_demo.py`.
+>
+> *Tip for native inline GitHub playback with audio:* because `docs/demo/iceage-walkthrough.mp4` is under GitHub's 10 MB upload cap, you can drag-and-drop it directly into GitHub's web editor on this `README.md` to turn it into an inline HTML5 `<video>` player.
+
+<details>
+<summary><strong>Walkthrough Chapters & Screenshots</strong></summary>
+
+1. **Multi-Catalog & Multi-Bucket Explorer** — Browse `site-a` (`s3://warehouse/`) and `site-b` (`s3://othersite/`), live schemas, embedded Puffin executables, and cron schedules ([screenshot](docs/demo/iceage-code-tables.png)).
+2. **Git-Style Commit DAG & 1-Click Revert** — Full Iceberg snapshot history showing Python v1, Rust-WASM v2, 5-language branches, and atomic rollbacks ([screenshot](docs/demo/iceage-commits-dag.png)).
+3. **Planned Releases & Live A/B CI/CD Pipeline** — Engineer pushes a planned release + cron schedule onto an isolated Iceberg branch, signs with Ed25519, builds on LakeSail, and runs declarative YAML workflows ([screenshot](docs/demo/iceage-cicd-pipeline.png)).
+4. **Data Pull Requests & Guardrails** — Side-by-side code diff, schema check, LakeSail `EXCEPT ALL` row diff, guardrail verdict, and approvals ([screenshot](docs/demo/iceage-pull-request.png)).
+5. **Cross-Schema Lineage & Dual-Version Migrations** — Blast-radius graph + zero-downtime `v1` -> `v2` compatibility views and sunset tracking ([screenshot](docs/demo/iceage-lineage-migrations.png)).
+6. **Data Integrations & 0–100 Asset Health** — Built-in object-store/DB/HTTP connectors + live freshness, quality, contract, and maintenance scores ([screenshot](docs/demo/iceage-asset-health.png)).
+7. **Plugin Ecosystem (`dbt-iceage`) & Multi-Cloud Settings** — Live `dbt-iceage` JSON-RPC compilation/testing + Guardrails, Lifecycle Hooks, Ed25519 Keyring, Git links, Alert Webhooks, and AWS S3 / Azure ADLS / GCP GCS / MinIO storage routing ([screenshot](docs/demo/iceage-settings-multicloud.png)).
+
+</details>
 
 ---
 
