@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "iceage",
     version,
-    about = "IceAge — Git-style CI/CD, governance, lineage, and polyglot execution for Apache Iceberg"
+    about = "IceAge — code-aware change control for Apache Iceberg tables"
 )]
 pub struct Cli {
     /// Active Iceberg catalog ID (e.g. site-a, site-b)
