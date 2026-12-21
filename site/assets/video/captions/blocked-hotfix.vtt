@@ -1,0 +1,37 @@
+WEBVTT
+
+1
+00:00:00.047 --> 00:00:06.602
+Look at what PR #2 produces
+Do: Read PR #2 and its "Sample of rows this PR produces".
+
+2
+00:00:06.602 --> 00:00:13.157
+What IceAge did: The branch hotfix_bad_nulls sets revenue to null for all 3 days. The removed rows show the values it would destroy (400, 600, 1000). The not_null(revenue) quality gate failed, so the PR is marked Checks failing.
+
+3
+00:00:13.172 --> 00:00:18.360
+Try to merge it
+Do: Click Fast-forward merge.
+
+4
+00:00:18.360 --> 00:00:25.172
+What IceAge did: The server answered 422 GUARDRAIL_BLOCKED: "quality gates failed: mart.orders_revenue: not_null(revenue); PR has 0 distinct approval(s), requires at least 1". main did not move.
+
+5
+00:00:25.188 --> 00:00:34.516
+Try the admin shortcut
+Do: With mart.orders_revenue selected, look at the refs table: hotfix_bad_nulls has no fast-forward button, because the UI does not offer one for a branch with an open PR. Click the replay button to see what the server said when an admin called the API directly.
+
+6
+00:00:34.516 --> 00:00:42.344
+What IceAge did: The server answered 409: "branch hotfix_bad_nulls belongs to open PR #2 (CHECKS_FAILING); merge it through the PR so gates and approvals apply". The rule is enforced by the server, not just hidden in the UI.
+
+7
+00:00:42.360 --> 00:00:47.563
+See the record
+Do: Open Access & Audit in Settings and read the newest audit events.
+
+8
+00:00:47.563 --> 00:00:59.407
+What IceAge did: Both refusals are in the audit log as DENIED, with who tried, as which role, and when.

@@ -1,0 +1,19 @@
+WEBVTT
+
+1
+00:00:00.062 --> 00:00:09.390
+Approve as the author
+Do: You are acting as iceage-release-bot, who opened PR #1. Click Approve.
+
+2
+00:00:09.390 --> 00:00:18.719
+What IceAge did: The server answered 403: "self-approval forbidden: PR #1 author 'iceage-release-bot' cannot approve their own PR (require_independent_approver is enabled)". The guardrail for mart.orders_revenue requires an independent approver.
+
+3
+00:00:18.719 --> 00:00:23.937
+Check the audit log
+Do: Open Access & Audit in Settings. Find the pr.approve event and the audit chain check.
+
+4
+00:00:23.937 --> 00:00:39.781
+What IceAge did: The attempt is logged as DENIED for iceage-release-bot. Each event carries the hash of the one before it, and the chain check reports the log as valid.

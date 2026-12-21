@@ -1,0 +1,37 @@
+WEBVTT
+
+1
+00:00:00.063 --> 00:00:05.235
+A job outside IceAge writes a table
+Do: Click the replay button, then pick legacy.orders_daily in the table selector.
+
+2
+00:00:05.235 --> 00:00:14.719
+What IceAge did: PyIceberg created legacy.orders_daily and appended 3 times. IceAge read the table's Iceberg metadata and shows the 3 snapshots as history, marked as unmanaged writes because no IceAge code made them. Nothing was copied or rewritten.
+
+3
+00:00:14.719 --> 00:00:19.907
+Attach the code with a PR
+Do: Click the replay button, then read PR #3.
+
+4
+00:00:19.907 --> 00:00:31.516
+What IceAge did: PR #3 adds the SQL that builds the table from raw.orders. IceAge ran it on a branch and compared with main: 3 rows each side and an EXCEPT ALL count of 0, so the code reproduces the table exactly.
+
+5
+00:00:31.532 --> 00:00:36.719
+Approve and merge
+Do: Acting as data-steward, click Approve, then Fast-forward merge.
+
+6
+00:00:36.719 --> 00:00:46.172
+What IceAge did: From here on the table is managed: the new commit on main carries signed, verified code 1.0.0, and the 3 earlier snapshots stay in the history as they were.
+
+7
+00:00:46.204 --> 00:00:52.039
+See the history
+Do: Look at legacy.orders_daily in Commits.
+
+8
+00:00:52.039 --> 00:00:57.875
+What IceAge did: Three unmanaged appends, then one signed commit: the table's history from before adoption is kept.

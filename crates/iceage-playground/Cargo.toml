@@ -1,0 +1,33 @@
+[package]
+name = "iceage-playground"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "In-memory IceAge engine for the browser playground: the real PR, guardrail and audit rules over in-memory tables, compiled to WebAssembly."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# A path dependency (not `workspace = true`) so `default-features = false` takes effect.
+iceage-core = { path = "../iceage-core", default-features = false }
+chrono = { workspace = true }
+ed25519-dalek = { workspace = true }
+gluesql-core = { version = "0.21", default-features = false }
+gluesql_memory_storage = "0.21"
+hex = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# Same version GlueSQL parses with; `visitor` lets the playground adapt Spark SQL (DOUBLE,
+# ROUND(x, n)) to what GlueSQL supports before it runs.
+sqlparser = { version = "0.52", features = ["visitor"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+# rand 0.8 (used by iceage-core and gluesql) reads entropy through getrandom 0.2, which needs the
+# `js` backend on wasm32-unknown-unknown.
+getrandom = { version = "0.2", features = ["js"] }
+# `Utc::now()` reads the browser clock through js-sys on wasm32.
+chrono = { workspace = true, features = ["wasmbind"] }

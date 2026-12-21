@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 48" width="210" height="48" role="img" aria-label="IceAge Logo">
+  <defs>
+    <linearGradient id="logo-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1526" />
+      <stop offset="100%" stop-color="#07101d" />
+    </linearGradient>
+    <linearGradient id="logo-peak-lit" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#f0f9ff" />
+      <stop offset="100%" stop-color="#bae6fd" />
+    </linearGradient>
+    <linearGradient id="logo-peak-mid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="logo-peak-shade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </linearGradient>
+    <linearGradient id="logo-hull" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0c4a6e" />
+      <stop offset="100%" stop-color="#08243d" />
+    </linearGradient>
+    <linearGradient id="logo-word-age" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+  </defs>
+
+  <!-- Emblem frame (40x40 at x=4, y=4) -->
+  <g transform="translate(4, 4) scale(0.625)">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#logo-bg)" stroke="#1e3a5f" stroke-width="1.8" />
+    <path d="M3 30 H61 V48 A13 13 0 0 1 48 61 H16 A13 13 0 0 1 3 48 Z" fill="#071e34" opacity="0.7" />
+    <polygon points="32,7 22,20 13,30 27,30 32,19" fill="url(#logo-peak-lit)" />
+    <polygon points="32,7 32,19 27,30 39,30 41,21" fill="url(#logo-peak-mid)" />
+    <polygon points="32,7 41,21 39,30 51,30 45,19" fill="url(#logo-peak-shade)" />
+    <polygon points="13,30 51,30 48,44 37,56 26,56 16,43" fill="url(#logo-hull)" stroke="#1d6fa5" stroke-width="1.2" />
+    <line x1="7" y1="30" x2="57" y2="30" stroke="#bae6fd" stroke-width="2" stroke-linecap="round" />
+    <line x1="27" y1="33" x2="27" y2="53" stroke="#7dd3fc" stroke-width="2.2" stroke-linecap="round" />
+    <path d="M27,37 C34,37 38,39 38,43 C38,47 33,49 27,49" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" />
+    <circle cx="27" cy="37" r="2.4" fill="#e0f2fe" />
+    <circle cx="38" cy="43" r="2.4" fill="#34d399" />
+    <circle cx="27" cy="49" r="2.8" fill="#38bdf8" stroke="#f0f9ff" stroke-width="1.1" />
+    <circle cx="27" cy="53" r="1.8" fill="#bae6fd" />
+  </g>
+
+  <!-- Crisp IceAge Typography -->
+  <text x="54" y="29" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="23" font-weight="700" letter-spacing="-0.6">
+    <tspan fill="#f0f6fc">Ice</tspan><tspan fill="url(#logo-word-age)">Age</tspan>
+  </text>
+  <text x="55" y="41" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="500" letter-spacing="1.1" fill="#8b949e">
+    EXECUTABLE ICEBERG GIT
+  </text>
+</svg>

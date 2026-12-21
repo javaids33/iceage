@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+#[cfg(feature = "native")]
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -582,6 +583,7 @@ pub fn verify_keyring_doc(doc: &KeyringDoc) -> Result<bool> {
 }
 
 /// Real HTTP HashiCorp Vault Transit signing helper using `VAULT_TOKEN` (never persisted to DB).
+#[cfg(feature = "native")]
 #[derive(Debug, Clone)]
 pub struct VaultTransitSigner {
     pub addr: String,
@@ -592,6 +594,7 @@ pub struct VaultTransitSigner {
     http: reqwest::Client,
 }
 
+#[cfg(feature = "native")]
 impl VaultTransitSigner {
     pub fn new(
         addr: impl Into<String>,
@@ -799,6 +802,7 @@ mod tests {
         assert_eq!(vb.bundle.manifest().unwrap().name, "demo");
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn registers_kms_and_vault_provider_metadata() {
         let mut kr = Keyring::default();

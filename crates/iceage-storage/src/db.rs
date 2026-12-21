@@ -34,9 +34,12 @@ pub mod snapshot_id_str {
     }
 }
 
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use iceage_core::audit::{
+    compute_event_hash as compute_audit_event_hash, verify_chain, AuditChainRow,
+};
+pub use iceage_core::audit::{AuditChainVerification, AuditEventRecord, NewAuditEvent};
 use iceage_core::keyring::{KeyStatus, TrustedKey};
 use iceage_core::rbac::AuthMode;
 use iceage_core::{IceAgeError, Result};
@@ -137,22 +140,8 @@ pub struct WorkflowStepRecord {
     pub finished_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardrailRecord {
-    pub id: String,
-    pub scope: String,
-    pub require_signed_bundle: bool,
-    pub require_active_signer: bool,
-    pub require_gates_pass: bool,
-    pub schema_change_policy: String,
-    pub max_row_delta_percent: Option<f64>,
-    pub require_git_clean: bool,
-    pub max_branch_age_hours: i64,
-    pub require_approvals: i64,
-    #[serde(default)]
-    pub require_independent_approver: bool,
-    pub updated_at: String,
-}
+/// Defined in `iceage-core` so the guardrail rules can run without a database.
+pub use iceage_core::guardrails::GuardrailRecord;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookRecord {
@@ -321,48 +310,6 @@ pub struct RoleBindingRecord {
     pub role: String,
     pub provider: String,
     pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditEventRecord {
-    pub id: String,
-    pub ts: String,
-    pub actor: String,
-    pub actor_role: String,
-    pub auth_method: String,
-    pub action: String,
-    pub resource_type: String,
-    pub resource_id: Option<String>,
-    pub catalog_id: Option<String>,
-    pub outcome: String,
-    pub status_code: i64,
-    pub details_json: serde_json::Value,
-    pub prev_hash: String,
-    pub event_hash: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewAuditEvent {
-    pub actor: String,
-    pub actor_role: String,
-    pub auth_method: String,
-    pub action: String,
-    pub resource_type: String,
-    pub resource_id: Option<String>,
-    pub catalog_id: Option<String>,
-    pub outcome: String,
-    pub status_code: i64,
-    pub details_json: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditChainVerification {
-    pub valid: bool,
-    pub total_events: usize,
-    pub checked_events: usize,
-    pub broken_event_id: Option<String>,
-    pub error: Option<String>,
-    pub head_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2519,99 +2466,27 @@ jobs:
             .map_err(map_sql)?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                    r.get::<_, String>(13)?,
-                ))
+                Ok(AuditChainRow {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    actor: r.get(2)?,
+                    actor_role: r.get(3)?,
+                    auth_method: r.get(4)?,
+                    action: r.get(5)?,
+                    resource_type: r.get(6)?,
+                    resource_id: r.get(7)?,
+                    catalog_id: r.get(8)?,
+                    outcome: r.get(9)?,
+                    status_code: r.get(10)?,
+                    details_str: r.get(11)?,
+                    prev_hash: r.get(12)?,
+                    event_hash: r.get(13)?,
+                })
             })
             .map_err(map_sql)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(map_sql)?;
-
-        let total = rows.len();
-        let mut expected_prev = "GENESIS".to_string();
-        let mut checked = 0usize;
-        let mut head_hash = None;
-
-        for (
-            id,
-            ts,
-            actor,
-            actor_role,
-            auth_method,
-            action,
-            resource_type,
-            resource_id,
-            catalog_id,
-            outcome,
-            status_code,
-            details_str,
-            prev_hash,
-            event_hash,
-        ) in rows
-        {
-            if prev_hash != expected_prev {
-                return Ok(AuditChainVerification {
-                    valid: false,
-                    total_events: total,
-                    checked_events: checked,
-                    broken_event_id: Some(id),
-                    error: Some(format!(
-                        "prev_hash mismatch: expected '{expected_prev}', found '{prev_hash}'"
-                    )),
-                    head_hash,
-                });
-            }
-            let recomputed = compute_audit_event_hash(
-                &id,
-                &ts,
-                &actor,
-                &actor_role,
-                &auth_method,
-                &action,
-                &resource_type,
-                resource_id.as_deref(),
-                catalog_id.as_deref(),
-                &outcome,
-                status_code,
-                &details_str,
-                &prev_hash,
-            );
-            if recomputed != event_hash {
-                return Ok(AuditChainVerification {
-                    valid: false,
-                    total_events: total,
-                    checked_events: checked,
-                    broken_event_id: Some(id),
-                    error: Some("event_hash mismatch: audit row payload was tampered with".into()),
-                    head_hash,
-                });
-            }
-            expected_prev = event_hash.clone();
-            head_hash = Some(event_hash);
-            checked += 1;
-        }
-
-        Ok(AuditChainVerification {
-            valid: true,
-            total_events: total,
-            checked_events: checked,
-            broken_event_id: None,
-            error: None,
-            head_hash,
-        })
+        Ok(verify_chain(rows))
     }
 
     // ---- HA Scheduler Leases ----
@@ -3085,44 +2960,6 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
         .map_err(map_sql)?;
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_audit_event_hash(
-    id: &str,
-    ts: &str,
-    actor: &str,
-    actor_role: &str,
-    auth_method: &str,
-    action: &str,
-    resource_type: &str,
-    resource_id: Option<&str>,
-    catalog_id: Option<&str>,
-    outcome: &str,
-    status_code: i64,
-    details_str: &str,
-    prev_hash: &str,
-) -> String {
-    let mut hasher = Sha256::new();
-    for part in [
-        id,
-        ts,
-        actor,
-        actor_role,
-        auth_method,
-        action,
-        resource_type,
-        resource_id.unwrap_or(""),
-        catalog_id.unwrap_or(""),
-        outcome,
-        &status_code.to_string(),
-        details_str,
-        prev_hash,
-    ] {
-        hasher.update(part.as_bytes());
-        hasher.update(b"\x1f");
-    }
-    hex::encode(hasher.finalize())
 }
 
 fn map_channel_row(r: &rusqlite::Row) -> rusqlite::Result<ReleaseChannelRecord> {

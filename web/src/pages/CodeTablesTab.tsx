@@ -318,9 +318,9 @@ export const CodeTablesTab: React.FC<CodeTablesTabProps> = ({
                                 style={{ gap: 6, overflow: 'hidden', textOverflow: 'ellipsis' }}
                               >
                                 {asset.asset_kind === 'mv' ? (
-                                  <FileCode size={13} color="#38bdf8" />
+                                  <FileCode size={13} color="var(--accent-cyan)" />
                                 ) : asset.asset_kind === 'view' ? (
-                                  <Eye size={13} color="#a371f7" />
+                                  <Eye size={13} color="var(--accent-purple)" />
                                 ) : (
                                   <Table2 size={13} />
                                 )}
@@ -331,7 +331,7 @@ export const CodeTablesTab: React.FC<CodeTablesTabProps> = ({
                               <span className="flex-row" style={{ gap: 4 }}>
                                 {asset.hold && (
                                   <span title="Hold active">
-                                    <Lock size={11} color="#d29922" />
+                                    <Lock size={11} color="var(--accent-yellow)" />
                                   </span>
                                 )}
                                 {asset.code_kind && (

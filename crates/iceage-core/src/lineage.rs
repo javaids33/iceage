@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use iceage_core::bundle::Manifest;
+use crate::bundle::Manifest;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn multi_output_shop_mart_emits_multi_output_dep_edges() {
-        use iceage_core::bundle::OutputSpec;
+        use crate::bundle::OutputSpec;
 
         let shop_manifest = Manifest {
             name: "shop_mart".into(),

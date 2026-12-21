@@ -19,7 +19,13 @@ interface PositionedNode {
   color: string;
 }
 
-const LANE_COLORS = ['#38bdf8', '#f85149', '#a371f7', '#d29922', '#3fb950'];
+const LANE_COLORS = [
+  'var(--accent-cyan)',
+  'var(--accent-red)',
+  'var(--accent-purple)',
+  'var(--accent-yellow)',
+  'var(--accent-green)',
+];
 
 export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
   snapshots,
@@ -68,9 +74,9 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
       const hasBadRef = node.refs.some((r) => classifyRole(r, 'branch') === 'quarantined');
       const color =
         lane === 0
-          ? '#38bdf8'
+          ? 'var(--accent-cyan)'
           : hasBadRef
-            ? '#f85149'
+            ? 'var(--accent-red)'
             : LANE_COLORS[lane % LANE_COLORS.length];
       return {
         node,
@@ -159,7 +165,7 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
                 height={38}
                 rx={6}
                 fill={isSelected ? 'var(--accent-blue-bg)' : 'transparent'}
-                stroke={isSelected ? '#58a6ff' : 'transparent'}
+                stroke={isSelected ? 'var(--accent-blue)' : 'transparent'}
                 strokeWidth={1}
               />
               <circle
@@ -176,7 +182,7 @@ export const CommitDagSvg: React.FC<CommitDagSvgProps> = ({
                   cy={p.y}
                   r={10}
                   fill="none"
-                  stroke="#3fb950"
+                  stroke="var(--accent-green)"
                   strokeWidth={1.2}
                   strokeDasharray="2 2"
                 />

@@ -219,7 +219,7 @@ export const Header: React.FC<HeaderProps> = ({
             title="IceAge — Executable Iceberg Git Platform"
           >
             <img
-              src="/iceage-logo.svg"
+              src={`${import.meta.env.BASE_URL}iceage-logo.svg`}
               alt="IceAge"
               className="header-logo-img"
               data-testid="iceage-logo"

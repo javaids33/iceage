@@ -1,0 +1,28 @@
+WEBVTT
+
+1
+00:00:00.031 --> 00:00:09.828
+Open the branch view
+Do: Select mart.orders_revenue if it is not already selected.
+
+2
+00:00:09.828 --> 00:00:19.625
+What IceAge did: mart.orders_revenue has main (production, code 1.0.0), lts_v1 (LTS), the tag release_v1_0, feat_v2_enrichment (candidate, code 2.0.0) and hotfix_bad_nulls (quarantined, code 1.0.1-hotfix-bad). They are ordinary Iceberg refs, so any engine can read them.
+
+3
+00:00:19.640 --> 00:00:26.703
+See which PR owns which branch
+Do: Look at the open pull requests.
+
+4
+00:00:26.703 --> 00:00:33.765
+What IceAge did: PR #1 is Ready and builds feat_v2_enrichment; PR #2 is Checks failing and builds hotfix_bad_nulls. Branches only reach main through a PR.
+
+5
+00:00:33.765 --> 00:00:38.953
+See who reads what
+Do: Open Release Channels.
+
+6
+00:00:38.953 --> 00:00:49.156
+What IceAge did: v2-current follows main; v1-lts serves the v1 columns to its 3 registered consumers.

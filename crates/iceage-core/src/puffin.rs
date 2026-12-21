@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(feature = "native")]
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
@@ -268,9 +269,17 @@ pub fn read(data: &[u8]) -> Result<Vec<Blob>> {
     Ok(blobs)
 }
 
+#[cfg(not(feature = "native"))]
+fn zstd_unavailable() -> IceAgeError {
+    IceAgeError::Puffin("the zstd codec needs the `native` feature of iceage-core".into())
+}
+
 fn compress(codec: Option<&str>, data: &[u8]) -> Result<Vec<u8>> {
     match codec {
         None => Ok(data.to_vec()),
+        #[cfg(not(feature = "native"))]
+        Some("zstd") => Err(zstd_unavailable()),
+        #[cfg(feature = "native")]
         Some("zstd") => {
             let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3)
                 .map_err(|e| IceAgeError::Puffin(format!("zstd init failed: {e}")))?;
@@ -297,6 +306,9 @@ fn decompress(codec: Option<&str>, data: &[u8], max_bytes: usize) -> Result<Vec<
             }
             Ok(data.to_vec())
         }
+        #[cfg(not(feature = "native"))]
+        Some("zstd") => Err(zstd_unavailable()),
+        #[cfg(feature = "native")]
         Some("zstd") => {
             let decoder = zstd::stream::Decoder::new(data)
                 .map_err(|e| IceAgeError::Puffin(format!("zstd decode init failed: {e}")))?;
@@ -320,6 +332,7 @@ fn decompress(codec: Option<&str>, data: &[u8], max_bytes: usize) -> Result<Vec<
 mod tests {
     use super::*;
 
+    #[cfg(feature = "native")] // zstd codec
     #[test]
     fn puffin_round_trip_and_pyiceberg_metadata() {
         let mut props = BTreeMap::new();
@@ -369,6 +382,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native")] // zstd codec
     #[test]
     fn puffin_rejects_bad_magic_lz4_and_corrupt_offsets() {
         assert!(read(b"short").is_err());
@@ -397,6 +411,7 @@ mod tests {
             .contains("corrupt Puffin blob range"));
     }
 
+    #[cfg(feature = "native")] // zstd codec
     #[test]
     fn puffin_blocks_decompression_bomb() {
         // 65 MiB of zeros compresses tiny in zstd, must fail MAX_DECOMPRESSED_BYTES check.
@@ -407,6 +422,7 @@ mod tests {
         assert!(err.contains("exceeds"), "unexpected error: {err}");
     }
 
+    #[cfg(feature = "native")] // zstd codec
     #[test]
     fn puffin_blocks_multi_blob_amplification_bomb() {
         // 4 x 32 MiB = 128 MiB cumulative (> 64 MiB MAX_DECOMPRESSED_BYTES)

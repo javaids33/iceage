@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+  <!-- a dark low-poly ice field, the night version of glacier.svg; sits behind the frosted cards so the glass has something to refract -->
+  <g stroke="#5cc8f0" stroke-opacity=".14" stroke-width="1">
+    <polygon points="0,0 360,0 220,240" fill="#10315c"/>
+    <polygon points="360,0 220,240 520,300" fill="#0c274c"/>
+    <polygon points="360,0 760,0 520,300" fill="#123562"/>
+    <polygon points="760,0 520,300 880,260" fill="#0a2244"/>
+    <polygon points="760,0 1120,0 880,260" fill="#103059"/>
+    <polygon points="1120,0 880,260 1240,320" fill="#0b2549"/>
+    <polygon points="1120,0 1440,0 1240,320" fill="#11345f"/>
+    <polygon points="1440,0 1240,320 1440,420" fill="#091f3f"/>
+    <polygon points="0,0 220,240 0,380" fill="#0d2a50"/>
+    <polygon points="0,380 220,240 300,560" fill="#11335e"/>
+    <polygon points="220,240 520,300 300,560" fill="#0a2141"/>
+    <polygon points="520,300 300,560 640,620" fill="#10315b"/>
+    <polygon points="520,300 880,260 640,620" fill="#0c264a"/>
+    <polygon points="880,260 640,620 1000,600" fill="#113461"/>
+    <polygon points="880,260 1240,320 1000,600" fill="#0a2244"/>
+    <polygon points="1240,320 1000,600 1440,700" fill="#0f2f58"/>
+    <polygon points="1240,320 1440,420 1440,700" fill="#0d284d"/>
+    <polygon points="0,380 300,560 0,820" fill="#0b2447"/>
+    <polygon points="300,560 0,820 0,900 340,900" fill="#10325d"/>
+    <polygon points="300,560 640,620 340,900" fill="#0d294f"/>
+    <polygon points="640,620 340,900 760,900" fill="#123663"/>
+    <polygon points="640,620 1000,600 760,900" fill="#0a2345"/>
+    <polygon points="1000,600 760,900 1160,900" fill="#10315c"/>
+    <polygon points="1000,600 1440,700 1160,900" fill="#0c274b"/>
+    <polygon points="1440,700 1160,900 1440,900" fill="#123562"/>
+  </g>
+</svg>

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use iceage_core::bundle::{Bundle, GitProvenance, Manifest};
-use iceage_core::keyring::{verify_bundle, KeyStatus, Keyring};
+use iceage_core::keyring::{verify_bundle, Keyring};
 use iceage_core::plugin::PluginExecutor;
 use iceage_core::security::validate_identifier;
 use iceage_core::{IceAgeError, Result};
@@ -31,19 +31,13 @@ use crate::guardrails::{
 use crate::hooks::{HookContext, HookEngine};
 use crate::workflows::{WorkflowBundleContext, WorkflowEngine, WorkflowRunWithSteps};
 
-/// PR states. `OUT_OF_DATE` means `main` moved after the PR branch was built; the branch must be
-/// rebuilt ("Update branch") before it can merge.
-pub const PR_AWAITING_REVIEW: &str = "AWAITING_REVIEW";
-pub const PR_CHECKS_FAILING: &str = "CHECKS_FAILING";
-pub const PR_OUT_OF_DATE: &str = "OUT_OF_DATE";
-pub const PR_READY: &str = "READY";
-pub const PR_MERGED: &str = "MERGED";
-pub const PR_CLOSED: &str = "CLOSED";
-pub const PR_REJECTED: &str = "REJECTED";
-
-pub fn is_open_status(status: &str) -> bool {
-    !matches!(status, PR_MERGED | PR_CLOSED | PR_REJECTED)
-}
+/// PR states and the storage-free rules around them live in `iceage_core::pr_rules`, shared with
+/// the browser playground.
+pub use iceage_core::pr_rules::{
+    approver_names, derive_status, is_open_status, parse_approvals, unified_diff, Approval,
+    PR_AWAITING_REVIEW, PR_CHECKS_FAILING, PR_CLOSED, PR_MERGED, PR_OUT_OF_DATE, PR_READY,
+    PR_REJECTED,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeDiffEntry {
@@ -95,56 +89,6 @@ pub struct PrDetails {
     pub diff_summary: PrDiffSummary,
     pub blast_radius: BTreeMap<String, BlastRadiusReport>,
     pub workflow_runs: Vec<WorkflowRunWithSteps>,
-}
-
-/// One approval. Stored as objects; older databases stored plain approver names.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Approval {
-    pub approver: String,
-    #[serde(default)]
-    pub approved_at: Option<String>,
-}
-
-pub fn parse_approvals(v: &serde_json::Value) -> Vec<Approval> {
-    v.as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|it| match it {
-                    serde_json::Value::String(s) => Some(Approval {
-                        approver: s.clone(),
-                        approved_at: None,
-                    }),
-                    other => serde_json::from_value::<Approval>(other.clone()).ok(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub fn approver_names(v: &serde_json::Value) -> Vec<String> {
-    parse_approvals(v).into_iter().map(|a| a.approver).collect()
-}
-
-/// Status of an open PR from its latest evaluation.
-pub fn derive_status(
-    report: Option<&GuardrailReport>,
-    gate_failures: &[String],
-    workflows_passed: bool,
-) -> &'static str {
-    if !gate_failures.is_empty() || !workflows_passed {
-        return PR_CHECKS_FAILING;
-    }
-    match report {
-        Some(r) if !r.violations.is_empty() => {
-            if r.violations.iter().all(is_review_pending) {
-                PR_AWAITING_REVIEW
-            } else {
-                PR_CHECKS_FAILING
-            }
-        }
-        _ => PR_READY,
-    }
 }
 
 pub struct CicdContext<'a> {
@@ -856,13 +800,7 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
 
     let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone()).unwrap_or_default();
     let policy = resolve_guardrail(db, &pr.catalog_id, &targets)?;
-    if policy.require_independent_approver && approver_clean.eq_ignore_ascii_case(pr.author.trim())
-    {
-        return Err(IceAgeError::Forbidden(format!(
-            "self-approval forbidden: PR #{} author '{}' cannot approve their own PR (require_independent_approver is enabled)",
-            pr.number, pr.author
-        )));
-    }
+    iceage_core::pr_rules::check_self_approval(&policy, pr.number, &pr.author, approver_clean)?;
 
     let mut approvals = parse_approvals(&pr.approvals_json);
     if !approvals.iter().any(|a| a.approver == approver_clean) {
@@ -888,7 +826,9 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
             .map(|g| g.violations.clone())
             .unwrap_or_default();
         let (bundle_signed, signer_status, signature_error) =
-            infer_signer_state_from_guardrails(diff_summary.guardrails.as_ref());
+            iceage_core::guardrails::infer_signer_state_from_report(
+                diff_summary.guardrails.as_ref(),
+            );
         let prev_had_gate_violation = prev_violations
             .iter()
             .any(|v| v.rule == "require_gates_pass");
@@ -945,32 +885,6 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
 
     db.upsert_pull_request(&pr)?;
     Ok(pr)
-}
-
-fn infer_signer_state_from_guardrails(
-    prev_report: Option<&GuardrailReport>,
-) -> (bool, Option<KeyStatus>, Option<String>) {
-    let Some(rep) = prev_report else {
-        return (false, None, None);
-    };
-    for v in &rep.violations {
-        if v.rule == "require_active_signer" {
-            return (true, Some(KeyStatus::HistoricalVerifyOnly), None);
-        }
-        if v.rule == "require_signed_bundle" {
-            if v.message.contains("REVOKED") {
-                return (true, Some(KeyStatus::Revoked), None);
-            }
-            if v.message.contains("not registered") {
-                return (true, None, None);
-            }
-            if let Some(err) = v.message.strip_prefix("bundle signature invalid: ") {
-                return (false, None, Some(err.to_string()));
-            }
-            return (false, None, None);
-        }
-    }
-    (true, Some(KeyStatus::Active), None)
 }
 
 /// Targets whose `main` moved since the PR branch was built: `(target, built_on, main_now)`.
@@ -1581,53 +1495,6 @@ fn compute_code_diffs(
         }
     }
     diffs
-}
-
-/// Produce a clean LCS-backed unified diff between two text strings.
-pub fn unified_diff(label_a: &str, text_a: &str, label_b: &str, text_b: &str) -> String {
-    let a: Vec<&str> = text_a.lines().collect();
-    let b: Vec<&str> = text_b.lines().collect();
-    if a == b {
-        return String::new();
-    }
-
-    let n = a.len();
-    let m = b.len();
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-
-    let mut out = format!("--- {label_a}\n+++ {label_b}\n@@ -1,{n} +1,{m} @@\n");
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push_str(&format!(" {}\n", a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push_str(&format!("-{}\n", a[i]));
-            i += 1;
-        } else {
-            out.push_str(&format!("+{}\n", b[j]));
-            j += 1;
-        }
-    }
-    while i < n {
-        out.push_str(&format!("-{}\n", a[i]));
-        i += 1;
-    }
-    while j < m {
-        out.push_str(&format!("+{}\n", b[j]));
-        j += 1;
-    }
-    out
 }
 
 #[cfg(test)]

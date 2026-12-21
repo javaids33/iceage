@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# `native` (default) adds the pieces that do not build for `wasm32-unknown-unknown`: the zstd
+# Puffin codec (C library) and the HashiCorp Vault Transit signer (HTTP client). Native builds are
+# unchanged. `iceage-playground` uses `default-features = false` to run the rest in a browser.
+default = ["native"]
+native = ["dep:reqwest", "dep:zstd"]
+
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
@@ -12,14 +19,14 @@ ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-zstd = { workspace = true }
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -244,9 +244,9 @@ export const PluginsTab: React.FC<PluginsTabProps> = ({
                       {execResult.checks.map((c, idx) => (
                         <div key={idx} className="flex-row text-sm">
                           {c.ok ? (
-                            <CheckCircle2 size={14} color="#3fb950" />
+                            <CheckCircle2 size={14} color="var(--accent-green)" />
                           ) : (
-                            <XCircle size={14} color="#f85149" />
+                            <XCircle size={14} color="var(--accent-red)" />
                           )}
                           <span className="mono" style={{ fontWeight: 600 }}>
                             {c.name}

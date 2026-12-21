@@ -1,0 +1,37 @@
+WEBVTT
+
+1
+00:00:00.047 --> 00:00:05.023
+Find the v1 commit
+Do: With mart.orders_revenue selected, look at the commit list: main is the v2.0.0 merge. Find commit 183039448665, tagged release_v1_0 and still on lts_v1, and click its Revert button.
+
+2
+00:00:05.023 --> 00:00:10.000
+What IceAge did: Each Iceberg snapshot is a commit, and IceAge stores the signed code version that produced it next to the data.
+
+3
+00:00:10.016 --> 00:00:15.219
+Give a reason and revert
+Do: In the dialog, type a reason (the recording used "Roll back v2.0.0: avg_order_value is not signed off by finance yet") and click Revert.
+
+4
+00:00:15.219 --> 00:00:26.969
+What IceAge did: main moved back to the v1 snapshot in one commit: data and the code that produced it are restored together. No snapshots were deleted, so v2.0.0 can be restored the same way.
+
+5
+00:00:26.969 --> 00:00:32.141
+Check the data
+Do: Under Namespaces & Assets, pick mart → orders_revenue, open Data Preview & SQL and click Run SQL.
+
+6
+00:00:32.141 --> 00:00:44.969
+What IceAge did: The table is back to day, orders, revenue.
+
+7
+00:00:44.984 --> 00:00:50.203
+Check the audit log
+Do: Open Access & Audit in Settings and find the table.revert event.
+
+8
+00:00:50.203 --> 00:00:59.359
+What IceAge did: The reason is stored with the event, alongside who reverted and which snapshot main went back to.

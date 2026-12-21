@@ -8,6 +8,7 @@ members = [
     "crates/iceage-ops",
     "crates/iceage-server",
     "crates/iceage-cli",
+    "crates/iceage-playground",
 ]
 
 [workspace.package]
@@ -66,3 +67,12 @@ async-trait = "0.1"
 bytes = "1"
 tempfile = "3"
 url = "2"
+
+# Size-tuned build for the browser playground (`cargo build --profile wasm-release --target
+# wasm32-unknown-unknown -p iceage-playground`). Native builds keep using `release`.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

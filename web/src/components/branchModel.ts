@@ -208,13 +208,14 @@ export function buildTopology(
 }
 
 export const ROLE_COLORS: Record<string, string> = {
-  production: '#58a6ff',
-  lts: '#a371f7',
-  candidate: '#3fb950',
-  branch: '#d29922',
-  quarantined: '#f85149',
-  release_tag: '#e3b341',
-  unreferenced: '#6e7681',
+  // Theme variables, so the graph reads on both themes (dark values are unchanged).
+  production: 'var(--accent-blue)',
+  lts: 'var(--accent-purple)',
+  candidate: 'var(--accent-green)',
+  branch: 'var(--accent-yellow)',
+  quarantined: 'var(--accent-red)',
+  release_tag: 'var(--graph-tag)',
+  unreferenced: 'var(--text-muted)',
 };
 
 export function roleColor(role: string): string {

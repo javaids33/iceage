@@ -104,11 +104,30 @@ function hashPrNumber(): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+const THEME_KEY = 'iceage.theme';
+
+/**
+ * Dark in the product. Demo builds (and any flavour built in demo mode, such as the playground)
+ * start in __ICEAGE_DEMO_THEME__ (light) and remember the visitor's choice.
+ */
+function initialTheme(): 'dark' | 'light' {
+  if (__ICEAGE_DEMO__) {
+    try {
+      const saved = window.localStorage.getItem(THEME_KEY);
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      /* storage unavailable */
+    }
+    return __ICEAGE_DEMO_THEME__;
+  }
+  return 'dark';
+}
+
 /** Minimum gap between focus-triggered refreshes. */
 const FOCUS_REFRESH_MIN_MS = 5000;
 
 export const App: React.FC = () => {
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [theme, setTheme] = useState<'dark' | 'light'>(initialTheme);
   const [activeTab, setActiveTabState] = useState<NavTabId>(initialTab);
   const setActiveTab = useCallback((tab: NavTabId) => {
     setActiveTabState(tab);
@@ -183,6 +202,13 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    if (__ICEAGE_DEMO__) {
+      try {
+        window.localStorage.setItem(THEME_KEY, theme);
+      } catch {
+        /* storage unavailable */
+      }
+    }
   }, [theme]);
 
   const loadEnterpriseData = useCallback(async (opts?: { silent?: boolean }) => {

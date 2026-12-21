@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="IceAge Icon">
+  <defs>
+    <linearGradient id="bg-arctic" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1526" />
+      <stop offset="100%" stop-color="#07101d" />
+    </linearGradient>
+    <linearGradient id="peak-lit" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#f0f9ff" />
+      <stop offset="100%" stop-color="#bae6fd" />
+    </linearGradient>
+    <linearGradient id="peak-mid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="peak-shade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </linearGradient>
+    <linearGradient id="submerged-hull" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0c4a6e" />
+      <stop offset="55%" stop-color="#0e3a5c" />
+      <stop offset="100%" stop-color="#08243d" />
+    </linearGradient>
+    <linearGradient id="water-line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0" />
+      <stop offset="20%" stop-color="#7dd3fc" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#e0f2fe" stop-opacity="1" />
+      <stop offset="80%" stop-color="#7dd3fc" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded dark Arctic badge -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg-arctic)" stroke="#1e3a5f" stroke-width="1.5" />
+
+  <!-- Subtle underwater ambient tint -->
+  <path d="M3 30 H61 V48 A13 13 0 0 1 48 61 H16 A13 13 0 0 1 3 48 Z" fill="#071e34" opacity="0.7" />
+
+  <!-- Above-waterline crystalline faceted iceberg peak -->
+  <!-- Left sunlit facet -->
+  <polygon points="32,7 22,20 13,30 27,30 32,19" fill="url(#peak-lit)" />
+  <!-- Center-right bright facet -->
+  <polygon points="32,7 32,19 27,30 39,30 41,21" fill="url(#peak-mid)" />
+  <!-- Far-right shadowed crystal facet -->
+  <polygon points="32,7 41,21 39,30 51,30 45,19" fill="url(#peak-shade)" />
+  <!-- Secondary shoulder crystal left -->
+  <polygon points="22,20 17,22 13,30" fill="#e0f2fe" opacity="0.85" />
+
+  <!-- Submerged iceberg base -->
+  <polygon points="13,30 51,30 48,44 37,56 26,56 16,43" fill="url(#submerged-hull)" stroke="#1d6fa5" stroke-width="1" />
+  <!-- Submerged facet highlights -->
+  <polygon points="13,30 27,30 26,56 16,43" fill="#0369a1" opacity="0.35" />
+  <polygon points="39,30 51,30 48,44 37,56" fill="#082f49" opacity="0.65" />
+
+  <!-- Crisp Arctic waterline -->
+  <line x1="7" y1="30" x2="57" y2="30" stroke="url(#water-line)" stroke-width="1.8" stroke-linecap="round" />
+
+  <!-- Etched Git commit/branch graph inside submerged iceberg base -->
+  <!-- Main trunk -->
+  <line x1="27" y1="33" x2="27" y2="53" stroke="#7dd3fc" stroke-width="2" stroke-linecap="round" />
+  <!-- Branch arc out & merge back -->
+  <path d="M27,37 C34,37 38,39 38,43 C38,47 33,49 27,49" fill="none" stroke="#34d399" stroke-width="1.8" stroke-linecap="round" />
+
+  <!-- Commit & merge dots -->
+  <circle cx="27" cy="37" r="2.3" fill="#e0f2fe" stroke="#0c4a6e" stroke-width="0.9" />
+  <circle cx="38" cy="43" r="2.3" fill="#34d399" stroke="#0c4a6e" stroke-width="0.9" />
+  <circle cx="27" cy="49" r="2.6" fill="#38bdf8" stroke="#f0f9ff" stroke-width="1.1" />
+  <circle cx="27" cy="53" r="1.8" fill="#bae6fd" />
+</svg>

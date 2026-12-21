@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- **Recorded replay demo** at `/demo/` on the landing site. It is the real web UI built with
+  `npm run build:demo` (Vite mode `demo`, base `/demo/`, output `site/demo/`), whose API client
+  answers from `web/src/demo/recording.json` instead of a server. `scripts/record-demo.py` writes
+  that file from a real run on a fresh `demo seed-multibranch`: every GET the UI makes in 12 states,
+  and the real status and body of each action (merge refused 422, admin fast-forward refused 409,
+  self-approval refused 403, approval, merge, LTS refresh, revert with a reason, and adopting a
+  table written by PyIceberg). Requests that were not recorded say so and change nothing. Guided
+  tours: `#/tour/ship-v2`, `blocked-hotfix`, `no-self-approval`, `revert`, `branches`, `adopt`.
+  In demo builds all API calls go through one transport function (`web/src/demo/transport.ts`), so
+  another in-browser engine can replace the recording. Normal builds are byte-for-byte unchanged.
+- **Light theme for the demo.** Demo builds open in the light theme (`__ICEAGE_DEMO_THEME__`);
+  a visitor's choice is kept in `localStorage`. Normal builds still open dark. Light-theme colours
+  were raised to WCAG AA (4.5:1) and the commit graph, lineage graph and branch roles now use theme
+  variables, so both themes are readable. The dark theme renders pixel-identical.
+- **Tour videos.** `scripts/record-tour-videos.py` records each guided tour from the demo build
+  with Playwright, in the light theme, to `site/assets/video/<id>.webm` (VP8, 1280x720, no audio)
+  with a poster `<id>.jpg` and WebVTT captions `captions/<id>.vtt` taken from the tour text.
+- **Landing screenshots** in `site/assets/screens/` were retaken from the demo build in the light
+  theme at 2880x1800.
+
 ## v0.1.0 (first public release)
 
 IceAge brings git-style commit history, branches, pull requests, CI checks, releases and rollbacks

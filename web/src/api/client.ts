@@ -175,7 +175,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   let res: Response;
   try {
-    res = await fetch(path, { ...init, headers });
+    // Demo builds (`npm run build:demo`) answer every call through one pluggable transport
+    // (src/demo/transport.ts); normal builds compile this to a plain fetch.
+    res = await (__ICEAGE_DEMO__
+      ? import('../demo/transport').then((m) => m.demoFetch(path, { ...init, headers }))
+      : fetch(path, { ...init, headers }));
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Network error';
     throw new ApiError(`Request failed (${path}): ${msg}`, 0, 'NETWORK_ERROR');

@@ -1,0 +1,46 @@
+WEBVTT
+
+1
+00:00:00.047 --> 00:00:04.266
+Open PR #1
+Do: Read PR #1. Scroll to "Sample of rows this PR produces".
+
+2
+00:00:04.266 --> 00:00:08.484
+What IceAge did: IceAge built the branch feat_v2_enrichment on its own Iceberg branch and compared it with main using EXCEPT ALL. The reviewer sees the rows the change produces: each day gains avg_order_value (200, 300, 500), not just a code diff.
+
+3
+00:00:08.500 --> 00:00:13.672
+Approve as the reviewer
+Do: You are acting as data-steward. Click Approve.
+
+4
+00:00:13.672 --> 00:00:17.984
+What IceAge did: data-steward is not the author, so the approval counts. It is stored on the PR with a timestamp and written to the hash-chained audit log.
+
+5
+00:00:17.984 --> 00:00:23.172
+Merge
+Do: Click Fast-forward merge.
+
+6
+00:00:23.172 --> 00:00:27.484
+What IceAge did: Checks passed and the PR is approved, so main of mart.orders_revenue moves to the branch snapshot. Data and the signed code that produced it move together in one Iceberg commit.
+
+7
+00:00:27.484 --> 00:00:32.672
+Refresh the v1-lts channel
+Do: Select v1-lts, then click Refresh LTS view.
+
+8
+00:00:32.672 --> 00:00:42.469
+What IceAge did: v1-lts is a compatibility view over main that projects only the v1 columns. The refresh succeeded, so its 3 registered consumers keep their contract.
+
+9
+00:00:42.484 --> 00:00:47.656
+Compare the two tables
+Do: Under Namespaces & Assets, pick mart → orders_revenue_v1_lts, open Data Preview & SQL and click Run SQL. Then do the same for mart → orders_revenue.
+
+10
+00:00:47.656 --> 00:01:12.641
+What IceAge did: The LTS view returns day, orders, revenue. Main returns those plus avg_order_value. Old readers are not broken by a release: this is an LTS table.

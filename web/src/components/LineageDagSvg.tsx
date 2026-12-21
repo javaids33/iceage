@@ -134,7 +134,7 @@ export const LineageDagSvg: React.FC<LineageDagSvgProps> = ({
             refY="4"
             orient="auto"
           >
-            <path d="M0,0 L8,4 L0,8 Z" fill="#6e7681" />
+            <path d="M0,0 L8,4 L0,8 Z" fill="var(--text-muted)" />
           </marker>
           <marker
             id="lineage-arrow-hot"
@@ -144,7 +144,7 @@ export const LineageDagSvg: React.FC<LineageDagSvgProps> = ({
             refY="4"
             orient="auto"
           >
-            <path d="M0,0 L8,4 L0,8 Z" fill="#f85149" />
+            <path d="M0,0 L8,4 L0,8 Z" fill="var(--accent-red)" />
           </marker>
         </defs>
 
@@ -165,12 +165,12 @@ export const LineageDagSvg: React.FC<LineageDagSvgProps> = ({
               <path
                 d={`M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`}
                 fill="none"
-                stroke={isHot ? '#f85149' : '#484f58'}
+                stroke={isHot ? 'var(--accent-red)' : 'var(--graph-edge)'}
                 strokeWidth={isHot ? 2.4 : 1.6}
                 markerEnd={isHot ? 'url(#lineage-arrow-hot)' : 'url(#lineage-arrow)'}
               />
               {edge.alias && (
-                <text x={cx} y={(y1 + y2) / 2 - 5} fontSize={10} fill="#8b949e" textAnchor="middle">
+                <text x={cx} y={(y1 + y2) / 2 - 5} fontSize={10} fill="var(--text-secondary)" textAnchor="middle">
                   {edge.alias}
                 </text>
               )}
@@ -183,19 +183,19 @@ export const LineageDagSvg: React.FC<LineageDagSvgProps> = ({
           const isDirect = directSet.has(node.fqn);
           const isTrans = !isDirect && transSet.has(node.fqn);
           const border = isSelected
-            ? '#58a6ff'
+            ? 'var(--accent-blue)'
             : isDirect
-              ? '#d29922'
+              ? 'var(--accent-yellow)'
               : isTrans
-                ? '#f85149'
-                : '#30363d';
+                ? 'var(--accent-red)'
+                : 'var(--border-default)';
           const fill = isSelected
-            ? 'rgba(88, 166, 255, 0.14)'
+            ? 'var(--graph-node-sel-bg)'
             : isDirect
-              ? 'rgba(210, 153, 34, 0.12)'
+              ? 'var(--graph-node-warn-bg)'
               : isTrans
-                ? 'rgba(248, 81, 73, 0.12)'
-                : 'rgba(22, 27, 34, 0.85)';
+                ? 'var(--graph-node-hot-bg)'
+                : 'var(--graph-node-bg)';
 
           return (
             <g
@@ -219,11 +219,11 @@ export const LineageDagSvg: React.FC<LineageDagSvgProps> = ({
                 fontSize={12.5}
                 fontWeight={600}
                 fontFamily="ui-monospace, Menlo, Consolas, monospace"
-                fill="#f0f6fc"
+                fill="var(--text-primary)"
               >
                 {node.fqn.length > 25 ? `${node.fqn.slice(0, 24)}…` : node.fqn}
               </text>
-              <text x={x + 10} y={y + 40} fontSize={10.5} fill="#8b949e">
+              <text x={x + 10} y={y + 40} fontSize={10.5} fill="var(--text-secondary)">
                 {node.catalog_id} · {node.node_type}
                 {node.hold ? ' · HOLD' : ''}
               </text>

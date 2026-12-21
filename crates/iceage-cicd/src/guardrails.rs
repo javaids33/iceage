@@ -1,263 +1,53 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! Guardrails backed by the state database. The rules themselves live in
+//! [`iceage_core::guardrails`] (pure, shared with the browser playground); these wrappers load the
+//! stored policies and call them.
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
 
-use iceage_core::bundle::GitProvenance;
-use iceage_core::keyring::KeyStatus;
-use iceage_core::{IceAgeError, Result};
+use iceage_core::guardrails::{self as rules, SchemaFieldRef};
+use iceage_core::Result;
 use iceage_storage::db::{GuardrailRecord, StateDb};
 use iceage_storage::iceberg::IcebergSchema;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColumnDiff {
-    pub name: String,
-    pub data_type: String,
-    pub required: bool,
-}
+pub use iceage_core::guardrails::{
+    detect_weakened_checks, is_review_pending, validate_schema_change_policy, validate_scope,
+    ColumnDiff, GuardrailEvalInput, GuardrailReport, GuardrailViolation, SchemaDiff,
+    TargetGuardrailInput, TypeChange, UpsertGuardrailRequest,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TypeChange {
-    pub column: String,
-    pub from_type: String,
-    pub to_type: String,
-    pub breaking: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchemaDiff {
-    pub added_columns: Vec<ColumnDiff>,
-    pub removed_columns: Vec<ColumnDiff>,
-    pub type_changes: Vec<TypeChange>,
-    pub nullability_tightened: Vec<String>,
-    pub renamed_candidates: Vec<(String, String)>,
-    pub has_breaking_changes: bool,
-    pub has_any_changes: bool,
-    /// `"none" | "additive_nullable" | "breaking"`
-    pub classification: String,
-}
-
-impl SchemaDiff {
-    pub fn none() -> Self {
-        Self {
-            classification: "none".to_string(),
-            ..Default::default()
-        }
-    }
+fn field_refs(schema: &IcebergSchema) -> Vec<SchemaFieldRef<'_>> {
+    schema
+        .fields
+        .iter()
+        .map(|f| SchemaFieldRef {
+            name: &f.name,
+            field_type: &f.field_type,
+            required: f.required,
+        })
+        .collect()
 }
 
 pub fn compute_schema_diff(
     base: Option<&IcebergSchema>,
     head: Option<&IcebergSchema>,
 ) -> SchemaDiff {
-    let (Some(b), Some(h)) = (base, head) else {
-        return SchemaDiff::none();
-    };
-
-    let base_map: BTreeMap<&str, _> = b.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-    let head_map: BTreeMap<&str, _> = h.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-
-    let mut added_columns = Vec::new();
-    let mut removed_columns = Vec::new();
-    let mut type_changes = Vec::new();
-    let mut nullability_tightened = Vec::new();
-    let mut has_breaking = false;
-
-    for f in &h.fields {
-        let h_type = format_iceberg_type(&f.field_type);
-        match base_map.get(f.name.as_str()) {
-            None => {
-                if f.required {
-                    has_breaking = true;
-                }
-                added_columns.push(ColumnDiff {
-                    name: f.name.clone(),
-                    data_type: h_type,
-                    required: f.required,
-                });
-            }
-            Some(bf) => {
-                let b_type = format_iceberg_type(&bf.field_type);
-                if b_type != h_type {
-                    let breaking = !is_widening_type_change(&b_type, &h_type);
-                    if breaking {
-                        has_breaking = true;
-                    }
-                    type_changes.push(TypeChange {
-                        column: f.name.clone(),
-                        from_type: b_type,
-                        to_type: h_type,
-                        breaking,
-                    });
-                }
-                if !bf.required && f.required {
-                    has_breaking = true;
-                    nullability_tightened.push(f.name.clone());
-                }
-            }
-        }
-    }
-
-    for f in &b.fields {
-        if !head_map.contains_key(f.name.as_str()) {
-            has_breaking = true;
-            removed_columns.push(ColumnDiff {
-                name: f.name.clone(),
-                data_type: format_iceberg_type(&f.field_type),
-                required: f.required,
-            });
-        }
-    }
-
-    // Heuristic rename detection when columns are both removed and added with matching type
-    let mut renamed_candidates = Vec::new();
-    for rem in &removed_columns {
-        if let Some(add) = added_columns.iter().find(|a| a.data_type == rem.data_type) {
-            renamed_candidates.push((rem.name.clone(), add.name.clone()));
-        }
-    }
-
-    let has_any = !added_columns.is_empty()
-        || !removed_columns.is_empty()
-        || !type_changes.is_empty()
-        || !nullability_tightened.is_empty();
-
-    let classification = if !has_any {
-        "none"
-    } else if has_breaking {
-        "breaking"
-    } else {
-        "additive_nullable"
-    }
-    .to_string();
-
-    SchemaDiff {
-        added_columns,
-        removed_columns,
-        type_changes,
-        nullability_tightened,
-        renamed_candidates,
-        has_breaking_changes: has_breaking,
-        has_any_changes: has_any,
-        classification,
-    }
-}
-
-fn format_iceberg_type(v: &serde_json::Value) -> String {
-    match v.as_str() {
-        Some(s) => s.trim().to_ascii_lowercase(),
-        None => v.to_string(),
-    }
-}
-
-fn is_widening_type_change(from_t: &str, to_t: &str) -> bool {
-    matches!(
-        (from_t, to_t),
-        ("int", "long")
-            | ("float", "double")
-            | ("date", "timestamp")
-            | ("date", "timestamptz")
-            | ("timestamp", "timestamptz")
-    )
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpsertGuardrailRequest {
-    pub scope: String,
-    #[serde(default = "default_true")]
-    pub require_signed_bundle: bool,
-    #[serde(default)]
-    pub require_active_signer: bool,
-    #[serde(default = "default_true")]
-    pub require_gates_pass: bool,
-    #[serde(default = "default_schema_policy")]
-    pub schema_change_policy: String,
-    #[serde(default)]
-    pub max_row_delta_percent: Option<f64>,
-    #[serde(default)]
-    pub require_git_clean: bool,
-    #[serde(default = "default_branch_age")]
-    pub max_branch_age_hours: i64,
-    #[serde(default)]
-    pub require_approvals: i64,
-    #[serde(default)]
-    pub require_independent_approver: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_schema_policy() -> String {
-    "require_approval".to_string()
-}
-fn default_branch_age() -> i64 {
-    24
-}
-
-pub fn validate_scope(scope: &str) -> Result<&str> {
-    let trimmed = scope.trim();
-    if trimmed == "global"
-        || trimmed.starts_with("catalog:") && trimmed.len() > "catalog:".len()
-        || trimmed.starts_with("ns:") && trimmed.len() > "ns:".len()
-        || trimmed.starts_with("table:") && trimmed.len() > "table:".len()
-    {
-        return Ok(trimmed);
-    }
-    Err(IceAgeError::InvalidInput(format!(
-        "invalid guardrail scope {scope:?} (expected global, catalog:<id>, ns:<ns>, or table:<fqn>)"
-    )))
-}
-
-pub fn validate_schema_change_policy(policy: &str) -> Result<&str> {
-    match policy {
-        "allow" | "require_approval" | "block_breaking" => Ok(policy),
-        other => Err(IceAgeError::InvalidInput(format!(
-            "invalid schema_change_policy {other:?} (expected allow|require_approval|block_breaking)"
-        ))),
-    }
+    let b = base.map(field_refs);
+    let h = head.map(field_refs);
+    rules::compute_field_diff(b.as_deref(), h.as_deref())
 }
 
 pub fn upsert_guardrail(db: &StateDb, req: UpsertGuardrailRequest) -> Result<GuardrailRecord> {
     let scope = validate_scope(&req.scope)?.to_string();
-    let policy = validate_schema_change_policy(&req.schema_change_policy)?.to_string();
-    if req.max_branch_age_hours <= 0 {
-        return Err(IceAgeError::InvalidInput(
-            "max_branch_age_hours must be > 0".into(),
-        ));
-    }
-    if req.require_approvals < 0 {
-        return Err(IceAgeError::InvalidInput(
-            "require_approvals must be >= 0".into(),
-        ));
-    }
-    if let Some(pct) = req.max_row_delta_percent {
-        if pct < 0.0 || !pct.is_finite() {
-            return Err(IceAgeError::InvalidInput(
-                "max_row_delta_percent must be >= 0".into(),
-            ));
-        }
-    }
-
     let existing_id = db
         .list_guardrails()?
         .into_iter()
         .find(|g| g.scope == scope)
         .map(|g| g.id);
-
-    let rec = GuardrailRecord {
-        id: existing_id.unwrap_or_else(StateDb::new_id),
-        scope,
-        require_signed_bundle: req.require_signed_bundle,
-        require_active_signer: req.require_active_signer,
-        require_gates_pass: req.require_gates_pass,
-        schema_change_policy: policy,
-        max_row_delta_percent: req.max_row_delta_percent,
-        require_git_clean: req.require_git_clean,
-        max_branch_age_hours: req.max_branch_age_hours,
-        require_approvals: req.require_approvals,
-        require_independent_approver: req.require_independent_approver,
-        updated_at: Utc::now().to_rfc3339(),
-    };
+    let rec = rules::guardrail_from_request(
+        req,
+        existing_id.unwrap_or_else(StateDb::new_id),
+        Utc::now().to_rfc3339(),
+    )?;
     db.upsert_guardrail(&rec)?;
     Ok(rec)
 }
@@ -269,45 +59,11 @@ pub fn resolve_guardrail_for_target(
     catalog_id: &str,
     target_fqn: Option<&str>,
 ) -> Result<GuardrailRecord> {
-    let all = db.list_guardrails()?;
-    let by_scope: BTreeMap<&str, &GuardrailRecord> =
-        all.iter().map(|g| (g.scope.as_str(), g)).collect();
-
-    if let Some(fqn) = target_fqn {
-        let tbl_scope = format!("table:{fqn}");
-        if let Some(g) = by_scope.get(tbl_scope.as_str()) {
-            return Ok((*g).clone());
-        }
-        if let Some((ns, _)) = fqn.rsplit_once('.') {
-            let ns_scope = format!("ns:{ns}");
-            if let Some(g) = by_scope.get(ns_scope.as_str()) {
-                return Ok((*g).clone());
-            }
-        }
-    }
-
-    let cat_scope = format!("catalog:{catalog_id}");
-    if let Some(g) = by_scope.get(cat_scope.as_str()) {
-        return Ok((*g).clone());
-    }
-    if let Some(g) = by_scope.get("global") {
-        return Ok((*g).clone());
-    }
-
-    Ok(GuardrailRecord {
-        id: "guardrail-default".into(),
-        scope: "global".into(),
-        require_signed_bundle: true,
-        require_active_signer: false,
-        require_gates_pass: true,
-        schema_change_policy: "require_approval".into(),
-        max_row_delta_percent: None,
-        require_git_clean: false,
-        max_branch_age_hours: 24,
-        require_approvals: 0,
-        require_independent_approver: false,
-        updated_at: Utc::now().to_rfc3339(),
-    })
+    Ok(rules::resolve_for_target(
+        &db.list_guardrails()?,
+        catalog_id,
+        target_fqn,
+    ))
 }
 
 /// Resolve effective guardrail across all PR targets (most specific per target, taking the
@@ -317,500 +73,21 @@ pub fn resolve_guardrail(
     catalog_id: &str,
     targets: &[String],
 ) -> Result<GuardrailRecord> {
-    if targets.is_empty() {
-        return resolve_guardrail_for_target(db, catalog_id, None);
-    }
-    if targets.len() == 1 {
-        return resolve_guardrail_for_target(db, catalog_id, Some(&targets[0]));
-    }
-    let mut resolved: Vec<GuardrailRecord> = Vec::with_capacity(targets.len());
-    for t in targets {
-        resolved.push(resolve_guardrail_for_target(db, catalog_id, Some(t))?);
-    }
-    let mut merged = resolved[0].clone();
-    let scopes: BTreeSet<String> = resolved.iter().map(|g| g.scope.clone()).collect();
-    if scopes.len() > 1 {
-        merged.scope = scopes.into_iter().collect::<Vec<_>>().join(",");
-    }
-    for g in &resolved[1..] {
-        merged.require_signed_bundle |= g.require_signed_bundle;
-        merged.require_active_signer |= g.require_active_signer;
-        merged.require_gates_pass |= g.require_gates_pass;
-        merged.require_git_clean |= g.require_git_clean;
-        merged.max_branch_age_hours = merged.max_branch_age_hours.min(g.max_branch_age_hours);
-        merged.require_approvals = merged.require_approvals.max(g.require_approvals);
-        merged.require_independent_approver |= g.require_independent_approver;
-        merged.max_row_delta_percent = match (merged.max_row_delta_percent, g.max_row_delta_percent)
-        {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        merged.schema_change_policy =
-            stricter_schema_policy(&merged.schema_change_policy, &g.schema_change_policy)
-                .to_string();
-    }
-    Ok(merged)
-}
-
-fn stricter_schema_policy<'a>(a: &'a str, b: &'a str) -> &'a str {
-    fn rank(p: &str) -> u8 {
-        match p {
-            "block_breaking" => 3,
-            "require_approval" => 2,
-            _ => 1,
-        }
-    }
-    if rank(a) >= rank(b) {
-        a
-    } else {
-        b
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct TargetGuardrailInput {
-    pub target: String,
-    pub schema_diff: SchemaDiff,
-    pub base_rows: Option<i64>,
-    pub head_rows: Option<i64>,
-    /// Quality gates, post-merge checks or schema-contract entries this change removes or
-    /// relaxes compared with the code on `main` (see [`detect_weakened_checks`]).
-    pub weakened_checks: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct GuardrailEvalInput {
-    pub catalog_id: String,
-    pub targets: Vec<TargetGuardrailInput>,
-    pub bundle_signed: bool,
-    pub signer_status: Option<KeyStatus>,
-    pub signature_error: Option<String>,
-    pub gates_passed: bool,
-    pub gate_failures: Vec<String>,
-    pub git_provenance: Option<GitProvenance>,
-    pub branch_created_at: DateTime<Utc>,
-    pub now: DateTime<Utc>,
-    pub approvals: Vec<String>,
-    pub schema_change_approved: bool,
-    pub author: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardrailViolation {
-    pub rule: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    pub message: String,
-}
-
-/// True for violations that an approval resolves (too few approvals, or a schema change under
-/// `require_approval` that has not been approved yet), as opposed to ones no review can fix
-/// (failed gates, bad signatures, breaking changes under `block_breaking`).
-pub fn is_review_pending(v: &GuardrailViolation) -> bool {
-    v.rule == "require_approvals"
-        || v.rule == "check_weakening"
-        || (v.rule == "schema_change_policy" && v.message.contains("requires explicit"))
-}
-
-fn describe_gate(g: &serde_json::Value) -> String {
-    let check = g.get("check").and_then(|v| v.as_str()).unwrap_or("?");
-    let col = g.get("column").and_then(|v| v.as_str());
-    let val = g
-        .get("value")
-        .or_else(|| g.get("max_percent"))
-        .map(|v| v.to_string());
-    match (check, col, val) {
-        ("sql_assert", _, _) => format!(
-            "sql_assert({})",
-            g.get("sql").and_then(|v| v.as_str()).unwrap_or("")
-        ),
-        ("plugin", _, _) => format!(
-            "plugin({}/{})",
-            g.get("plugin").and_then(|v| v.as_str()).unwrap_or("?"),
-            g.get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("quality_check")
-        ),
-        (c, Some(col), Some(v)) => format!("{c}({col}, {v})"),
-        (c, Some(col), None) => format!("{c}({col})"),
-        (c, None, Some(v)) => format!("{c}({v})"),
-        (c, None, None) => c.to_string(),
-    }
-}
-
-/// Is `head` at least as strict as `base` for the same check and column?
-fn gate_at_least_as_strict(base: &serde_json::Value, head: &serde_json::Value) -> bool {
-    let num = |g: &serde_json::Value, k: &str| g.get(k).and_then(|v| v.as_f64());
-    match base.get("check").and_then(|v| v.as_str()) {
-        Some("min_rows") => match (num(base, "value"), num(head, "value")) {
-            (Some(b), Some(h)) => h >= b,
-            _ => false,
-        },
-        Some("max_null_percent") => {
-            let b = num(base, "max_percent").or_else(|| num(base, "value"));
-            let h = num(head, "max_percent").or_else(|| num(head, "value"));
-            matches!((b, h), (Some(b), Some(h)) if h <= b)
-        }
-        _ => false,
-    }
-}
-
-fn contract_rank(c: &str) -> u8 {
-    match c {
-        "strict" => 3,
-        "additive" => 2,
-        _ => 1,
-    }
-}
-
-/// Compare the code on `main` (`base`) with a proposed change (`head`) and list, per target,
-/// every quality gate that was removed or relaxed, every post-merge (`after`) check that was
-/// removed, and every schema-contract column removed or compatibility level loosened.
-/// Weakening the checks that protect a table needs an independent approval.
-pub fn detect_weakened_checks(
-    base: &iceage_core::bundle::Manifest,
-    head: &iceage_core::bundle::Manifest,
-) -> BTreeMap<String, Vec<String>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let base_outs = base.resolved_outputs().unwrap_or_default();
-    let head_outs = head.resolved_outputs().unwrap_or_default();
-    for bo in &base_outs {
-        let Some(ho) = head_outs.iter().find(|h| h.target == bo.target) else {
-            continue;
-        };
-        let mut found = Vec::new();
-        for g in &bo.gates {
-            if ho.gates.contains(g) {
-                continue;
-            }
-            let same_kind: Vec<&serde_json::Value> = ho
-                .gates
-                .iter()
-                .filter(|h| h.get("check") == g.get("check") && h.get("column") == g.get("column"))
-                .collect();
-            if same_kind.iter().any(|h| gate_at_least_as_strict(g, h)) {
-                continue;
-            }
-            match same_kind.first() {
-                Some(h) => found.push(format!(
-                    "quality gate relaxed: {} -> {}",
-                    describe_gate(g),
-                    describe_gate(h)
-                )),
-                None => found.push(format!("quality gate removed: {}", describe_gate(g))),
-            }
-        }
-        if !found.is_empty() {
-            out.entry(bo.target.clone()).or_default().extend(found);
-        }
-    }
-    let primary = head
-        .targets()
-        .into_iter()
-        .next()
-        .or_else(|| base.targets().into_iter().next())
-        .unwrap_or_default();
-    let mut found = Vec::new();
-    for rule in &base.after {
-        if !head.after.contains(rule) {
-            found.push(format!(
-                "post-merge check removed: {}{}",
-                rule.check,
-                rule.column
-                    .as_deref()
-                    .map(|c| format!("({c})"))
-                    .unwrap_or_default()
-            ));
-        }
-    }
-    match (&base.schema_contract, &head.schema_contract) {
-        (Some(_), None) => found.push("schema contract removed".to_string()),
-        (Some(b), Some(h)) => {
-            for c in &b.columns {
-                if !h.columns.iter().any(|hc| hc.name == c.name) {
-                    found.push(format!("schema contract column removed: {}", c.name));
-                } else if let Some(hc) = h.columns.iter().find(|hc| hc.name == c.name) {
-                    if !c.nullable && hc.nullable {
-                        found.push(format!("schema contract column {} now allows NULL", c.name));
-                    }
-                }
-            }
-            if contract_rank(&h.compatibility) < contract_rank(&b.compatibility) {
-                found.push(format!(
-                    "schema contract loosened: {} -> {}",
-                    b.compatibility, h.compatibility
-                ));
-            }
-        }
-        _ => {}
-    }
-    if !found.is_empty() {
-        out.entry(primary).or_default().extend(found);
-    }
-    out
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardrailReport {
-    pub passed: bool,
-    pub policy_scope: String,
-    pub effective_policy: GuardrailRecord,
-    pub violations: Vec<GuardrailViolation>,
-    pub branch_age_hours: f64,
-    pub max_observed_row_delta_percent: Option<f64>,
+    Ok(rules::resolve(&db.list_guardrails()?, catalog_id, targets))
 }
 
 pub fn evaluate_guardrails(db: &StateDb, input: &GuardrailEvalInput) -> Result<GuardrailReport> {
-    let target_names: Vec<String> = input.targets.iter().map(|t| t.target.clone()).collect();
-    let policy = resolve_guardrail(db, &input.catalog_id, &target_names)?;
-
-    let mut violations = Vec::new();
-    let author_norm = input
-        .author
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut self_approvals_filtered = 0usize;
-    let distinct_approvers: BTreeSet<&str> = input
-        .approvals
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .filter(|approver| {
-            if policy.require_independent_approver {
-                if let Some(author) = author_norm {
-                    if approver.eq_ignore_ascii_case(author) {
-                        self_approvals_filtered += 1;
-                        return false;
-                    }
-                }
-            }
-            true
-        })
-        .collect();
-    let effective_schema_approved = if policy.require_independent_approver && author_norm.is_some()
-    {
-        !distinct_approvers.is_empty()
-    } else {
-        input.schema_change_approved || !distinct_approvers.is_empty()
-    };
-
-    // 1. require_signed_bundle (+ require_active_signer)
-    if policy.require_signed_bundle {
-        if let Some(ref sig_err) = input.signature_error {
-            violations.push(GuardrailViolation {
-                rule: "require_signed_bundle".into(),
-                target: None,
-                message: format!("bundle signature invalid: {sig_err}"),
-            });
-        } else if !input.bundle_signed {
-            violations.push(GuardrailViolation {
-                rule: "require_signed_bundle".into(),
-                target: None,
-                message: "bundle must be signed by a trusted Ed25519 key".into(),
-            });
-        } else {
-            match input.signer_status {
-                Some(KeyStatus::Active) => {}
-                Some(KeyStatus::HistoricalVerifyOnly) => {
-                    if policy.require_active_signer {
-                        violations.push(GuardrailViolation {
-                            rule: "require_active_signer".into(),
-                            target: None,
-                            message:
-                                "signer key is HISTORICAL_VERIFY_ONLY; an ACTIVE signer is required"
-                                    .into(),
-                        });
-                    }
-                }
-                Some(KeyStatus::Revoked) => {
-                    violations.push(GuardrailViolation {
-                        rule: "require_signed_bundle".into(),
-                        target: None,
-                        message: "bundle signer key has been REVOKED".into(),
-                    });
-                }
-                None => {
-                    violations.push(GuardrailViolation {
-                        rule: "require_signed_bundle".into(),
-                        target: None,
-                        message: "bundle signer is not registered in keyring".into(),
-                    });
-                }
-            }
-        }
-    }
-
-    // 2. require_gates_pass
-    if policy.require_gates_pass && !input.gates_passed {
-        let detail = if input.gate_failures.is_empty() {
-            "quality gates or CI checks did not pass".to_string()
-        } else {
-            format!("quality gates failed: {}", input.gate_failures.join(", "))
-        };
-        violations.push(GuardrailViolation {
-            rule: "require_gates_pass".into(),
-            target: None,
-            message: detail,
-        });
-    }
-
-    // 3. schema_change_policy & 4. max_row_delta_percent (per-target using target's own resolved policy)
-    let mut max_observed_delta: Option<f64> = None;
-    for t in &input.targets {
-        let t_policy = resolve_guardrail_for_target(db, &input.catalog_id, Some(&t.target))?;
-
-        if t.schema_diff.has_any_changes {
-            match t_policy.schema_change_policy.as_str() {
-                "allow" => {}
-                "block_breaking" => {
-                    if t.schema_diff.has_breaking_changes {
-                        violations.push(GuardrailViolation {
-                            rule: "schema_change_policy".into(),
-                            target: Some(t.target.clone()),
-                            message: format!(
-                                "breaking schema changes blocked on {} (removed={}, type_changes={}, nullability={})",
-                                t.target,
-                                t.schema_diff.removed_columns.len(),
-                                t.schema_diff.type_changes.iter().filter(|c| c.breaking).count(),
-                                t.schema_diff.nullability_tightened.len()
-                            ),
-                        });
-                    }
-                }
-                "require_approval" => {
-                    if !effective_schema_approved {
-                        violations.push(GuardrailViolation {
-                            rule: "schema_change_policy".into(),
-                            target: Some(t.target.clone()),
-                            message: format!(
-                                "schema change ({}) on {} requires explicit{} approval",
-                                t.schema_diff.classification,
-                                t.target,
-                                if policy.require_independent_approver {
-                                    " independent"
-                                } else {
-                                    ""
-                                }
-                            ),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let (Some(base_r), Some(head_r)) = (t.base_rows, t.head_rows) {
-            if base_r > 0 {
-                let delta_pct = ((head_r - base_r).abs() as f64 / base_r as f64) * 100.0;
-                max_observed_delta =
-                    Some(max_observed_delta.map_or(delta_pct, |cur| cur.max(delta_pct)));
-                if let Some(max_allowed) = t_policy.max_row_delta_percent {
-                    if delta_pct > max_allowed {
-                        violations.push(GuardrailViolation {
-                            rule: "max_row_delta_percent".into(),
-                            target: Some(t.target.clone()),
-                            message: format!(
-                                "row count on {} changed by {:.2}% (base={}, head={}), exceeding limit of {:.2}%",
-                                t.target, delta_pct, base_r, head_r, max_allowed
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 4b. Weakened checks always need an approval from someone other than the author,
-    // whatever the table's policy says.
-    let independent_approvers = input
-        .approvals
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .filter(|a| author_norm.is_none_or(|au| !a.eq_ignore_ascii_case(au)))
-        .count();
-    for t in &input.targets {
-        if !t.weakened_checks.is_empty() && independent_approvers == 0 {
-            violations.push(GuardrailViolation {
-                rule: "check_weakening".into(),
-                target: Some(t.target.clone()),
-                message: format!(
-                    "{}: checks weakened ({}); needs an approval from someone other than the author",
-                    t.target,
-                    t.weakened_checks.join("; ")
-                ),
-            });
-        }
-    }
-
-    // 5. require_git_clean
-    if policy.require_git_clean {
-        if let Some(ref git) = input.git_provenance {
-            if git.dirty {
-                violations.push(GuardrailViolation {
-                    rule: "require_git_clean".into(),
-                    target: None,
-                    message: format!(
-                        "Git working tree for repo '{}' was dirty at package time",
-                        git.repo_id
-                    ),
-                });
-            }
-        }
-    }
-
-    // 6. max_branch_age_hours
-    let age_secs = (input.now - input.branch_created_at).num_seconds().max(0);
-    let branch_age_hours = age_secs as f64 / 3600.0;
-    if branch_age_hours > policy.max_branch_age_hours as f64 {
-        violations.push(GuardrailViolation {
-            rule: "max_branch_age_hours".into(),
-            target: None,
-            message: format!(
-                "ephemeral branch age {:.2}h exceeds max_branch_age_hours ({}h); rebase/recheck required",
-                branch_age_hours, policy.max_branch_age_hours
-            ),
-        });
-    }
-
-    // 7. require_approvals
-    if (distinct_approvers.len() as i64) < policy.require_approvals {
-        let suffix = if self_approvals_filtered > 0 {
-            format!(
-                " ({self_approvals_filtered} self-approval(s) excluded by require_independent_approver)"
-            )
-        } else {
-            String::new()
-        };
-        violations.push(GuardrailViolation {
-            rule: "require_approvals".into(),
-            target: None,
-            message: format!(
-                "PR has {} distinct approval(s), requires at least {}{}",
-                distinct_approvers.len(),
-                policy.require_approvals,
-                suffix
-            ),
-        });
-    }
-
-    Ok(GuardrailReport {
-        passed: violations.is_empty(),
-        policy_scope: policy.scope.clone(),
-        effective_policy: policy,
-        violations,
-        branch_age_hours,
-        max_observed_row_delta_percent: max_observed_delta,
-    })
+    Ok(rules::evaluate(&db.list_guardrails()?, input))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Duration;
+    use iceage_core::bundle::GitProvenance;
+    use iceage_core::keyring::KeyStatus;
     use iceage_storage::iceberg::IcebergField;
+    use std::collections::BTreeSet;
 
     fn schema_with(fields: &[(&str, &str, bool)]) -> IcebergSchema {
         IcebergSchema {
@@ -1107,6 +384,7 @@ mod review_pending_tests {
 mod weakened_check_tests {
     use super::*;
     use iceage_core::bundle::Manifest;
+    use iceage_core::keyring::KeyStatus;
 
     fn manifest(v: serde_json::Value) -> Manifest {
         serde_json::from_value(v).unwrap()
