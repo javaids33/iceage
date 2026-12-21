@@ -1654,6 +1654,9 @@ struct RevertInput {
     /// Why the revert was made; recorded in the audit log.
     #[serde(default)]
     reason: Option<String>,
+    /// Only say which snapshot a revert without `snapshot_id` would restore, and why.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Serialize)]
@@ -1667,6 +1670,9 @@ struct RevertResponseDto {
     explanation: Option<String>,
     /// Set when `hold` is true: scheduled runs are paused and how to resume them.
     hold_note: Option<String>,
+    /// True when nothing was changed (`dry_run` request).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dry_run: bool,
 }
 
 async fn revert_table_handler(
@@ -1698,6 +1704,27 @@ async fn revert_table_handler(
         workflows: &state.workflows,
         polyglot: state.polyglot.clone(),
     };
+
+    if req.dry_run {
+        if req.snapshot_id.is_some() || req.run_id.is_some() {
+            return Err(IceAgeError::InvalidInput(
+                "dry_run only applies to a revert without snapshot_id or run_id".into(),
+            )
+            .into());
+        }
+        let loaded = rest.load_table_fqn(&fqn).await?;
+        let (id, why) = iceage_cicd::pr::default_revert_target(&cicd_ctx, &fqn, &loaded.metadata)?;
+        return Ok(Json(RevertResponseDto {
+            ok: true,
+            fqn,
+            reverted_to_snapshot_id: id.to_string(),
+            hold: false,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            explanation: Some(why),
+            hold_note: None,
+            dry_run: true,
+        }));
+    }
 
     let outcome = revert_table(
         &cicd_ctx,
@@ -1774,6 +1801,7 @@ async fn revert_table_handler(
         hold_note: outcome
             .hold_applied
             .then(|| iceage_cicd::pr::HOLD_NOTE.to_string()),
+        dry_run: false,
     }))
 }
 

@@ -67,7 +67,7 @@ async fn main() {
         .init();
 
     if let Err(err) = run_cli(cli).await {
-        eprintln!("error: {}", redact_secrets(&err.to_string()));
+        eprintln!("error: {}", redact_secrets(&format!("{err:#}")));
         std::process::exit(1);
     }
 }
@@ -597,16 +597,30 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                         "snapshot_id": args.snapshot.map(|s| s.to_string()),
                         "run_id": args.run,
                         "hold": hold,
+                        "dry_run": args.dry_run,
                     }),
                 )
                 .await?;
+            let target = res["fqn"].as_str().unwrap_or(fqn);
+            let snap = res["reverted_to_snapshot_id"].as_str().unwrap_or("");
             print_out(cli.json, &res, || {
+                if res["dry_run"].as_bool().unwrap_or(false) {
+                    println!(
+                        "Would restore {target} to snapshot {snap}: {}",
+                        res["explanation"].as_str().unwrap_or("")
+                    );
+                    return;
+                }
                 println!(
-                    "Reverted {} to snapshot {} (hold={})",
-                    res["fqn"].as_str().unwrap_or(fqn),
-                    res["reverted_to_snapshot_id"].as_str().unwrap_or(""),
+                    "Reverted {target} to snapshot {snap} (hold={})",
                     res["hold"].as_bool().unwrap_or(hold),
                 );
+                if let Some(why) = res["explanation"].as_str() {
+                    println!("  {why}");
+                }
+                if let Some(note) = res["hold_note"].as_str() {
+                    println!("  {note}");
+                }
             });
             Ok(true)
         }

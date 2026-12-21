@@ -51,8 +51,11 @@
   now looks for the newest merged IceAge PR in `main`'s history and restores `main` as it was just
   before that merge (the PR's recorded base), undoing the PR and the runs on top of it; with no
   such PR it falls back to the previous IceAge-written snapshot. The CLI prints which snapshot it
-  will restore and why before reverting (`--dry-run` prints only), and the API returns it as
-  `explanation`. Both say that the revert set `table-code.hold=true` and how to clear it.
+  will restore and why before reverting (`--dry-run` prints only, also with `--api-url`), and the
+  API returns it as `explanation` (`"dry_run": true` in the request body changes nothing). Both say
+  that the revert set `table-code.hold=true` and how to clear it.
+- **CLI errors show their cause.** `error: loading bundle from …` now continues with the reason
+  (for example a bundle that reads its own target); before, only the outer message was printed.
 - **Stopping or killing the server no longer orphans transform processes or staged inputs (B13).**
   On Windows the server puts itself in a job object, so a hard kill (`Stop-Process`, a crash) also
   ends the Python/Node/Bash child it started. At start-up the server removes `iceage_exec_*` staging
