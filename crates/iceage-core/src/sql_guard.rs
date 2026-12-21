@@ -24,7 +24,7 @@
 //! left-deep trees with no depth limit, and parsing, visiting or dropping a deep enough tree
 //! overflows the stack, which aborts the whole server. The token cap bounds that depth, the
 //! parser's own recursion limit bounds nesting, and the parse runs on a thread with a known
-//! stack ([`PARSE_STACK_BYTES`]) that is several times what the cap needs.
+//! stack ([`PARSE_STACK_BYTES`]) at least twice what the cap needs (a test checks this).
 //!
 //! A text check cannot stop an engine function that has side effects (for example Spark's
 //! `reflect()` or a user-defined function); that depends on the engine's configuration.
@@ -501,14 +501,19 @@ mod tests {
         format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(branches))
     }
 
-    /// Run `f` on a thread with a 2 MiB stack, the size of a tokio worker's.
-    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    /// Run `f` on a thread with a stack of `bytes`.
+    fn on_stack<T: Send + 'static>(bytes: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new()
-            .stack_size(2 << 20)
+            .stack_size(bytes)
             .spawn(f)
             .expect("spawn")
             .join()
             .expect("no panic")
+    }
+
+    /// Run `f` on a thread with a 2 MiB stack, the size of a tokio worker's.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        on_stack(2 << 20, f)
     }
 
     const OVERFLOW_CHILD_ENV: &str = "ICEAGE_SQL_GUARD_OVERFLOW_CHILD";
@@ -562,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn chains_at_the_cap_pass_on_a_small_stack_and_longer_ones_are_refused() {
+    fn chains_at_the_cap_pass_with_room_to_spare_and_longer_ones_are_refused() {
         let cases = [
             (
                 plus_chain((MAX_SQL_TOKENS - 2) / 2),
@@ -574,8 +579,15 @@ mod tests {
             ),
         ];
         for (at_cap, over) in cases {
+            // The parse itself runs on the guard thread, so a chain at the cap must fit in half
+            // of that stack: a 2x margin. (A debug build on Linux needs more than 2 MiB for it,
+            // which is why the parse never runs on the caller's tokio worker.)
             let sql = at_cap.clone();
-            assert_eq!(on_small_stack(move || parse_check_here(&sql)), Ok(()));
+            assert_eq!(
+                on_stack(PARSE_STACK_BYTES / 2, move || parse_check_here(&sql)),
+                Ok(())
+            );
+            // Called from a tokio-sized stack, as the server does, the public check passes.
             let sql = at_cap.clone();
             assert!(on_small_stack(move || validate_read_only_query(&sql)).is_ok());
             let sql = over.clone();
