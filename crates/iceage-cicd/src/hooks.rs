@@ -955,6 +955,7 @@ pub(crate) mod test_helpers {
                 snapshots: vec![],
                 properties: req.properties,
                 refs: BTreeMap::new(),
+                partitioning: Default::default(),
                 statistics: vec![],
             };
             guard.insert(fqn, meta.clone());
@@ -997,9 +998,10 @@ pub(crate) mod test_helpers {
                         == Some("assert-ref-snapshot-id")
                     {
                         let ref_name = requirement["ref"].as_str().unwrap();
-                        let expected = requirement["snapshot-id"].as_i64().unwrap();
+                        // A null snapshot-id asserts that the ref does not exist.
+                        let expected = requirement["snapshot-id"].as_i64();
                         let actual = meta.refs.get(ref_name).map(|r| r.snapshot_id);
-                        if actual != Some(expected) {
+                        if actual != expected {
                             return ("409 Conflict", serde_json::json!({"error": "ref moved"}));
                         }
                     }

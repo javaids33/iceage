@@ -18,7 +18,9 @@ use iceage_storage::iceberg::{
 use iceage_storage::routes::StorageRouter;
 
 use crate::polyglot::{execute_polyglot, PolyglotConfig, SandboxMode};
-use crate::sail::{arrow_diff_rows, render_bound_sql, CatalogBridge, DiffPreview, SailClient};
+use crate::sail::{
+    arrow_diff_rows, render_bound_sql, BranchWriteTrace, CatalogBridge, DiffPreview, SailClient,
+};
 use crate::wasm_sandbox::execute_wasm;
 
 #[derive(Debug, Clone)]
@@ -135,12 +137,72 @@ pub fn build_blob_properties(
 /// Verify a signed bundle payload, execute single-table or multi-table transforms
 /// with intra-bundle pin chaining, write outputs onto `opts.branch`, attach Puffin `.stats`,
 /// and evaluate quality gates.
+///
+/// If the build fails (other than by failing gates with `fail_on_gate`), `opts.branch` is
+/// dropped from every target on which this build created it, so a failed build leaves no
+/// half-written branch behind. Branches that existed before the build are left alone.
 pub async fn execute_bundle_on_branch(
     ctx: &ExecContext<'_>,
     payload: &[u8],
     signed_props: &BTreeMap<String, String>,
     expected_target: Option<&str>,
     opts: &BuildBranchOptions,
+) -> Result<BundleExecutionResult> {
+    let mut created_on: BTreeMap<String, i64> = BTreeMap::new();
+    let res = execute_bundle_inner(
+        ctx,
+        payload,
+        signed_props,
+        expected_target,
+        opts,
+        &mut created_on,
+    )
+    .await;
+    if let Err(ref e) = res {
+        if !matches!(e, IceAgeError::GateFailed(_)) {
+            drop_branches_created_by_failed_build(ctx, &opts.branch, &created_on).await;
+        }
+    }
+    res
+}
+
+/// Drops `branch` from each target this build created it on. `created_on` maps the target to the
+/// snapshot the branch got from this build: the snapshot it wrote, or, when a LakeSail write
+/// failed after LakeSail created the branch, the snapshot it was created from. A failed native
+/// write creates no branch, so a branch found on such a target belongs to someone else and is not
+/// listed. The drop asserts the branch still points at that snapshot, so a branch someone else
+/// wrote to in the meantime is kept.
+async fn drop_branches_created_by_failed_build(
+    ctx: &ExecContext<'_>,
+    branch: &str,
+    created_on: &BTreeMap<String, i64>,
+) {
+    for (t, head) in created_on {
+        match ctx.rest.drop_branch_at(t, branch, *head).await {
+            Ok(_) => tracing::info!("build failed: dropped branch {branch} from {t}"),
+            Err(e) => tracing::warn!(
+                "build failed and branch {branch} could not be dropped from {t}; drop it by hand if this build left it: {e}"
+            ),
+        }
+    }
+}
+
+/// Whether `branch` does not exist yet on `fqn` (a missing table counts as no branch).
+async fn branch_is_new(rest: &IcebergRestClient, fqn: &str, branch: &str) -> Result<bool> {
+    match rest.load_table_fqn(fqn).await {
+        Ok(l) => Ok(!l.metadata.refs.contains_key(branch)),
+        Err(IceAgeError::NotFound(_)) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+async fn execute_bundle_inner(
+    ctx: &ExecContext<'_>,
+    payload: &[u8],
+    signed_props: &BTreeMap<String, String>,
+    expected_target: Option<&str>,
+    opts: &BuildBranchOptions,
+    created_on: &mut BTreeMap<String, i64>,
 ) -> Result<BundleExecutionResult> {
     let total_start = Instant::now();
     let mut timings_ms = BTreeMap::new();
@@ -297,9 +359,33 @@ pub async fn execute_bundle_on_branch(
         // Record the input snapshot ids this output was built from, so any engine can see them.
         snap_props.insert(SUMMARY_INPUTS.to_string(), serde_json::to_string(&pins)?);
 
-        let snapshot_id = bridge
-            .write_arrow_to_branch(&out_spec.target, Some(&opts.branch), &batches, snap_props)
-            .await?;
+        let ours = created_on.contains_key(&out_spec.target)
+            || (opts.branch != "main"
+                && branch_is_new(ctx.rest, &out_spec.target, &opts.branch).await?);
+        let mut trace = BranchWriteTrace::default();
+        let snapshot_id = match bridge
+            .write_arrow_to_branch_traced(
+                &out_spec.target,
+                Some(&opts.branch),
+                &batches,
+                snap_props,
+                &mut trace,
+            )
+            .await
+        {
+            Ok(id) => {
+                if ours {
+                    created_on.insert(out_spec.target.clone(), id);
+                }
+                id
+            }
+            Err(e) => {
+                if let (true, Some(from)) = (ours, trace.created_from) {
+                    created_on.insert(out_spec.target.clone(), from);
+                }
+                return Err(e);
+            }
+        };
 
         // Attach Puffin .stats (PyIceberg 0.12 compatible: blob-metadata omits rustlake-table-code-v1)
         let blob_props = build_blob_properties(
@@ -566,8 +652,9 @@ mod tests {
     use iceage_core::bundle::Bundle;
     use iceage_core::puffin::RUSTLAKE_TABLE_CODE_V1;
     use iceage_storage::iceberg::{
-        write_arrow_snapshot, CommitTableRequest, CommitTableResponse, CreateTableRequest,
-        IcebergSchema, LoadTableResponse, SnapshotRef, TableMetadata,
+        parse_manifest_entries, parse_manifest_list, write_arrow_snapshot, CommitTableRequest,
+        CommitTableResponse, CreateTableRequest, IcebergSchema, LoadTableResponse, SnapshotRef,
+        TableMetadata,
     };
     use object_store::memory::InMemory;
     use std::collections::HashMap;
@@ -756,6 +843,7 @@ mod tests {
                 snapshots: vec![],
                 properties: req.properties,
                 refs: BTreeMap::new(),
+                partitioning: Default::default(),
                 statistics: vec![],
             };
             guard.insert(fqn.clone(), meta.clone());
@@ -794,6 +882,66 @@ mod tests {
                     return ("404 Not Found", serde_json::json!({"error": "not found"}));
                 };
                 let req: CommitTableRequest = serde_json::from_slice(body).unwrap();
+                // Test hook: another writer changes the schema (and makes it current) just
+                // before a commit that adds a snapshot lands.
+                if req.updates.iter().any(|u| u["action"] == "add-snapshot") {
+                    if let Some(js) = meta.properties.remove("test.on-add-snapshot-schema") {
+                        let schema: IcebergSchema = serde_json::from_str(&js).unwrap();
+                        meta.last_column_id = meta
+                            .last_column_id
+                            .max(schema.fields.iter().map(|f| f.id).max().unwrap_or(0));
+                        meta.current_schema_id = schema.schema_id;
+                        meta.schemas.push(schema);
+                    }
+                }
+                for r in &req.requirements {
+                    match r.get("type").and_then(|v| v.as_str()) {
+                        Some("assert-ref-snapshot-id") => {
+                            let name = r["ref"].as_str().unwrap();
+                            // Test hook: another writer creates this ref just before our commit.
+                            if r["snapshot-id"].is_null()
+                                && meta
+                                    .properties
+                                    .get("test.race-create-ref")
+                                    .map(String::as_str)
+                                    == Some(name)
+                            {
+                                let sid = meta.current_snapshot_id.unwrap();
+                                meta.refs.insert(
+                                    name.to_string(),
+                                    SnapshotRef {
+                                        snapshot_id: sid,
+                                        ref_type: "branch".into(),
+                                        max_ref_age_ms: None,
+                                    },
+                                );
+                            }
+                            let actual = meta.refs.get(name).map(|x| x.snapshot_id);
+                            if actual != r["snapshot-id"].as_i64() {
+                                return ("409 Conflict", serde_json::json!({"error": "ref moved"}));
+                            }
+                        }
+                        Some("assert-last-assigned-field-id")
+                            if r["last-assigned-field-id"].as_i64()
+                                != Some(meta.last_column_id as i64) =>
+                        {
+                            return (
+                                "409 Conflict",
+                                serde_json::json!({"error": "field ids assigned since"}),
+                            );
+                        }
+                        Some("assert-current-schema-id")
+                            if r["current-schema-id"].as_i64()
+                                != Some(meta.current_schema_id as i64) =>
+                        {
+                            return (
+                                "409 Conflict",
+                                serde_json::json!({"error": "schema changed"}),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 for upd in req.updates {
                     match upd.get("action").and_then(|v| v.as_str()).unwrap_or("") {
                         "add-schema" => {
@@ -834,6 +982,10 @@ mod tests {
                             if rname == "main" {
                                 meta.current_snapshot_id = Some(sid);
                             }
+                        }
+                        "remove-snapshot-ref" => {
+                            let rname = upd["ref-name"].as_str().unwrap();
+                            meta.refs.remove(rname);
                         }
                         "set-statistics" => {
                             let stats: iceage_core::puffin::StatisticsFileMetadata =
@@ -1018,5 +1170,927 @@ print(json.dumps({"order_id": cnt, "amount": total}))
         .unwrap();
         assert!(ok, "diff was {:?}", diff);
         assert_eq!(diff.symmetric_diff_count, 0);
+    }
+
+    // ---- Table safety: partitioned writes, delete files, failed-build cleanup ----
+
+    fn partition_spec(fields: serde_json::Value) -> iceage_storage::partition::PartitionMetadata {
+        serde_json::from_value(serde_json::json!({
+            "default-spec-id": 1,
+            "partition-specs": [{"spec-id": 0, "fields": []}, {"spec-id": 1, "fields": fields}]
+        }))
+        .unwrap()
+    }
+
+    fn events_batch() -> RecordBatch {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("day", DataType::Date32, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(arrow::array::Date32Array::from(vec![
+                    Some(20788), // 2026-12-01
+                    Some(20789), // 2026-12-02
+                    Some(20788),
+                ])),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn sorted_ids(batches: &[RecordBatch]) -> Vec<i64> {
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                let idx = b.schema().index_of("id").unwrap();
+                b.column(idx)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    async fn object_count(mem: &InMemory) -> usize {
+        use futures::StreamExt;
+        use object_store::ObjectStore;
+        mem.list(None).collect::<Vec<_>>().await.len()
+    }
+
+    #[tokio::test]
+    async fn native_write_to_partitioned_table_records_spec_and_partition_values() {
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = events_batch();
+        rest.create_table_from_arrow("raw.events", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("raw.events")
+            .unwrap()
+            .partitioning = partition_spec(serde_json::json!([
+            {"source-id": 2, "field-id": 1000, "name": "day", "transform": "identity"},
+            {"source-id": 1, "field-id": 1001, "name": "id_bucket", "transform": "bucket[4]"}
+        ]));
+
+        let snap = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.events",
+            Some("pr_1"),
+            &[batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let meta = rest.load_table_fqn("raw.events").await.unwrap().metadata;
+        let s = meta.snapshot_by_id(snap).unwrap();
+        let ml = parse_manifest_list(&router.get_bytes(&s.manifest_list).await.unwrap()).unwrap();
+        assert_eq!(ml.len(), 1);
+        assert_eq!(ml[0].partition_spec_id, 1, "default spec id, not 0");
+        let mbytes = router.get_bytes(&ml[0].manifest_path).await.unwrap();
+        let entries = parse_manifest_entries(&mbytes, ml[0].sequence_number).unwrap();
+        // (day, bucket(id)): ids 1, 2 and 3 hash to different buckets or days -> one file per tuple.
+        let mut tuples = Vec::new();
+        for v in apache_avro::Reader::new(std::io::Cursor::new(&mbytes[..])).unwrap() {
+            let apache_avro::types::Value::Record(f) = v.unwrap() else {
+                panic!()
+            };
+            let apache_avro::types::Value::Record(df) = &f[4].1 else {
+                panic!()
+            };
+            let apache_avro::types::Value::Record(part) = &df[3].1 else {
+                panic!()
+            };
+            assert_eq!(part.len(), 2, "partition tuple has both spec fields");
+            let day = match &part[0].1 {
+                apache_avro::types::Value::Union(1, v) => match **v {
+                    apache_avro::types::Value::Int(d) | apache_avro::types::Value::Date(d) => d,
+                    ref o => panic!("{o:?}"),
+                },
+                o => panic!("{o:?}"),
+            };
+            tuples.push(day);
+        }
+        tuples.sort();
+        assert!(
+            tuples.contains(&20788) && tuples.contains(&20789),
+            "{tuples:?}"
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.record_count).sum::<i64>(),
+            3,
+            "every row is in exactly one file"
+        );
+        let rows = scan_table(&router, &meta, Some("pr_1"), None)
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&rows), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn native_write_refuses_unsupported_partition_spec_before_writing() {
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem.clone());
+        let batch = events_batch();
+        rest.create_table_from_arrow("raw.events", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("raw.events")
+            .unwrap()
+            .partitioning = partition_spec(serde_json::json!([
+            {"source-id": 2, "field-id": 1000, "name": "day_z", "transform": "zorder"}
+        ]));
+        let before = rest.load_table_fqn("raw.events").await.unwrap().metadata;
+        // Extra column: without the up-front check, aligning would add a schema first.
+        let wider = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("day", DataType::Date32, true),
+                Field::new("note", DataType::Utf8, true),
+            ])),
+            vec![
+                batch.column(0).clone(),
+                batch.column(1).clone(),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .unwrap();
+
+        let err = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.events",
+            Some("pr_1"),
+            &[wider],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+        match &err {
+            IceAgeError::UnsupportedTable(m) => {
+                assert!(m.contains("raw.events is partitioned"), "{m}");
+                assert!(m.contains("\"zorder\""), "{m}");
+                assert!(m.contains("Nothing was written"), "{m}");
+            }
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+        let after = rest.load_table_fqn("raw.events").await.unwrap().metadata;
+        assert_eq!(after.snapshots.len(), before.snapshots.len());
+        assert_eq!(
+            after.schemas.len(),
+            before.schemas.len(),
+            "no schema change"
+        );
+        assert!(!after.refs.contains_key("pr_1"));
+        assert_eq!(object_count(&mem).await, 0, "no data or manifest files");
+    }
+
+    /// Every path of `CatalogBridge::write_arrow_to_branch` that can refuse a write refuses it
+    /// before the schema is aligned: the table metadata is byte-identical afterwards.
+    #[tokio::test]
+    async fn bridge_refusals_leave_table_metadata_byte_identical() {
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://othersite/", mem.clone());
+        // Never reached: each refusal below happens before LakeSail would be called.
+        let sail = crate::sail::SailClient::connect_lazy("sc://127.0.0.1:9").unwrap();
+        let batch = events_batch();
+        let wider = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("day", DataType::Date32, true),
+                Field::new("note", DataType::Utf8, true),
+            ])),
+            vec![
+                batch.column(0).clone(),
+                batch.column(1).clone(),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .unwrap();
+        let zorder = || {
+            partition_spec(serde_json::json!([
+                {"source-id": 2, "field-id": 1000, "name": "day_z", "transform": "zorder"}
+            ]))
+        };
+
+        // 1. Empty table, named branch, LakeSail configured: native path, spec refused.
+        rest.create_table_from_arrow("mart.empty", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.empty")
+            .unwrap()
+            .partitioning = zorder();
+        // 2. Main has position deletes, LakeSail configured: native path, spec refused.
+        rest.create_table_from_arrow("mart.mor", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.mor",
+            Some("main"),
+            std::slice::from_ref(&batch),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        add_position_delete(&rest, &router, "mart.mor", 1).await;
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.mor")
+            .unwrap()
+            .partitioning = zorder();
+        // 3. Format v3 table with data, LakeSail configured: refused before the Sail write.
+        rest.create_table_from_arrow("mart.v3", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.v3",
+            Some("main"),
+            std::slice::from_ref(&batch),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.v3")
+            .unwrap()
+            .format_version = 3;
+
+        // 4. Format v1 table with data, native writer: refused (it writes v2 metadata).
+        rest.create_table_from_arrow("mart.v1", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.v1",
+            Some("main"),
+            std::slice::from_ref(&batch),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.v1")
+            .unwrap()
+            .format_version = 1;
+
+        let cases: [(&str, Option<&crate::sail::SailClient>); 5] = [
+            ("mart.empty", Some(&sail)),
+            ("mart.mor", Some(&sail)),
+            ("mart.v3", Some(&sail)),
+            ("mart.mor", None),
+            ("mart.v1", None),
+        ];
+        for (fqn, sail) in cases {
+            let before =
+                serde_json::to_vec(&rest.load_table_fqn(fqn).await.unwrap().metadata).unwrap();
+            let objects = object_count(&mem).await;
+            let bridge = CatalogBridge {
+                catalog_id: "site-a",
+                rest: &rest,
+                router: &router,
+                sail,
+            };
+            let err = bridge
+                .write_arrow_to_branch(
+                    fqn,
+                    Some("pr_1"),
+                    std::slice::from_ref(&wider),
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, IceAgeError::UnsupportedTable(_)),
+                "{fqn}: {err:?}"
+            );
+            let after =
+                serde_json::to_vec(&rest.load_table_fqn(fqn).await.unwrap().metadata).unwrap();
+            assert!(
+                before == after,
+                "{fqn}: metadata changed by a refused write"
+            );
+            assert_eq!(object_count(&mem).await, objects, "{fqn}: files written");
+        }
+    }
+
+    /// Add a snapshot to `fqn`'s main that keeps main's data manifests and adds a position delete
+    /// file deleting `pos` of the first data file (merge-on-read, as Spark or LakeSail write it).
+    async fn add_position_delete(
+        rest: &IcebergRestClient,
+        router: &StorageRouter,
+        fqn: &str,
+        pos: i64,
+    ) -> i64 {
+        use iceage_storage::iceberg::{
+            encode_manifest_avro, encode_manifest_list_avro, DataFileEntry, ManifestListWrite,
+        };
+        use iceage_storage::partition::ResolvedSpec;
+        let meta = rest.load_table_fqn(fqn).await.unwrap().metadata;
+        let cur = meta.current_snapshot().unwrap().clone();
+        let ml = parse_manifest_list(&router.get_bytes(&cur.manifest_list).await.unwrap()).unwrap();
+        let mbytes = router.get_bytes(&ml[0].manifest_path).await.unwrap();
+        let data = &parse_manifest_entries(&mbytes, ml[0].sequence_number).unwrap()[0];
+
+        let del_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("pos", DataType::Int64, false),
+        ]));
+        let del_batch = RecordBatch::try_new(
+            del_schema.clone(),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec![data
+                    .file_path
+                    .clone()])),
+                Arc::new(Int64Array::from(vec![pos])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, del_schema, None).unwrap();
+        w.write(&del_batch).unwrap();
+        w.close().unwrap();
+        let loc = meta.location.trim_end_matches('/');
+        let del_path = format!("{loc}/data/del-{pos}.parquet");
+        let del_len = buf.len() as i64;
+        router.put_bytes(&del_path, buf).await.unwrap();
+
+        let seq = meta.last_sequence_number + 1;
+        let snap_id = 777_000 + pos;
+        let schema = meta.current_schema().unwrap().clone();
+        let delm = encode_manifest_avro(
+            snap_id,
+            seq,
+            &schema,
+            &ResolvedSpec::unpartitioned(0),
+            &[DataFileEntry {
+                content: 1,
+                file_path: del_path,
+                record_count: 1,
+                file_size_in_bytes: del_len,
+                partition: Vec::new(),
+            }],
+        )
+        .unwrap();
+        let delm_path = format!("{loc}/metadata/delm-{pos}.avro");
+        let delm_len = delm.len() as i64;
+        router.put_bytes(&delm_path, delm).await.unwrap();
+        let ml_bytes = encode_manifest_list_avro(
+            snap_id,
+            seq,
+            Some(cur.snapshot_id),
+            &[
+                ManifestListWrite {
+                    manifest_path: &ml[0].manifest_path,
+                    manifest_length: mbytes.len() as i64,
+                    content: 0,
+                    partition_spec_id: 0,
+                    added_files_count: 0,
+                    added_rows_count: 0,
+                },
+                ManifestListWrite {
+                    manifest_path: &delm_path,
+                    manifest_length: delm_len,
+                    content: 1,
+                    partition_spec_id: 0,
+                    added_files_count: 1,
+                    added_rows_count: 1,
+                },
+            ],
+        )
+        .unwrap();
+        let ml_path = format!("{loc}/metadata/snap-{snap_id}.avro");
+        router.put_bytes(&ml_path, ml_bytes).await.unwrap();
+        let total = cur
+            .summary
+            .additional_properties
+            .get("total-records")
+            .cloned()
+            .unwrap();
+        let (ns, table) = iceage_storage::iceberg::TableIdent::parse(fqn).unwrap();
+        rest.commit_table(
+            &ns,
+            &table,
+            &CommitTableRequest {
+                requirements: vec![],
+                updates: vec![
+                    serde_json::json!({"action": "add-snapshot", "snapshot": {
+                        "snapshot-id": snap_id, "parent-snapshot-id": cur.snapshot_id,
+                        "sequence-number": seq, "timestamp-ms": 1, "manifest-list": ml_path,
+                        "summary": {"operation": "delete", "total-records": total,
+                                    "total-delete-files": "1", "total-position-deletes": "1"},
+                        "schema-id": meta.current_schema_id}}),
+                    serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main",
+                        "type": "branch", "snapshot-id": snap_id}),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        snap_id
+    }
+
+    fn sign(files: BTreeMap<String, Vec<u8>>) -> (Keyring, Vec<u8>, BTreeMap<String, String>) {
+        let bundle = Bundle::new(files).unwrap();
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = iceage_core::keyring::signing_key_from_hex(&priv_hex).unwrap();
+        let signed = iceage_core::keyring::sign_bundle(&bundle, &sk).unwrap();
+        (kr, bundle.pack().unwrap(), signed)
+    }
+
+    fn dev_opts(branch: &str) -> BuildBranchOptions {
+        let mut opts = BuildBranchOptions {
+            branch: branch.into(),
+            fail_on_gate: false,
+            ..Default::default()
+        };
+        opts.polyglot.force_dev_fallback = true;
+        opts.polyglot.allow_dev_fallback = true;
+        opts
+    }
+
+    const PASS_THROUGH_PY: &[u8] = br#"import json, os
+with open(os.path.join(os.environ["IN_DIR"], "src.jsonl")) as f:
+    for line in f:
+        print(line.strip())
+"#;
+
+    #[tokio::test]
+    async fn native_build_on_table_with_position_deletes_keeps_deleted_rows_deleted() {
+        if !crate::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let (rest_url, _state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        rest.create_table_from_arrow("raw.orders", &schema, BTreeMap::new())
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        // Delete row id=2 (position 1) with a position delete file.
+        add_position_delete(&rest, &router, "raw.orders", 1).await;
+        let meta = rest.load_table_fqn("raw.orders").await.unwrap().metadata;
+        assert_eq!(
+            sorted_ids(&scan_table(&router, &meta, None, None).await.unwrap()),
+            vec![1, 3],
+            "native read applies the position delete"
+        );
+
+        // Pass-through bundle that reads its own target, as in the attach test (A6.5).
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{"name": "pass", "version": "1.0.0", "kind": "exec", "runtime": "python",
+                 "protocol": "jsonl", "target": "raw.orders", "entrypoint": "run.py",
+                 "inputs": {"src": "raw.orders"}, "output_schema": {"id": "int64"},
+                 "gates": [{"check": "unique", "column": "id"}]}"#
+                .to_vec(),
+        );
+        files.insert("run.py".into(), PASS_THROUGH_PY.to_vec());
+        let (kr, payload, signed) = sign(files);
+        let ctx = ExecContext {
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+        };
+        let res = execute_bundle_on_branch(&ctx, &payload, &signed, None, &dev_opts("pr_1"))
+            .await
+            .unwrap();
+        assert_eq!(res.outputs[0].rows, 2);
+        assert!(res.outputs[0].gate_failures.is_empty());
+        let meta = rest.load_table_fqn("raw.orders").await.unwrap().metadata;
+        let branch = scan_table(&router, &meta, Some("pr_1"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted_ids(&branch),
+            vec![1, 3],
+            "deleted row not resurrected"
+        );
+        let diff = CatalogBridge {
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+        }
+        .diff_branch("raw.orders", "pr_1", 10)
+        .await
+        .unwrap();
+        assert_eq!(diff.symmetric_diff_count, 0, "branch equals live main rows");
+        // The branch snapshot is a full rewrite: no delete files carried over.
+        let snap = meta.snapshot_by_id(res.outputs[0].snapshot_id).unwrap();
+        assert_eq!(
+            iceage_storage::iceberg::live_record_count(&snap.summary.additional_properties),
+            Some(2)
+        );
+    }
+
+    /// The race the review found: the branch is created by someone else between IceAge's "is it
+    /// new" check and its commit. The native commit is refused, and the failed build must not drop
+    /// the other writer's branch.
+    #[tokio::test]
+    async fn failed_native_write_does_not_drop_a_branch_created_concurrently() {
+        if !crate::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = events_batch();
+        for t in ["raw.events", "mart.ok"] {
+            rest.create_table_from_arrow(t, &batch.schema(), BTreeMap::new())
+                .await
+                .unwrap();
+            write_arrow_snapshot(
+                &rest,
+                &router,
+                t,
+                Some("main"),
+                std::slice::from_ref(&batch),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let main_head = {
+            let mut guard = state.lock().unwrap();
+            let meta = guard.get_mut("mart.ok").unwrap();
+            meta.properties
+                .insert("test.race-create-ref".into(), "pr_7".into());
+            meta.current_snapshot_id.unwrap()
+        };
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{"name": "ok", "version": "1.0.0", "kind": "exec", "runtime": "python",
+                 "protocol": "jsonl", "inputs": {"src": "raw.events"},
+                 "output_schema": {"id": "int64", "day": "date32"},
+                 "target": "mart.ok", "entrypoint": "run.py"}"#
+                .to_vec(),
+        );
+        files.insert("run.py".into(), PASS_THROUGH_PY.to_vec());
+        let (kr, payload, signed) = sign(files);
+        let ctx = ExecContext {
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+        };
+        let err = execute_bundle_on_branch(&ctx, &payload, &signed, None, &dev_opts("pr_7"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard["mart.ok"].refs.get("pr_7").map(|r| r.snapshot_id),
+            Some(main_head),
+            "the other writer's branch is kept"
+        );
+    }
+
+    /// Another writer changes the table's schema while IceAge writes a PR branch (the change
+    /// lands just before IceAge's snapshot commit). The branch write must leave the newer current
+    /// schema alone: a same-shape write does not touch the schema at all, and a wider one only
+    /// adds its schema for its own snapshot.
+    #[tokio::test]
+    async fn concurrent_schema_changes_survive_a_branch_write() {
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = events_batch();
+        let wider = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("day", DataType::Date32, true),
+                Field::new("note", DataType::Utf8, true),
+            ])),
+            vec![
+                batch.column(0).clone(),
+                batch.column(1).clone(),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .unwrap();
+        // (input, the schema the other writer makes current meanwhile)
+        let cases = [
+            (
+                batch.clone(),
+                serde_json::json!({"type": "struct", "schema-id": 7, "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "day_renamed", "required": false, "type": "date"}]}),
+            ),
+            (
+                wider,
+                serde_json::json!({"type": "struct", "schema-id": 7, "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"},
+                    {"id": 2, "name": "day", "required": false, "type": "date"},
+                    {"id": 9, "name": "extra", "required": false, "type": "string"}]}),
+            ),
+        ];
+        for (i, (input, theirs)) in cases.into_iter().enumerate() {
+            let fqn = format!("mart.t{i}");
+            rest.create_table_from_arrow(&fqn, &batch.schema(), BTreeMap::new())
+                .await
+                .unwrap();
+            write_arrow_snapshot(
+                &rest,
+                &router,
+                &fqn,
+                Some("main"),
+                std::slice::from_ref(&batch),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            state
+                .lock()
+                .unwrap()
+                .get_mut(&fqn)
+                .unwrap()
+                .properties
+                .insert("test.on-add-snapshot-schema".into(), theirs.to_string());
+
+            let snap = write_arrow_snapshot(
+                &rest,
+                &router,
+                &fqn,
+                Some("pr_1"),
+                std::slice::from_ref(&input),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            let guard = state.lock().unwrap();
+            let meta = &guard[&fqn];
+            assert_eq!(
+                meta.current_schema_id, 7,
+                "{fqn}: the other writer's schema is kept"
+            );
+            let written = meta
+                .snapshot_schema(snap)
+                .unwrap()
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                written,
+                input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect::<Vec<_>>(),
+                "{fqn}: the branch snapshot records the shape it wrote"
+            );
+        }
+    }
+
+    /// A branch write leaves the current schema as it was (the native path never changes it), so a
+    /// rename made after `main`'s last snapshot survives; a failed LakeSail write undoes the
+    /// schema change it made.
+    #[tokio::test]
+    async fn branch_writes_and_failed_writes_restore_the_current_schema() {
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = events_batch();
+        rest.create_table_from_arrow("mart.t", &batch.schema(), BTreeMap::new())
+            .await
+            .unwrap();
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("main"),
+            std::slice::from_ref(&batch),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        // The user renames `day` to `d`; no snapshot is written after the rename.
+        let renamed = {
+            let mut guard = state.lock().unwrap();
+            let meta = guard.get_mut("mart.t").unwrap();
+            let mut schema = meta.current_schema().unwrap().clone();
+            schema.schema_id = meta.schemas.iter().map(|s| s.schema_id).max().unwrap() + 1;
+            for f in &mut schema.fields {
+                if f.name == "day" {
+                    f.name = "d".into();
+                }
+            }
+            meta.current_schema_id = schema.schema_id;
+            meta.schemas.push(schema.clone());
+            schema.schema_id
+        };
+
+        // Main reads with the current schema: the renamed column.
+        let meta = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(rows[0].schema().field(1).name(), "d");
+
+        // A pass-through branch write of what main reads keeps the rename.
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "mart.t",
+            Some("pr_1"),
+            &rows,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.lock().unwrap()["mart.t"].current_schema_id, renamed);
+
+        // A LakeSail write that fails after the schema was aligned puts it back as well.
+        let sail = crate::sail::SailClient::connect_lazy("sc://127.0.0.1:9").unwrap();
+        let wider = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("d", DataType::Date32, true),
+                Field::new("note", DataType::Utf8, true),
+            ])),
+            vec![
+                batch.column(0).clone(),
+                batch.column(1).clone(),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .unwrap();
+        let bridge = CatalogBridge {
+            catalog_id: "site-a",
+            rest: &rest,
+            router: &router,
+            sail: Some(&sail),
+        };
+        let mut trace = BranchWriteTrace::default();
+        bridge
+            .write_arrow_to_branch_traced(
+                "mart.t",
+                Some("pr_2"),
+                std::slice::from_ref(&wider),
+                BTreeMap::new(),
+                &mut trace,
+            )
+            .await
+            .unwrap_err();
+        let guard = state.lock().unwrap();
+        assert!(
+            guard["mart.t"].schemas.len() > 2,
+            "the write did align a schema"
+        );
+        assert_eq!(guard["mart.t"].current_schema_id, renamed);
+        assert!(
+            trace.created_from.is_none(),
+            "LakeSail never created the branch"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_native_build_drops_the_branch_it_created() {
+        if !crate::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let (rest_url, state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = events_batch();
+        for t in ["raw.events", "mart.ok", "mart.parted"] {
+            rest.create_table_from_arrow(t, &batch.schema(), BTreeMap::new())
+                .await
+                .unwrap();
+        }
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.events",
+            Some("main"),
+            &[batch],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.parted")
+            .unwrap()
+            .partitioning = partition_spec(serde_json::json!([
+            {"source-id": 2, "field-id": 1000, "name": "d", "transform": "zorder"}
+        ]));
+        // A branch that exists before the build is left alone.
+        state
+            .lock()
+            .unwrap()
+            .get_mut("mart.parted")
+            .unwrap()
+            .refs
+            .insert(
+                "pr_7".into(),
+                SnapshotRef {
+                    snapshot_id: -1,
+                    ref_type: "branch".into(),
+                    max_ref_age_ms: None,
+                },
+            );
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            br#"{"name": "two", "version": "1.0.0", "kind": "exec", "runtime": "python",
+                 "protocol": "jsonl", "inputs": {"src": "raw.events"},
+                 "output_schema": {"id": "int64", "day": "date32"},
+                 "outputs": [
+                   {"name": "ok", "target": "mart.ok", "entrypoint": "run.py"},
+                   {"name": "parted", "target": "mart.parted", "entrypoint": "run.py"}
+                 ]}"#
+            .to_vec(),
+        );
+        files.insert("run.py".into(), PASS_THROUGH_PY.to_vec());
+        let (kr, payload, signed) = sign(files);
+        let ctx = ExecContext {
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+        };
+        let err = execute_bundle_on_branch(&ctx, &payload, &signed, None, &dev_opts("pr_7"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::UnsupportedTable(_)), "{err:?}");
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard["mart.ok"].refs.contains_key("pr_7"),
+            "branch written by the failed build is dropped"
+        );
+        assert!(
+            guard["mart.parted"].refs.contains_key("pr_7"),
+            "pre-existing branch is kept"
+        );
     }
 }

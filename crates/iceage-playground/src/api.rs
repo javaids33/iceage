@@ -121,6 +121,7 @@ impl From<IceAgeError> for ApiError {
             IceAgeError::TransformFailed(_) => (422, "TRANSFORM_FAILED".into()),
             IceAgeError::Plugin(_) => (422, "PLUGIN_ERROR".into()),
             IceAgeError::Git(_) => (400, "GIT_ERROR".into()),
+            IceAgeError::UnsupportedTable(_) => (422, "UNSUPPORTED_TABLE".into()),
             IceAgeError::SandboxUnavailable(_) => (503, "SANDBOX_UNAVAILABLE".into()),
             IceAgeError::Iceberg(_)
             | IceAgeError::Storage(_)

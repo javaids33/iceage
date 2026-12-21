@@ -636,6 +636,11 @@ export const CodeTablesTab: React.FC<CodeTablesTabProps> = ({
                         </form>
 
                         {sqlError && <div className="banner banner-warn">{sqlError}</div>}
+                        {!sqlResult && tableDetail?.preview_error && (
+                          <div className="banner banner-warn">
+                            Preview unavailable: {tableDetail.preview_error}
+                          </div>
+                        )}
 
                         {previewData && previewData.rows.length > 0 ? (
                           <div className="panel">

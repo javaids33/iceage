@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
 use apache_avro::{
     Codec as AvroCodec, Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter,
 };
-use arrow::array::{new_null_array, ArrayRef, RecordBatch};
+use arrow::array::{new_null_array, Array, ArrayRef, AsArray, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use chrono::Utc;
@@ -22,6 +22,7 @@ use iceage_core::puffin::{
 use iceage_core::security::validate_identifier;
 use iceage_core::{IceAgeError, Result};
 
+use crate::partition::{self, PartitionKey, PartitionMetadata, ResolvedSpec};
 use crate::routes::StorageRouter;
 
 pub const SUMMARY_SHA: &str = "table-code.sha256";
@@ -158,6 +159,9 @@ pub struct TableMetadata {
     pub refs: BTreeMap<String, SnapshotRef>,
     #[serde(default)]
     pub statistics: Vec<StatisticsFileMetadata>,
+    /// Partition specs (`partition-specs`, `default-spec-id`, v1 `partition-spec`).
+    #[serde(flatten)]
+    pub partitioning: PartitionMetadata,
 }
 
 fn default_format_v2() -> i32 {
@@ -889,6 +893,36 @@ impl IcebergRestClient {
         self.commit_table(&ns, &table, &req).await
     }
 
+    /// Drops `branch` only if it still points at `expected_snapshot_id`. The catalog refuses the
+    /// commit (409) when the branch has moved, so a branch someone else wrote to in the meantime
+    /// is kept.
+    pub async fn drop_branch_at(
+        &self,
+        fqn: &str,
+        branch: &str,
+        expected_snapshot_id: i64,
+    ) -> Result<CommitTableResponse> {
+        validate_identifier(branch, false)?;
+        if branch == "main" {
+            return Err(IceAgeError::InvalidInput(
+                "cannot drop 'main' branch".into(),
+            ));
+        }
+        let (ns, table) = TableIdent::parse(fqn)?;
+        let req = CommitTableRequest {
+            requirements: vec![serde_json::json!({
+                "type": "assert-ref-snapshot-id",
+                "ref": branch,
+                "snapshot-id": expected_snapshot_id,
+            })],
+            updates: vec![serde_json::json!({
+                "action": "remove-snapshot-ref",
+                "ref-name": branch,
+            })],
+        };
+        self.commit_table(&ns, &table, &req).await
+    }
+
     pub async fn rollback_to_snapshot(
         &self,
         fqn: &str,
@@ -989,31 +1023,46 @@ impl IcebergRestClient {
     /// Ensure the table exists and make its current schema match exactly the columns of
     /// `batches` (by name), reusing an existing schema when one matches and otherwise adding a
     /// new one (field ids are reused by name, new columns get fresh ids). Batches are then cast
-    /// and ordered to that schema.
-    ///
-    /// Iceberg keeps one current schema per table, and writers record it as the snapshot's
-    /// `schema-id`. Pointing it at the written shape means a branch snapshot records the columns
-    /// it really has, instead of inheriting columns another branch added. Callers writing to a
-    /// branch other than `main` must call [`Self::sync_current_schema_to_main`] afterwards so
-    /// readers of `main` keep seeing `main`'s shape.
+    /// and ordered to that schema. See [`Self::align_arrow_to_schema`].
     pub async fn align_arrow_to_table(
         &self,
         fqn: &str,
         batches: &[RecordBatch],
     ) -> Result<(LoadTableResponse, Vec<RecordBatch>)> {
+        let a = self.align_arrow_to_schema(fqn, batches, true).await?;
+        Ok((a.loaded, a.aligned))
+    }
+
+    /// Find or add the schema matching the columns of `batches` (by name) and cast the batches
+    /// to it. With `make_current`, the table's current schema is pointed at it (writers that go
+    /// through an engine, and writes to `main`, need that); without, the schema is only added, so
+    /// a write to another branch can record it as its snapshot's `schema-id` without touching the
+    /// current schema that `main`'s readers and concurrent writers see.
+    ///
+    /// The commit asserts the last assigned field id (when it adds a schema) and the current
+    /// schema id (when it changes the current schema), so a concurrent schema change makes it
+    /// fail instead of being overwritten.
+    pub async fn align_arrow_to_schema(
+        &self,
+        fqn: &str,
+        batches: &[RecordBatch],
+        make_current: bool,
+    ) -> Result<AlignedWrite> {
         let input_schema = batches
             .first()
             .map(|b| b.schema())
             .unwrap_or_else(|| Arc::new(ArrowSchema::empty()));
 
-        let mut loaded = match self.load_table_fqn(fqn).await {
-            Ok(tbl) => tbl,
-            Err(IceAgeError::NotFound(_)) => {
+        let (mut loaded, created) = match self.load_table_fqn(fqn).await {
+            Ok(tbl) => (tbl, false),
+            Err(IceAgeError::NotFound(_)) => (
                 self.create_table_from_arrow(fqn, &input_schema, BTreeMap::new())
-                    .await?
-            }
+                    .await?,
+                true,
+            ),
             Err(e) => return Err(e),
         };
+        let prior_current = (!created).then_some(loaded.metadata.current_schema_id);
 
         let wanted: Vec<String> = input_schema
             .fields()
@@ -1043,6 +1092,8 @@ impl IcebergRestClient {
         };
 
         let mut updates = Vec::new();
+        let mut requirements = Vec::new();
+        let mut added_fields: Option<Vec<IcebergField>> = None;
         let target_schema_id = match existing_id {
             Some(id) => id,
             None => {
@@ -1079,44 +1130,132 @@ impl IcebergRestClient {
                     }
                 }
                 let new_id = meta.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1;
+                requirements.push(serde_json::json!({
+                    "type": "assert-last-assigned-field-id",
+                    "last-assigned-field-id": meta.last_column_id,
+                }));
                 updates.push(serde_json::json!({
                     "action": "add-schema",
                     "schema": IcebergSchema {
                         schema_type: "struct".into(),
                         schema_id: new_id,
-                        fields,
+                        fields: fields.clone(),
                     },
                     "last-column-id": next_id - 1,
                 }));
+                added_fields = Some(fields);
                 new_id
             }
         };
-        if target_schema_id != meta.current_schema_id || !updates.is_empty() {
+        let set_current = make_current && target_schema_id != meta.current_schema_id
+            || make_current && added_fields.is_some();
+        if set_current {
+            requirements.push(serde_json::json!({
+                "type": "assert-current-schema-id",
+                "current-schema-id": meta.current_schema_id,
+            }));
             updates.push(serde_json::json!({
                 "action": "set-current-schema",
                 "schema-id": if existing_id.is_some() { target_schema_id } else { -1 },
             }));
+        }
+        let mut schema_id = target_schema_id;
+        if !updates.is_empty() {
             let (ns, table) = TableIdent::parse(fqn)?;
             let commit = self
                 .commit_table(
                     &ns,
                     &table,
                     &CommitTableRequest {
-                        requirements: vec![],
+                        requirements,
                         updates,
                     },
                 )
                 .await?;
             loaded.metadata = commit.metadata;
+            if let Some(fields) = &added_fields {
+                // The catalog may give the added schema another id (or reuse an equal one).
+                schema_id = if set_current {
+                    loaded.metadata.current_schema_id
+                } else {
+                    loaded
+                        .metadata
+                        .schemas
+                        .iter()
+                        .filter(|s| {
+                            s.fields.len() == fields.len()
+                                && s.fields
+                                    .iter()
+                                    .zip(fields)
+                                    .all(|(a, b)| a.id == b.id && a.name == b.name)
+                        })
+                        .map(|s| s.schema_id)
+                        .max()
+                        .ok_or_else(|| {
+                            IceAgeError::Iceberg(format!(
+                                "table {fqn}: the schema just added is missing from the catalog's reply"
+                            ))
+                        })?
+                };
+            }
         }
 
         let target_iceberg_schema = loaded
             .metadata
-            .current_schema()
-            .ok_or_else(|| IceAgeError::Iceberg(format!("table {fqn} missing current schema")))?;
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == schema_id)
+            .ok_or_else(|| {
+                IceAgeError::Iceberg(format!("table {fqn} missing schema {schema_id}"))
+            })?;
         let target_arrow = Arc::new(iceberg_schema_to_arrow(target_iceberg_schema)?);
         let aligned = align_batches_to_schema(batches, target_arrow)?;
-        Ok((loaded, aligned))
+        let changed_current = set_current
+            .then_some(())
+            .and(prior_current)
+            .is_some_and(|p| p != loaded.metadata.current_schema_id);
+        Ok(AlignedWrite {
+            loaded,
+            aligned,
+            schema_id,
+            prior_current,
+            changed_current,
+        })
+    }
+
+    /// Undo the current-schema change an [`AlignedWrite`] made, if it made one: set the current
+    /// schema back to `prior_current`, asserting it is still the one the alignment set. If
+    /// anything changed the schema since (another writer, a user), the catalog refuses and the
+    /// newer schema is kept (logged, not an error).
+    pub async fn undo_current_schema_change(&self, fqn: &str, a: &AlignedWrite) {
+        let (Some(prior), true) = (a.prior_current, a.changed_current) else {
+            return;
+        };
+        let res = match TableIdent::parse(fqn) {
+            Ok((ns, table)) => {
+                self.commit_table(
+                    &ns,
+                    &table,
+                    &CommitTableRequest {
+                        requirements: vec![serde_json::json!({
+                            "type": "assert-current-schema-id",
+                            "current-schema-id": a.loaded.metadata.current_schema_id,
+                        })],
+                        updates: vec![serde_json::json!({
+                            "action": "set-current-schema",
+                            "schema-id": prior,
+                        })],
+                    },
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
+            tracing::warn!(
+                "{fqn}: the current schema was not set back to {prior} after this write (it changed since, or the commit failed); left as it is: {e}"
+            );
+        }
     }
 
     /// Point the table's current schema at the schema of the snapshot `main` references, so
@@ -1147,6 +1286,34 @@ impl IcebergRestClient {
         .await?;
         Ok(())
     }
+}
+
+/// Result of [`IcebergRestClient::align_arrow_to_schema`].
+pub struct AlignedWrite {
+    pub loaded: LoadTableResponse,
+    /// The batches, cast and ordered to the schema `schema_id`.
+    pub aligned: Vec<RecordBatch>,
+    /// The schema the batches match: the one a snapshot of them records as its `schema-id`.
+    pub schema_id: i32,
+    /// The table's current schema before the alignment (`None` when it created the table).
+    pub prior_current: Option<i32>,
+    /// Whether the alignment changed the table's current schema.
+    pub changed_current: bool,
+}
+
+/// A per-table lock that serializes IceAge's own writes to one table within this process, so two
+/// builds cannot interleave their schema alignment and restore (and capture each other's
+/// aligned schema as the one to restore). Writers in other processes are covered by the commit
+/// requirements instead.
+pub fn table_write_lock(fqn: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    locks.entry(fqn.to_string()).or_default().clone()
 }
 
 pub async fn read_blobs_for_snapshot(
@@ -1414,15 +1581,183 @@ pub fn align_batches_to_schema(
     Ok(out)
 }
 
-/// Read an Iceberg snapshot's data files (Avro manifest-list -> Avro manifests -> Parquet)
-/// directly via `StorageRouter`. Works identically on `site-a` and non-Sail `site-b`.
-pub async fn scan_table(
-    router: &StorageRouter,
-    metadata: &TableMetadata,
+/// What to do instead when a snapshot has delete files the native reader cannot apply.
+pub const DELETE_REFUSAL_HINT: &str = "IceAge's native reader can't apply them yet, so it \
+     refuses rather than return rows that were deleted. Run compaction first (for example \
+     Spark's rewrite_data_files with delete-file-threshold=1, or rewrite_position_delete_files), \
+     or read the table through a Spark Connect engine (a `sql` bundle on a catalog with \
+     sail_remote).";
+
+/// Highest Iceberg table format version IceAge reads and writes natively.
+pub const MAX_NATIVE_FORMAT_VERSION: i32 = 2;
+
+/// Field id of the `file_path` column of position delete files.
+const POS_DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
+
+/// Arrow field metadata key under which the Parquet reader exposes Iceberg field ids.
+const PARQUET_FIELD_ID_KEY: &str = parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
+/// Refuse tables in a format version the native reader and writer do not implement.
+pub fn check_native_format_version(metadata: &TableMetadata, what: &str) -> Result<()> {
+    if metadata.format_version > MAX_NATIVE_FORMAT_VERSION {
+        return Err(IceAgeError::UnsupportedTable(format!(
+            "table at {} is Iceberg format v{}; IceAge's native {what} supports up to v{}, so it \
+             refuses rather than misread or miswrite it.{} Use a Spark Connect engine (a `sql` \
+             bundle on a catalog with sail_remote) for this table.",
+            metadata.location,
+            metadata.format_version,
+            MAX_NATIVE_FORMAT_VERSION,
+            if what == "writer" {
+                " Nothing was written."
+            } else {
+                ""
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// The native writer writes format v2 manifests and manifest lists, which a format v1 table
+/// must not contain (catalogs reject the commit). Native reads of v1 tables are fine.
+fn check_native_write_format_v2(metadata: &TableMetadata) -> Result<()> {
+    if metadata.format_version < 2 {
+        return Err(IceAgeError::UnsupportedTable(format!(
+            "table at {} is Iceberg format v{}; IceAge's native writer writes format v2 metadata, \
+             so it refuses rather than leave files the catalog will not commit. Nothing was \
+             written. Upgrade the table to format v2 (for example ALTER TABLE ... SET \
+             TBLPROPERTIES ('format-version' = '2')), or write it through a Spark Connect engine.",
+            metadata.location, metadata.format_version
+        )));
+    }
+    Ok(())
+}
+
+/// One entry of a snapshot's manifest list.
+#[derive(Debug, Clone)]
+pub struct ManifestListEntry {
+    pub manifest_path: String,
+    /// 0 = data manifest, 1 = delete manifest.
+    pub content: i32,
+    /// Sequence number of the manifest; inherited by its ADDED entries.
+    pub sequence_number: i64,
+    pub partition_spec_id: i32,
+}
+
+/// A live (ADDED or EXISTING) entry of a manifest.
+#[derive(Debug, Clone)]
+pub struct ManifestFileEntry {
+    /// 0 = data, 1 = position deletes, 2 = equality deletes.
+    pub content: i32,
+    pub file_path: String,
+    pub file_format: String,
+    /// Data sequence number, after inheritance from the manifest.
+    pub data_sequence_number: i64,
+    pub record_count: i64,
+    /// Position delete files: the one data file they apply to, when the writer recorded it.
+    pub referenced_data_file: Option<String>,
+    /// Position delete files: lower and upper bound of the `file_path` column, when recorded.
+    pub file_path_bounds: Option<(String, String)>,
+}
+
+impl ManifestFileEntry {
+    /// Whether this position delete file may hold deletes for `data` (sequence number rule,
+    /// then the referenced data file or the `file_path` bounds when the writer recorded them).
+    fn may_apply_to(&self, data: &ManifestFileEntry) -> bool {
+        if data.data_sequence_number > self.data_sequence_number {
+            return false;
+        }
+        if let Some(r) = &self.referenced_data_file {
+            return r == &data.file_path;
+        }
+        if let Some((lo, hi)) = &self.file_path_bounds {
+            return lo.as_str() <= data.file_path.as_str()
+                && data.file_path.as_str() <= hi.as_str();
+        }
+        true
+    }
+}
+
+/// The live files of one snapshot, by kind.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotFiles {
+    pub data_files: Vec<ManifestFileEntry>,
+    pub position_deletes: Vec<ManifestFileEntry>,
+    pub equality_deletes: Vec<ManifestFileEntry>,
+    /// Format v3 deletion vectors (position deletes stored in Puffin files).
+    pub deletion_vectors: Vec<ManifestFileEntry>,
+}
+
+impl SnapshotFiles {
+    pub fn has_delete_files(&self) -> bool {
+        !self.position_deletes.is_empty()
+            || !self.equality_deletes.is_empty()
+            || !self.deletion_vectors.is_empty()
+    }
+
+    fn push(&mut self, e: ManifestFileEntry) {
+        match e.content {
+            0 => self.data_files.push(e),
+            1 if e.file_format.eq_ignore_ascii_case("puffin") => self.deletion_vectors.push(e),
+            1 => self.position_deletes.push(e),
+            _ => self.equality_deletes.push(e),
+        }
+    }
+
+    /// Why the native reader cannot apply this snapshot's delete files, if it cannot.
+    fn unsupported_delete_reason(&self) -> Option<String> {
+        let mut kinds = Vec::new();
+        if !self.equality_deletes.is_empty() {
+            kinds.push(format!(
+                "{} equality delete file(s)",
+                self.equality_deletes.len()
+            ));
+        }
+        if !self.deletion_vectors.is_empty() {
+            kinds.push(format!(
+                "{} deletion vector(s)",
+                self.deletion_vectors.len()
+            ));
+        }
+        if let Some(f) = self
+            .position_deletes
+            .iter()
+            .find(|f| !f.file_format.eq_ignore_ascii_case("parquet"))
+        {
+            kinds.push(format!("position delete files in {} format", f.file_format));
+        }
+        if kinds.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "it has {} (merge-on-read); {DELETE_REFUSAL_HINT}",
+            kinds.join(" and ")
+        ))
+    }
+
+    /// Why the native reader cannot read this snapshot correctly, if it cannot.
+    pub fn unsupported_reason(&self) -> Option<String> {
+        self.unsupported_delete_reason().or_else(|| {
+            self.data_files
+                .iter()
+                .find(|f| !f.file_format.eq_ignore_ascii_case("parquet"))
+                .map(non_parquet_reason)
+        })
+    }
+}
+
+fn non_parquet_reason(f: &ManifestFileEntry) -> String {
+    format!(
+        "data file {} is in {} format (IceAge's native reader reads Parquet only)",
+        f.file_path, f.file_format
+    )
+}
+
+/// Resolve a snapshot id or ref name (`None` = `main`/current) to a snapshot.
+fn resolve_snapshot<'a>(
+    metadata: &'a TableMetadata,
     snapshot_or_ref: Option<&str>,
-    limit: Option<usize>,
-) -> Result<Vec<RecordBatch>> {
-    let snap = match snapshot_or_ref {
+) -> Result<Option<&'a Snapshot>> {
+    Ok(match snapshot_or_ref {
         None => metadata.current_snapshot(),
         Some(spec) => {
             if let Some(r) = metadata.refs.get(spec) {
@@ -1435,48 +1770,626 @@ pub async fn scan_table(
                 )));
             }
         }
-    };
-    let Some(snap) = snap else {
-        return Ok(Vec::new());
-    };
+    })
+}
+
+async fn read_manifest_list(
+    router: &StorageRouter,
+    snap: &Snapshot,
+) -> Result<Vec<ManifestListEntry>> {
     if snap.manifest_list.is_empty() {
         return Ok(Vec::new());
     }
+    parse_manifest_list(&router.get_bytes(&snap.manifest_list).await?)
+}
 
-    let manifest_list_bytes = router.get_bytes(&snap.manifest_list).await?;
-    let manifest_paths = parse_manifest_list_paths(&manifest_list_bytes)?;
+/// Read only the delete manifests of a manifest list.
+async fn read_delete_files(
+    router: &StorageRouter,
+    manifests: &[ManifestListEntry],
+) -> Result<SnapshotFiles> {
+    let mut out = SnapshotFiles::default();
+    for m in manifests.iter().filter(|m| m.content != 0) {
+        let bytes = router.get_bytes(&m.manifest_path).await?;
+        for e in parse_manifest_entries(&bytes, m.sequence_number)? {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
+/// List every live data and delete file of a snapshot (all manifests).
+pub async fn plan_snapshot_files(router: &StorageRouter, snap: &Snapshot) -> Result<SnapshotFiles> {
+    let mut out = SnapshotFiles::default();
+    for m in read_manifest_list(router, snap).await? {
+        let mbytes = router.get_bytes(&m.manifest_path).await?;
+        for e in parse_manifest_entries(&mbytes, m.sequence_number)? {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the snapshot `snapshot_or_ref` resolves to has any live delete files. Reads only the
+/// delete manifests.
+pub async fn snapshot_has_delete_files(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snapshot_or_ref: Option<&str>,
+) -> Result<bool> {
+    match resolve_snapshot(metadata, snapshot_or_ref)? {
+        Some(snap) => {
+            let manifests = read_manifest_list(router, snap).await?;
+            Ok(read_delete_files(router, &manifests)
+                .await?
+                .has_delete_files())
+        }
+        None => Ok(false),
+    }
+}
+
+/// Whether a snapshot summary proves the snapshot has no delete files: `Some(true)` when
+/// `total-delete-files` is recorded as 0 (and no delete total is above 0), `Some(false)` when a
+/// delete total is above 0, `None` when the summary cannot tell. Writers only carry totals forward
+/// when the parent snapshot had them (Iceberg Java's `SnapshotProducer`, PyIceberg), so a
+/// merge-on-read snapshot on top of one written without totals (as IceAge 0.1.1 wrote them) has
+/// `total-records` but no `total-delete-files`.
+pub fn summary_has_no_delete_files(summary: &BTreeMap<String, String>) -> Option<bool> {
+    let get = |k: &str| summary.get(k).map(|v| v.parse::<i64>().ok());
+    let keys = [
+        "total-delete-files",
+        "total-position-deletes",
+        "total-equality-deletes",
+    ];
+    if keys
+        .iter()
+        .any(|k| matches!(get(k), Some(Some(n)) if n > 0))
+    {
+        return Some(false);
+    }
+    match get("total-delete-files") {
+        Some(Some(0)) if keys.iter().all(|k| !matches!(get(k), Some(None))) => Some(true),
+        _ => None,
+    }
+}
+
+/// Rows of a snapshot, from its summary: `total-records`, but only when the summary proves the
+/// snapshot has no delete files ([`summary_has_no_delete_files`]). `None` (unknown) otherwise:
+/// `total-records` minus `total-position-deletes` is wrong when position deletes outlive the
+/// rows they pointed at (after compaction), and a summary without delete totals says nothing.
+/// Use [`count_live_rows`] for an exact count.
+pub fn live_record_count(summary: &BTreeMap<String, String>) -> Option<i64> {
+    let total = summary.get("total-records")?.parse::<i64>().ok()?;
+    (summary_has_no_delete_files(summary) == Some(true)).then_some(total)
+}
+
+/// Exact number of live rows of a snapshot, from manifest record counts and position delete
+/// files (data files are not read). Only deletes that apply to a live data file, at a position
+/// inside it, are counted, each once. Refuses snapshots with equality deletes or deletion vectors.
+pub async fn count_live_rows(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snap: &Snapshot,
+) -> Result<i64> {
+    check_native_format_version(metadata, "reader")?;
+    let files = plan_snapshot_files(router, snap).await?;
+    if let Some(why) = files.unsupported_delete_reason() {
+        return Err(IceAgeError::UnsupportedTable(format!(
+            "cannot count the rows of the table at {} at snapshot {}: {why}",
+            metadata.location, snap.snapshot_id
+        )));
+    }
+    let mut cache = PositionDeleteCache::default();
+    let mut live = 0i64;
+    for df in &files.data_files {
+        let deleted = cache
+            .positions_for(router, &files.position_deletes, df)
+            .await?;
+        let gone = deleted
+            .iter()
+            .filter(|p| **p >= 0 && **p < df.record_count)
+            .count() as i64;
+        live += df.record_count - gone;
+    }
+    Ok(live)
+}
+
+/// Position delete files, loaded on first use: per delete file, deleted positions by data file.
+#[derive(Default)]
+struct PositionDeleteCache {
+    loaded: BTreeMap<String, HashMap<String, Vec<i64>>>,
+}
+
+impl PositionDeleteCache {
+    /// Sorted, distinct positions deleted from `data` by the delete files that apply to it.
+    async fn positions_for(
+        &mut self,
+        router: &StorageRouter,
+        deletes: &[ManifestFileEntry],
+        data: &ManifestFileEntry,
+    ) -> Result<Vec<i64>> {
+        let mut out = Vec::new();
+        for d in deletes.iter().filter(|d| d.may_apply_to(data)) {
+            if !self.loaded.contains_key(&d.file_path) {
+                let by_file = load_position_delete_file(router, d).await?;
+                self.loaded.insert(d.file_path.clone(), by_file);
+            }
+            if let Some(p) = self.loaded[&d.file_path].get(data.file_path.as_str()) {
+                out.extend_from_slice(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+}
+
+async fn load_position_delete_file(
+    router: &StorageRouter,
+    f: &ManifestFileEntry,
+) -> Result<HashMap<String, Vec<i64>>> {
+    let mut out: HashMap<String, Vec<i64>> = HashMap::new();
+    let bytes = router.get_bytes(&f.file_path).await?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .and_then(|b| b.build())
+        .map_err(|e| {
+            IceAgeError::Iceberg(format!(
+                "position delete file {} could not be read: {e}",
+                f.file_path
+            ))
+        })?;
+    for batch in reader {
+        let batch = batch.map_err(|e| {
+            IceAgeError::Iceberg(format!(
+                "position delete file {} could not be decoded: {e}",
+                f.file_path
+            ))
+        })?;
+        let col = |name: &str, dt: &DataType| -> Result<ArrayRef> {
+            let idx = batch.schema().index_of(name).map_err(|_| {
+                IceAgeError::Iceberg(format!(
+                    "position delete file {} has no {name:?} column",
+                    f.file_path
+                ))
+            })?;
+            cast(batch.column(idx).as_ref(), dt).map_err(|e| {
+                IceAgeError::Iceberg(format!(
+                    "position delete file {} column {name:?}: {e}",
+                    f.file_path
+                ))
+            })
+        };
+        let paths = col("file_path", &DataType::Utf8)?;
+        let positions = col("pos", &DataType::Int64)?;
+        let paths = paths.as_string::<i32>();
+        let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
+        for i in 0..batch.num_rows() {
+            if paths.is_null(i) || positions.is_null(i) {
+                continue;
+            }
+            let (p, pos) = (paths.value(i), positions.value(i));
+            match out.get_mut(p) {
+                Some(v) => v.push(pos),
+                None => {
+                    out.insert(p.to_string(), vec![pos]);
+                }
+            }
+        }
+    }
+    for v in out.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    Ok(out)
+}
+
+/// The schema a read of `snapshot_or_ref` projects onto. `main` (or no ref) reads with the
+/// table's current schema, as Iceberg Java's `SnapshotUtil.schemaFor` does, so a rename made
+/// after the last snapshot is seen. A tag, a snapshot id and any other branch read with the
+/// snapshot's schema: IceAge writes a PR branch with its own shape and keeps the current schema
+/// on `main`'s, so reading a PR branch with the current schema would hide the columns it adds
+/// (Java uses the current schema for every branch).
+fn read_schema<'a>(
+    metadata: &'a TableMetadata,
+    snapshot_or_ref: Option<&str>,
+    snap: &Snapshot,
+) -> Option<&'a IcebergSchema> {
+    let current = metadata.current_schema();
+    let of_snapshot = snap
+        .schema_id
+        .and_then(|id| metadata.schemas.iter().find(|s| s.schema_id == id));
+    let reads_main = match snapshot_or_ref {
+        None => true,
+        Some(r) => r == "main" && metadata.refs.contains_key("main"),
+    };
+    if reads_main {
+        current.or(of_snapshot)
+    } else {
+        of_snapshot.or(current)
+    }
+}
+
+/// Field id Arrow carries for a Parquet column, if the file recorded one.
+fn arrow_field_id(f: &ArrowField) -> Option<i32> {
+    f.metadata()
+        .get(PARQUET_FIELD_ID_KEY)
+        .and_then(|v| v.parse().ok())
+}
+
+fn is_nested_type(ty: &serde_json::Value) -> bool {
+    ty.get("type").and_then(|t| t.as_str()).is_some()
+}
+
+/// Arrow type a column of Iceberg type `ty` is read as: primitives as [`iceberg_type_to_arrow`],
+/// structs, lists and maps recursively with every child nullable (map keys excepted) and no
+/// field metadata, so batches read from different files share one type. `None` when the type
+/// holds a primitive the reader has no Arrow mapping for.
+fn iceberg_read_type(ty: &serde_json::Value) -> Option<DataType> {
+    match ty.get("type").and_then(|t| t.as_str()) {
+        Some("struct") => {
+            let mut fields = Vec::new();
+            for f in ty.get("fields")?.as_array()? {
+                fields.push(ArrowField::new(
+                    f.get("name")?.as_str()?,
+                    iceberg_read_type(f.get("type")?)?,
+                    true,
+                ));
+            }
+            Some(DataType::Struct(fields.into()))
+        }
+        Some("list") => Some(DataType::List(Arc::new(ArrowField::new(
+            "element",
+            iceberg_read_type(ty.get("element")?)?,
+            true,
+        )))),
+        Some("map") => {
+            let entries = DataType::Struct(
+                vec![
+                    ArrowField::new("key", iceberg_read_type(ty.get("key")?)?, false),
+                    ArrowField::new("value", iceberg_read_type(ty.get("value")?)?, true),
+                ]
+                .into(),
+            );
+            Some(DataType::Map(
+                Arc::new(ArrowField::new("key_value", entries, false)),
+                false,
+            ))
+        }
+        _ => ty
+            .is_string()
+            .then(|| iceberg_type_to_arrow(ty).ok())
+            .flatten(),
+    }
+}
+
+/// Whether a primitive read from a file is the type the schema expects (time zones of
+/// `timestamptz` compared only for presence).
+fn same_primitive(expected: &DataType, file: &DataType) -> bool {
+    use DataType::*;
+    match (expected, file) {
+        (Timestamp(u1, z1), Timestamp(u2, z2)) => u1 == u2 && z1.is_some() == z2.is_some(),
+        // The same Iceberg type in another Arrow width: PyIceberg's files carry an Arrow schema
+        // hint with large strings, binaries and lists, which the Parquet reader honours.
+        (Utf8, Utf8 | LargeUtf8 | Utf8View) => true,
+        (Binary, Binary | LargeBinary | BinaryView) => true,
+        _ => expected == file,
+    }
+}
+
+/// Whether a nested column of a data file has exactly the structure of Iceberg type `ty`: the
+/// same child names in the same order, the same field ids when the file has them, and the same
+/// primitive types. The native reader does not map nested fields by id, so anything else (a
+/// nested field renamed, added, dropped, reordered or promoted since the file was written) is
+/// refused rather than read with the file's shape.
+fn nested_matches(file: &DataType, ty: &serde_json::Value, has_ids: bool) -> bool {
+    let id_of = |v: Option<&serde_json::Value>| v.and_then(|x| x.as_i64()).map(|x| x as i32);
+    let id_ok = |f: &ArrowField, want: Option<i32>| !has_ids || arrow_field_id(f) == want;
+    match ty.get("type").and_then(|t| t.as_str()) {
+        Some("struct") => {
+            let (DataType::Struct(ff), Some(fields)) =
+                (file, ty.get("fields").and_then(|f| f.as_array()))
+            else {
+                return false;
+            };
+            ff.len() == fields.len()
+                && ff.iter().zip(fields).all(|(a, f)| {
+                    Some(a.name().as_str()) == f.get("name").and_then(|n| n.as_str())
+                        && id_ok(a, id_of(f.get("id")))
+                        && f.get("type")
+                            .is_some_and(|t| nested_matches(a.data_type(), t, has_ids))
+                })
+        }
+        Some("list") => match file {
+            DataType::List(e) | DataType::LargeList(e) => {
+                id_ok(e, id_of(ty.get("element-id")))
+                    && ty
+                        .get("element")
+                        .is_some_and(|t| nested_matches(e.data_type(), t, has_ids))
+            }
+            _ => false,
+        },
+        Some("map") => match file {
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(kv) if kv.len() == 2 => {
+                    id_ok(&kv[0], id_of(ty.get("key-id")))
+                        && id_ok(&kv[1], id_of(ty.get("value-id")))
+                        && ty
+                            .get("key")
+                            .is_some_and(|t| nested_matches(kv[0].data_type(), t, has_ids))
+                        && ty
+                            .get("value")
+                            .is_some_and(|t| nested_matches(kv[1].data_type(), t, has_ids))
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        Some(_) => false,
+        None => match iceberg_type_to_arrow(ty) {
+            Ok(expected) => ty.is_string() && same_primitive(&expected, file),
+            // A primitive without an Arrow mapping (uuid, fixed, time): kept as the file has it.
+            Err(_) => ty.is_string(),
+        },
+    }
+}
+
+/// Give `data` the type `dt` (same physical layout: only child names, nullability, metadata and
+/// time zone labels change), recursively. Errors when the layouts differ (for example a large
+/// string or list where `dt` has a regular one); the caller casts instead.
+fn retype(
+    data: arrow::array::ArrayData,
+    dt: &DataType,
+) -> std::result::Result<arrow::array::ArrayData, arrow::error::ArrowError> {
+    use DataType::*;
+    let same_layout = match (data.data_type(), dt) {
+        (Struct(a), Struct(b)) => a.len() == b.len(),
+        (List(_), List(_)) | (Map(_, _), Map(_, _)) => true,
+        (Timestamp(u1, _), Timestamp(u2, _)) => u1 == u2,
+        (a, b) => a == b,
+    };
+    if !same_layout {
+        return Err(arrow::error::ArrowError::CastError(format!(
+            "{} and {dt} have different layouts",
+            data.data_type()
+        )));
+    }
+    let children = match dt {
+        DataType::Struct(fs) => data
+            .child_data()
+            .iter()
+            .zip(fs.iter())
+            .map(|(c, f)| retype(c.clone(), f.data_type()))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        DataType::List(f) | DataType::Map(f, _) => data
+            .child_data()
+            .iter()
+            .map(|c| retype(c.clone(), f.data_type()))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        _ => data.child_data().to_vec(),
+    };
+    data.into_builder()
+        .data_type(dt.clone())
+        .child_data(children)
+        .build()
+}
+
+/// How data file columns map onto the Iceberg schema of a read.
+struct ReadProjection {
+    fields: Vec<IcebergField>,
+    /// Arrow type per field (`None` when the reader has no Arrow mapping for it).
+    types: Vec<Option<DataType>>,
+    /// Per field: whether matching by name is safe for files without field ids (no column of
+    /// the table's history was renamed to or from this name, or dropped and re-added under it,
+    /// and a nested column's type never changed).
+    name_match_safe: Vec<bool>,
+}
+
+impl ReadProjection {
+    fn new(metadata: &TableMetadata, schema: &IcebergSchema) -> Self {
+        let mut name_match_safe = Vec::with_capacity(schema.fields.len());
+        for f in &schema.fields {
+            let history = metadata.schemas.iter().flat_map(|s| s.fields.iter());
+            let renamed = history
+                .clone()
+                .any(|o| (o.id == f.id) != (o.name == f.name));
+            let nested_changed = is_nested_type(&f.field_type)
+                && history
+                    .filter(|o| o.id == f.id)
+                    .any(|o| o.field_type != f.field_type);
+            name_match_safe.push(!renamed && !nested_changed);
+        }
+        Self {
+            types: schema
+                .fields
+                .iter()
+                .map(|f| iceberg_read_type(&f.field_type))
+                .collect(),
+            fields: schema.fields.clone(),
+            name_match_safe,
+        }
+    }
+
+    /// Project one batch of `path` onto the schema: by Iceberg field id when the file carries
+    /// field ids, else by name where that is safe; columns the file lacks are typed NULLs.
+    fn apply(&self, path: &str, batch: &RecordBatch) -> Result<RecordBatch> {
+        let schema = batch.schema();
+        let ids: Vec<Option<i32>> = schema.fields().iter().map(|f| arrow_field_id(f)).collect();
+        let has_ids = ids.iter().any(Option::is_some);
+        let cast_opts = arrow::compute::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let mut cols = Vec::with_capacity(self.fields.len());
+        let mut out_fields = Vec::with_capacity(self.fields.len());
+        for (i, f) in self.fields.iter().enumerate() {
+            let idx = if has_ids {
+                ids.iter().position(|id| *id == Some(f.id))
+            } else {
+                let idx = schema.index_of(&f.name).ok();
+                if !self.name_match_safe[i] {
+                    return Err(IceAgeError::UnsupportedTable(format!(
+                        "data file {path} has no Iceberg field ids, and column {:?} was renamed or \
+                         dropped and re-added in the table's history, so matching it by name could \
+                         return another column's values. Rewrite the table's data files with an \
+                         Iceberg writer (for example rewrite_data_files) first.",
+                        f.name
+                    )));
+                }
+                idx
+            };
+            let nested = is_nested_type(&f.field_type);
+            let col = match (idx, &self.types[i]) {
+                (Some(c), _) if nested => {
+                    let file_col = batch.column(c);
+                    if !nested_matches(file_col.data_type(), &f.field_type, has_ids) {
+                        return Err(IceAgeError::UnsupportedTable(format!(
+                            "data file {path}: nested column {:?} does not have the structure the \
+                             table schema gives it (a nested field was renamed, added, dropped, \
+                             reordered or retyped since the file was written). IceAge's native \
+                             reader does not map nested fields by id yet, so it refuses rather \
+                             than return the file's shape. Rewrite the table's data files first, \
+                             or read it through a Spark Connect engine.",
+                            f.name
+                        )));
+                    }
+                    match &self.types[i] {
+                        // Same layout (names, nullability, metadata differ): relabel in place.
+                        // Different widths (large strings or lists): cast, refusing lossy values.
+                        Some(dt) => match retype(file_col.to_data(), dt) {
+                            Ok(data) => arrow::array::make_array(data),
+                            Err(_) => {
+                                arrow::compute::cast_with_options(file_col.as_ref(), dt, &cast_opts)
+                                    .map_err(|e| {
+                                        IceAgeError::UnsupportedTable(format!(
+                                            "data file {path}: nested column {:?} cannot be read \
+                                             as the table's type: {e}",
+                                            f.name
+                                        ))
+                                    })?
+                            }
+                        },
+                        None => file_col.clone(),
+                    }
+                }
+                (Some(c), Some(dt)) if batch.column(c).data_type() != dt => {
+                    arrow::compute::cast_with_options(batch.column(c).as_ref(), dt, &cast_opts)
+                        .map_err(|e| {
+                            IceAgeError::UnsupportedTable(format!(
+                                "data file {path}: column {:?} cannot be read as {dt:?}: {e}",
+                                f.name
+                            ))
+                        })?
+                }
+                (Some(c), _) => batch.column(c).clone(),
+                (None, Some(dt)) => new_null_array(dt, batch.num_rows()),
+                (None, None) => {
+                    return Err(IceAgeError::UnsupportedTable(format!(
+                        "data file {path} has no column {:?}, and IceAge's native reader has no \
+                         Arrow type for its Iceberg type {} to fill it with NULLs",
+                        f.name, f.field_type
+                    )));
+                }
+            };
+            out_fields.push(ArrowField::new(&f.name, col.data_type().clone(), true));
+            cols.push(col);
+        }
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(out_fields)), cols)
+            .map_err(|e| IceAgeError::Iceberg(format!("data file {path}: projection failed: {e}")))
+    }
+}
+
+/// Read an Iceberg snapshot's rows (Avro manifest-list -> Avro manifests -> Parquet) directly via
+/// `StorageRouter`. Works identically on `site-a` and non-Sail `site-b`.
+///
+/// Columns are matched to the snapshot's schema by Iceberg field id (by name only for files
+/// without field ids, and only when that is unambiguous), so renamed, dropped or re-added
+/// columns read correctly. Position delete files are applied (a delete applies to a data file
+/// with the same path and a data sequence number no greater than its own). Snapshots with
+/// equality deletes, deletion vectors, non-Parquet files or format v3+ are refused with
+/// [`IceAgeError::UnsupportedTable`]: never return rows that other engines would not.
+///
+/// Delete manifests are read first; data manifests, data files and the position delete files
+/// that may apply to them are read lazily, so a `limit` stops reading early.
+pub async fn scan_table(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snapshot_or_ref: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<RecordBatch>> {
+    check_native_format_version(metadata, "reader")?;
+    let Some(snap) = resolve_snapshot(metadata, snapshot_or_ref)? else {
+        return Ok(Vec::new());
+    };
+    let manifests = read_manifest_list(router, snap).await?;
+    let deletes = read_delete_files(router, &manifests).await?;
+    if let Some(why) = deletes.unsupported_delete_reason() {
+        return Err(IceAgeError::UnsupportedTable(format!(
+            "table at {} cannot be read natively at snapshot {}: {why}",
+            metadata.location, snap.snapshot_id
+        )));
+    }
+    let projection =
+        read_schema(metadata, snapshot_or_ref, snap).map(|s| ReadProjection::new(metadata, s));
+    let mut cache = PositionDeleteCache::default();
 
     let mut batches = Vec::new();
     let mut rows_collected: usize = 0;
+    let done = |n: usize| limit.is_some_and(|max| n >= max);
 
-    for mpath in manifest_paths {
-        if let Some(max) = limit {
-            if rows_collected >= max {
+    for m in manifests.iter().filter(|m| m.content == 0) {
+        if done(rows_collected) {
+            break;
+        }
+        let mbytes = router.get_bytes(&m.manifest_path).await?;
+        for df in parse_manifest_entries(&mbytes, m.sequence_number)?
+            .into_iter()
+            .filter(|e| e.content == 0)
+        {
+            if done(rows_collected) {
                 break;
             }
-        }
-        let mbytes = router.get_bytes(&mpath).await?;
-        let data_files = parse_manifest_data_files(&mbytes)?;
-        for df_path in data_files {
-            if let Some(max) = limit {
-                if rows_collected >= max {
-                    break;
-                }
+            if !df.file_format.eq_ignore_ascii_case("parquet") {
+                return Err(IceAgeError::UnsupportedTable(format!(
+                    "table at {} cannot be read natively at snapshot {}: {}",
+                    metadata.location,
+                    snap.snapshot_id,
+                    non_parquet_reason(&df)
+                )));
             }
-            let pq_bytes = router.get_bytes(&df_path).await?;
+            let deleted = cache
+                .positions_for(router, &deletes.position_deletes, &df)
+                .await?;
+            let pq_bytes = router.get_bytes(&df.file_path).await?;
             let builder = ParquetRecordBatchReaderBuilder::try_new(pq_bytes).map_err(|e| {
-                IceAgeError::Iceberg(format!("Parquet read error for {df_path}: {e}"))
+                IceAgeError::Iceberg(format!("Parquet read error for {}: {e}", df.file_path))
             })?;
             let reader = builder
                 .build()
                 .map_err(|e| IceAgeError::Iceberg(format!("Parquet reader build failed: {e}")))?;
+            let mut offset: i64 = 0;
             for batch_res in reader {
                 let batch = batch_res.map_err(|e| {
                     IceAgeError::Iceberg(format!("Parquet batch decode failed: {e}"))
                 })?;
+                let batch_start = offset;
+                offset += batch.num_rows() as i64;
+                let batch = if deleted.is_empty() {
+                    batch
+                } else {
+                    let keep: arrow::array::BooleanArray = (0..batch.num_rows() as i64)
+                        .map(|i| Some(deleted.binary_search(&(batch_start + i)).is_err()))
+                        .collect();
+                    arrow::compute::filter_record_batch(&batch, &keep).map_err(|e| {
+                        IceAgeError::Iceberg(format!("applying position deletes failed: {e}"))
+                    })?
+                };
                 if batch.num_rows() == 0 {
                     continue;
                 }
+                let batch = match &projection {
+                    Some(p) => p.apply(&df.file_path, &batch)?,
+                    None => batch,
+                };
                 if let Some(max) = limit {
                     let remain = max.saturating_sub(rows_collected);
                     if remain == 0 {
@@ -1497,22 +2410,110 @@ pub async fn scan_table(
     Ok(batches)
 }
 
+/// Checks a native write must pass before IceAge changes anything (schema, files or refs):
+/// the format version, and the table's default partition spec against the columns of the data
+/// about to be written. Returns the loaded table (`None` when it does not exist yet).
+pub async fn check_native_write(
+    rest: &IcebergRestClient,
+    fqn: &str,
+    batches: &[RecordBatch],
+) -> Result<Option<LoadTableResponse>> {
+    let loaded = match rest.load_table_fqn(fqn).await {
+        Ok(l) => l,
+        Err(IceAgeError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    check_native_format_version(&loaded.metadata, "writer")?;
+    check_native_write_format_v2(&loaded.metadata)?;
+    let has_rows = batches.iter().any(|b| b.num_rows() > 0);
+    let input_cols: Vec<String> = batches
+        .first()
+        .map(|b| {
+            b.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(schema) = loaded.metadata.current_schema() {
+        partition::resolve_write_spec(
+            fqn,
+            &loaded.metadata.partitioning,
+            schema,
+            has_rows.then_some(input_cols.as_slice()),
+        )?;
+    }
+    Ok(Some(loaded))
+}
+
+/// A data or delete file to record in a manifest written by IceAge.
+#[derive(Debug, Clone)]
+pub struct DataFileEntry {
+    /// 0 = data, 1 = position deletes.
+    pub content: i32,
+    pub file_path: String,
+    pub record_count: i64,
+    pub file_size_in_bytes: i64,
+    /// Partition tuple, in the order of the spec's fields (empty when unpartitioned).
+    pub partition: PartitionKey,
+}
+
 /// Write Arrow RecordBatches directly to Parquet + Iceberg Avro manifest + manifest-list
 /// via `StorageRouter` and commit an `OVERWRITE` snapshot onto `branch` (or `"main"`) via Iceberg REST.
 /// Enables full branch/PR/write parity on non-Sail catalogs like `site-b`.
+///
+/// The snapshot replaces every row of the branch, so delete files of the parent snapshot do not
+/// carry over (the rows written are the ones that count). Files are written with the table's
+/// default partition spec: one Parquet file per partition tuple, with the spec id and tuple in the
+/// manifest. A spec the writer cannot fill is refused before anything is written.
 pub async fn write_arrow_snapshot(
     rest: &IcebergRestClient,
     router: &StorageRouter,
     fqn: &str,
     branch: Option<&str>,
     batches: &[RecordBatch],
-    mut summary_props: BTreeMap<String, String>,
+    summary_props: BTreeMap<String, String>,
 ) -> Result<i64> {
-    let (loaded, aligned) = rest.align_arrow_to_table(fqn, batches).await?;
-    let meta = loaded.metadata;
-    let location = meta.location.trim_end_matches('/');
     let branch_name = branch.unwrap_or("main");
     validate_identifier(branch_name, false)?;
+
+    // Fail closed: check format version and partition spec before the schema update or any file
+    // is written.
+    check_native_write(rest, fqn, batches).await?;
+
+    // One IceAge write to this table at a time in this process (see `table_write_lock`).
+    let lock = table_write_lock(fqn);
+    let _guard = lock.lock().await;
+
+    // A write to `main` makes the written shape the current schema. A write to another branch
+    // only adds the schema and records it as the snapshot's `schema-id`: the current schema, which
+    // `main`'s readers and concurrent writers see, is left alone, so nothing needs restoring.
+    let a = rest
+        .align_arrow_to_schema(fqn, batches, branch_name == "main")
+        .await?;
+    let res = write_aligned_snapshot(rest, router, fqn, branch_name, &a, summary_props).await;
+    if res.is_err() {
+        rest.undo_current_schema_change(fqn, &a).await;
+    }
+    res
+}
+
+async fn write_aligned_snapshot(
+    rest: &IcebergRestClient,
+    router: &StorageRouter,
+    fqn: &str,
+    branch_name: &str,
+    a: &AlignedWrite,
+    mut summary_props: BTreeMap<String, String>,
+) -> Result<i64> {
+    let aligned = &a.aligned;
+    let meta = &a.loaded.metadata;
+    check_native_format_version(meta, "writer")?;
+    check_native_write_format_v2(meta)?;
+    // The branch this snapshot replaces, as read now: the commit asserts it has not moved.
+    let branch_head = meta.refs.get(branch_name).map(|r| r.snapshot_id);
+    let location = meta.location.trim_end_matches('/');
 
     let parent_snapshot_id = meta
         .refs
@@ -1525,24 +2526,40 @@ pub async fn write_arrow_snapshot(
     let snapshot_id = generate_snapshot_id();
     let timestamp_ms = Utc::now().timestamp_millis();
 
-    let total_rows: i64 = aligned
-        .iter()
-        .map(|b| b.num_rows() as i64)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .sum();
+    let total_rows: i64 = aligned.iter().map(|b| b.num_rows() as i64).sum();
 
+    // The schema the batches were aligned to (not necessarily the current one).
     let current_schema = meta
-        .current_schema()
+        .schemas
+        .iter()
+        .find(|s| s.schema_id == a.schema_id)
         .cloned()
-        .ok_or_else(|| IceAgeError::Iceberg(format!("table {fqn} missing current schema")))?;
+        .ok_or_else(|| {
+            IceAgeError::Iceberg(format!("table {fqn} missing schema {}", a.schema_id))
+        })?;
+    let aligned_cols: Vec<String> = aligned
+        .first()
+        .map(|b| {
+            b.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let spec = partition::resolve_write_spec(
+        fqn,
+        &meta.partitioning,
+        &current_schema,
+        (total_rows > 0).then_some(aligned_cols.as_slice()),
+    )?;
     let field_ids: std::collections::HashMap<&str, i32> = current_schema
         .fields
         .iter()
         .map(|f| (f.name.as_str(), f.id))
         .collect();
 
-    let mut data_file_entries: Vec<(String, i64, i64)> = Vec::new();
+    let mut data_file_entries: Vec<DataFileEntry> = Vec::new();
     if total_rows > 0 {
         let base_schema = aligned[0].schema();
         let pq_fields: Vec<ArrowField> = base_schema
@@ -1562,34 +2579,41 @@ pub async fn write_arrow_snapshot(
             })
             .collect();
         let pq_schema = Arc::new(ArrowSchema::new(pq_fields));
-        let mut pq_buf = Vec::new();
-        {
-            let props = WriterProperties::builder().build();
-            let mut writer = ArrowWriter::try_new(&mut pq_buf, pq_schema.clone(), Some(props))
-                .map_err(|e| IceAgeError::Iceberg(format!("Parquet writer init failed: {e}")))?;
-            for b in &aligned {
-                if b.num_rows() > 0 {
-                    let batch_with_ids =
-                        RecordBatch::try_new(pq_schema.clone(), b.columns().to_vec()).map_err(
-                            |e| IceAgeError::Iceberg(format!("Parquet batch schema error: {e}")),
-                        )?;
-                    writer
-                        .write(&batch_with_ids)
-                        .map_err(|e| IceAgeError::Iceberg(format!("Parquet write failed: {e}")))?;
-                }
-            }
-            writer
-                .close()
-                .map_err(|e| IceAgeError::Iceberg(format!("Parquet close failed: {e}")))?;
+
+        let groups: Vec<(PartitionKey, Vec<RecordBatch>)> = if spec.is_partitioned() {
+            let merged = arrow::compute::concat_batches(&base_schema, aligned)
+                .map_err(|e| IceAgeError::Iceberg(format!("batch concat failed: {e}")))?;
+            partition::split_by_partition(&spec, &merged)?
+                .into_iter()
+                .map(|(k, b)| (k, vec![b]))
+                .collect()
+        } else {
+            vec![(Vec::new(), aligned.clone())]
+        };
+
+        for (key, group) in groups {
+            let rows: i64 = group.iter().map(|b| b.num_rows() as i64).sum();
+            let pq_buf = encode_parquet(&pq_schema, &group)?;
+            let pq_len = pq_buf.len() as i64;
+            let pq_path = format!("{location}/data/{snapshot_id}-{}.parquet", Uuid::new_v4());
+            router.put_bytes(&pq_path, pq_buf).await?;
+            data_file_entries.push(DataFileEntry {
+                content: 0,
+                file_path: pq_path,
+                record_count: rows,
+                file_size_in_bytes: pq_len,
+                partition: key,
+            });
         }
-        let pq_len = pq_buf.len() as i64;
-        let pq_path = format!("{location}/data/{snapshot_id}-{}.parquet", Uuid::new_v4());
-        router.put_bytes(&pq_path, pq_buf).await?;
-        data_file_entries.push((pq_path, total_rows, pq_len));
     }
 
-    let manifest_bytes =
-        encode_manifest_avro(snapshot_id, seq_num, &current_schema, &data_file_entries)?;
+    let manifest_bytes = encode_manifest_avro(
+        snapshot_id,
+        seq_num,
+        &current_schema,
+        &spec,
+        &data_file_entries,
+    )?;
     let manifest_len = manifest_bytes.len() as i64;
     let manifest_path = format!(
         "{location}/metadata/{snapshot_id}-{}-m0.avro",
@@ -1599,13 +2623,17 @@ pub async fn write_arrow_snapshot(
 
     let added_files = data_file_entries.len() as i32;
     let ml_bytes = encode_manifest_list_avro(
-        &manifest_path,
-        manifest_len,
-        seq_num,
         snapshot_id,
+        seq_num,
         parent_snapshot_id,
-        added_files,
-        total_rows,
+        &[ManifestListWrite {
+            manifest_path: &manifest_path,
+            manifest_length: manifest_len,
+            content: 0,
+            partition_spec_id: spec.spec_id,
+            added_files_count: added_files,
+            added_rows_count: total_rows,
+        }],
     )?;
     let ml_path = format!(
         "{location}/metadata/snap-{snapshot_id}-1-{}.avro",
@@ -1618,6 +2646,10 @@ pub async fn write_arrow_snapshot(
     summary_props.insert("added-records".into(), total_rows.to_string());
     summary_props.insert("total-records".into(), total_rows.to_string());
     summary_props.insert("total-data-files".into(), added_files.to_string());
+    // The snapshot replaces the branch's rows, so no delete file of the parent carries over.
+    summary_props.insert("total-delete-files".into(), "0".into());
+    summary_props.insert("total-position-deletes".into(), "0".into());
+    summary_props.insert("total-equality-deletes".into(), "0".into());
 
     let mut snap_obj = serde_json::Map::new();
     snap_obj.insert("snapshot-id".into(), serde_json::json!(snapshot_id));
@@ -1628,17 +2660,24 @@ pub async fn write_arrow_snapshot(
     snap_obj.insert("timestamp-ms".into(), serde_json::json!(timestamp_ms));
     snap_obj.insert("manifest-list".into(), serde_json::json!(ml_path));
     snap_obj.insert("summary".into(), serde_json::json!(summary_props));
-    snap_obj.insert(
-        "schema-id".into(),
-        serde_json::json!(meta.current_schema_id),
-    );
+    snap_obj.insert("schema-id".into(), serde_json::json!(a.schema_id));
 
     let (ns, table) = TableIdent::parse(fqn)?;
+    // Refuse, instead of overwrite, if another writer moved (or created) the branch meanwhile.
+    let mut requirements = vec![serde_json::json!({
+        "type": "assert-ref-snapshot-id",
+        "ref": branch_name,
+        "snapshot-id": branch_head,
+    })];
+    if !meta.table_uuid.is_empty() {
+        requirements
+            .push(serde_json::json!({"type": "assert-table-uuid", "uuid": meta.table_uuid}));
+    }
     rest.commit_table(
         &ns,
         &table,
         &CommitTableRequest {
-            requirements: vec![],
+            requirements,
             updates: vec![
                 serde_json::json!({
                     "action": "add-snapshot",
@@ -1654,11 +2693,28 @@ pub async fn write_arrow_snapshot(
         },
     )
     .await?;
-    if branch_name != "main" {
-        rest.sync_current_schema_to_main(fqn).await?;
-    }
 
     Ok(snapshot_id)
+}
+
+fn encode_parquet(pq_schema: &Arc<ArrowSchema>, batches: &[RecordBatch]) -> Result<Vec<u8>> {
+    let mut pq_buf = Vec::new();
+    let props = WriterProperties::builder().build();
+    let mut writer = ArrowWriter::try_new(&mut pq_buf, pq_schema.clone(), Some(props))
+        .map_err(|e| IceAgeError::Iceberg(format!("Parquet writer init failed: {e}")))?;
+    for b in batches {
+        if b.num_rows() > 0 {
+            let batch_with_ids = RecordBatch::try_new(pq_schema.clone(), b.columns().to_vec())
+                .map_err(|e| IceAgeError::Iceberg(format!("Parquet batch schema error: {e}")))?;
+            writer
+                .write(&batch_with_ids)
+                .map_err(|e| IceAgeError::Iceberg(format!("Parquet write failed: {e}")))?;
+        }
+    }
+    writer
+        .close()
+        .map_err(|e| IceAgeError::Iceberg(format!("Parquet close failed: {e}")))?;
+    Ok(pq_buf)
 }
 
 fn generate_snapshot_id() -> i64 {
@@ -1680,6 +2736,7 @@ fn avro_field<'a>(
 fn avro_as_str(v: &apache_avro::types::Value) -> Option<&str> {
     match v {
         apache_avro::types::Value::String(s) => Some(s.as_str()),
+        apache_avro::types::Value::Enum(_, s) => Some(s.as_str()),
         apache_avro::types::Value::Union(_, inner) => avro_as_str(inner),
         _ => None,
     }
@@ -1693,59 +2750,148 @@ fn avro_as_i32(v: &apache_avro::types::Value) -> Option<i32> {
     }
 }
 
-pub fn parse_manifest_list_paths(bytes: &[u8]) -> Result<Vec<String>> {
+fn avro_as_i64(v: &apache_avro::types::Value) -> Option<i64> {
+    match v {
+        apache_avro::types::Value::Long(n) => Some(*n),
+        apache_avro::types::Value::Int(n) => Some(*n as i64),
+        apache_avro::types::Value::Union(_, inner) => avro_as_i64(inner),
+        _ => None,
+    }
+}
+
+/// Parse a manifest list (format v1 or v2). v1 lists have no `content` or sequence numbers.
+pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>> {
     let reader = AvroReader::new(Cursor::new(bytes))
         .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro open failed: {e}")))?;
-    let mut paths = Vec::new();
+    let mut out = Vec::new();
     for item in reader {
         let val =
             item.map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro entry error: {e}")))?;
         if let apache_avro::types::Value::Record(fields) = val {
-            // content: 0 = DATA, 1 = DELETES (skip delete manifests in data scan)
-            let content = avro_field(&fields, "content")
-                .and_then(avro_as_i32)
-                .unwrap_or(0);
-            if content != 0 {
+            let Some(path) = avro_field(&fields, "manifest_path").and_then(avro_as_str) else {
                 continue;
-            }
-            if let Some(p) = avro_field(&fields, "manifest_path").and_then(avro_as_str) {
-                paths.push(p.to_string());
-            }
+            };
+            out.push(ManifestListEntry {
+                manifest_path: path.to_string(),
+                content: avro_field(&fields, "content")
+                    .and_then(avro_as_i32)
+                    .unwrap_or(0),
+                sequence_number: avro_field(&fields, "sequence_number")
+                    .and_then(avro_as_i64)
+                    .unwrap_or(0),
+                partition_spec_id: avro_field(&fields, "partition_spec_id")
+                    .and_then(avro_as_i32)
+                    .unwrap_or(0),
+            });
         }
     }
-    Ok(paths)
+    Ok(out)
 }
 
-pub fn parse_manifest_data_files(bytes: &[u8]) -> Result<Vec<String>> {
+/// Paths of the data manifests in a manifest list (delete manifests are left out).
+pub fn parse_manifest_list_paths(bytes: &[u8]) -> Result<Vec<String>> {
+    Ok(parse_manifest_list(bytes)?
+        .into_iter()
+        .filter(|m| m.content == 0)
+        .map(|m| m.manifest_path)
+        .collect())
+}
+
+/// Parse the live (ADDED or EXISTING) entries of a manifest. `manifest_sequence_number` is the
+/// manifest's sequence number from the manifest list, inherited by entries that leave theirs null.
+pub fn parse_manifest_entries(
+    bytes: &[u8],
+    manifest_sequence_number: i64,
+) -> Result<Vec<ManifestFileEntry>> {
     let reader = AvroReader::new(Cursor::new(bytes))
         .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro open failed: {e}")))?;
     let mut files = Vec::new();
     for item in reader {
         let val =
             item.map_err(|e| IceAgeError::Iceberg(format!("manifest Avro entry error: {e}")))?;
-        if let apache_avro::types::Value::Record(fields) = val {
-            let status = avro_field(&fields, "status")
-                .and_then(avro_as_i32)
-                .unwrap_or(1);
-            if status == 2 {
-                // DELETED entry
-                continue;
-            }
-            if let Some(apache_avro::types::Value::Record(df_fields)) =
-                avro_field(&fields, "data_file")
-            {
-                let content = avro_field(df_fields, "content")
-                    .and_then(avro_as_i32)
-                    .unwrap_or(0);
-                if content == 0 {
-                    if let Some(p) = avro_field(df_fields, "file_path").and_then(avro_as_str) {
-                        files.push(p.to_string());
-                    }
-                }
-            }
+        let apache_avro::types::Value::Record(fields) = val else {
+            continue;
+        };
+        let status = avro_field(&fields, "status")
+            .and_then(avro_as_i32)
+            .unwrap_or(1);
+        if status == 2 {
+            // DELETED entry
+            continue;
         }
+        let Some(apache_avro::types::Value::Record(df_fields)) = avro_field(&fields, "data_file")
+        else {
+            continue;
+        };
+        let Some(path) = avro_field(df_fields, "file_path").and_then(avro_as_str) else {
+            continue;
+        };
+        files.push(ManifestFileEntry {
+            content: avro_field(df_fields, "content")
+                .and_then(avro_as_i32)
+                .unwrap_or(0),
+            file_path: path.to_string(),
+            file_format: avro_field(df_fields, "file_format")
+                .and_then(avro_as_str)
+                .unwrap_or("PARQUET")
+                .to_string(),
+            data_sequence_number: avro_field(&fields, "sequence_number")
+                .and_then(avro_as_i64)
+                .unwrap_or(manifest_sequence_number),
+            record_count: avro_field(df_fields, "record_count")
+                .and_then(avro_as_i64)
+                .unwrap_or(0),
+            referenced_data_file: avro_field(df_fields, "referenced_data_file")
+                .and_then(avro_as_str)
+                .map(str::to_string),
+            file_path_bounds: bound_str(df_fields, "lower_bounds", POS_DELETE_FILE_PATH_ID).zip(
+                bound_str(df_fields, "upper_bounds", POS_DELETE_FILE_PATH_ID),
+            ),
+        });
     }
     Ok(files)
+}
+
+/// A string bound for column `field_id` from a manifest `lower_bounds`/`upper_bounds` entry
+/// (an Avro array of `{key, value}` records).
+fn bound_str(
+    df_fields: &[(String, apache_avro::types::Value)],
+    name: &str,
+    field_id: i32,
+) -> Option<String> {
+    use apache_avro::types::Value;
+    let mut v = avro_field(df_fields, name)?;
+    while let Value::Union(_, inner) = v {
+        v = inner;
+    }
+    let Value::Array(items) = v else {
+        return None;
+    };
+    items.iter().find_map(|item| {
+        let Value::Record(kv) = item else {
+            return None;
+        };
+        if avro_field(kv, "key").and_then(avro_as_i32) != Some(field_id) {
+            return None;
+        }
+        match avro_field(kv, "value")? {
+            Value::Bytes(b) => String::from_utf8(b.clone()).ok(),
+            Value::Union(_, inner) => match inner.as_ref() {
+                Value::Bytes(b) => String::from_utf8(b.clone()).ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+    })
+}
+
+/// Paths of the live data files of a manifest.
+pub fn parse_manifest_data_files(bytes: &[u8]) -> Result<Vec<String>> {
+    Ok(parse_manifest_entries(bytes, 0)?
+        .into_iter()
+        .filter(|f| f.content == 0)
+        .map(|f| f.file_path)
+        .collect())
 }
 
 const MANIFEST_LIST_AVRO_SCHEMA: &str = r#"{
@@ -1768,45 +2914,53 @@ const MANIFEST_LIST_AVRO_SCHEMA: &str = r#"{
   ]
 }"#;
 
-const MANIFEST_ENTRY_AVRO_SCHEMA: &str = r#"{
-  "type": "record",
-  "name": "manifest_entry",
-  "fields": [
-    {"name": "status", "type": "int", "field-id": 0},
-    {"name": "snapshot_id", "type": ["null", "long"], "default": null, "field-id": 1},
-    {"name": "sequence_number", "type": ["null", "long"], "default": null, "field-id": 3},
-    {"name": "file_sequence_number", "type": ["null", "long"], "default": null, "field-id": 4},
-    {
-      "name": "data_file",
-      "type": {
-        "type": "record",
-        "name": "r2",
-        "fields": [
-          {"name": "content", "type": "int", "field-id": 134},
-          {"name": "file_path", "type": "string", "field-id": 100},
-          {"name": "file_format", "type": "string", "field-id": 101},
-          {
-            "name": "partition",
-            "type": {"type": "record", "name": "r102", "fields": []},
-            "field-id": 102
+/// Avro schema of a manifest entry whose `data_file.partition` record has `partition_type`.
+fn manifest_entry_avro_schema(partition_type: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+      "type": "record",
+      "name": "manifest_entry",
+      "fields": [
+        {"name": "status", "type": "int", "field-id": 0},
+        {"name": "snapshot_id", "type": ["null", "long"], "default": null, "field-id": 1},
+        {"name": "sequence_number", "type": ["null", "long"], "default": null, "field-id": 3},
+        {"name": "file_sequence_number", "type": ["null", "long"], "default": null, "field-id": 4},
+        {
+          "name": "data_file",
+          "type": {
+            "type": "record",
+            "name": "r2",
+            "fields": [
+              {"name": "content", "type": "int", "field-id": 134},
+              {"name": "file_path", "type": "string", "field-id": 100},
+              {"name": "file_format", "type": "string", "field-id": 101},
+              {"name": "partition", "type": partition_type, "field-id": 102},
+              {"name": "record_count", "type": "long", "field-id": 103},
+              {"name": "file_size_in_bytes", "type": "long", "field-id": 104}
+            ]
           },
-          {"name": "record_count", "type": "long", "field-id": 103},
-          {"name": "file_size_in_bytes", "type": "long", "field-id": 104}
-        ]
-      },
-      "field-id": 2
-    }
-  ]
-}"#;
+          "field-id": 2
+        }
+      ]
+    })
+}
 
-fn encode_manifest_list_avro(
-    manifest_path: &str,
-    manifest_length: i64,
-    sequence_number: i64,
+/// One manifest to list in a manifest list written by IceAge.
+pub struct ManifestListWrite<'a> {
+    pub manifest_path: &'a str,
+    pub manifest_length: i64,
+    /// 0 = data manifest, 1 = delete manifest.
+    pub content: i32,
+    pub partition_spec_id: i32,
+    pub added_files_count: i32,
+    pub added_rows_count: i64,
+}
+
+/// Encode a format v2 manifest list. Every manifest is recorded as added by `snapshot_id`.
+pub fn encode_manifest_list_avro(
     snapshot_id: i64,
+    sequence_number: i64,
     parent_snapshot_id: Option<i64>,
-    added_files_count: i32,
-    added_rows_count: i64,
+    manifests: &[ManifestListWrite<'_>],
 ) -> Result<Vec<u8>> {
     let schema = AvroSchema::parse_str(MANIFEST_LIST_AVRO_SCHEMA)
         .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro schema error: {e}")))?;
@@ -1831,106 +2985,101 @@ fn encode_manifest_list_avro(
             .add_user_metadata("parent-snapshot-id".to_string(), pid.to_string().as_bytes())
             .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro metadata error: {e}")))?;
     }
-    let mut rec = apache_avro::types::Record::new(&schema).unwrap();
-    rec.put("manifest_path", manifest_path);
-    rec.put("manifest_length", manifest_length);
-    rec.put("partition_spec_id", 0i32);
-    rec.put("content", 0i32);
-    rec.put("sequence_number", sequence_number);
-    rec.put("min_sequence_number", sequence_number);
-    rec.put("added_snapshot_id", snapshot_id);
-    rec.put("added_files_count", added_files_count);
-    rec.put("existing_files_count", 0i32);
-    rec.put("deleted_files_count", 0i32);
-    rec.put("added_rows_count", added_rows_count);
-    rec.put("existing_rows_count", 0i64);
-    rec.put("deleted_rows_count", 0i64);
-    writer
-        .append(rec)
-        .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro write failed: {e}")))?;
+    for m in manifests {
+        let mut rec = apache_avro::types::Record::new(&schema).ok_or_else(|| {
+            IceAgeError::Iceberg("manifest-list Avro schema is not a record".into())
+        })?;
+        rec.put("manifest_path", m.manifest_path);
+        rec.put("manifest_length", m.manifest_length);
+        rec.put("partition_spec_id", m.partition_spec_id);
+        rec.put("content", m.content);
+        rec.put("sequence_number", sequence_number);
+        rec.put("min_sequence_number", sequence_number);
+        rec.put("added_snapshot_id", snapshot_id);
+        rec.put("added_files_count", m.added_files_count);
+        rec.put("existing_files_count", 0i32);
+        rec.put("deleted_files_count", 0i32);
+        rec.put("added_rows_count", m.added_rows_count);
+        rec.put("existing_rows_count", 0i64);
+        rec.put("deleted_rows_count", 0i64);
+        writer
+            .append(rec)
+            .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro write failed: {e}")))?;
+    }
     writer
         .into_inner()
         .map_err(|e| IceAgeError::Iceberg(format!("manifest-list Avro flush failed: {e}")))
 }
 
-fn encode_manifest_avro(
+/// Encode a manifest of ADDED entries. A manifest holds one kind of file: data files
+/// (`content` 0) or delete files; it is a delete manifest when its first file is a delete file.
+pub fn encode_manifest_avro(
     snapshot_id: i64,
     sequence_number: i64,
     table_schema: &IcebergSchema,
-    files: &[(String, i64, i64)],
+    spec: &ResolvedSpec,
+    files: &[DataFileEntry],
 ) -> Result<Vec<u8>> {
-    let schema = AvroSchema::parse_str(MANIFEST_ENTRY_AVRO_SCHEMA)
+    let schema_json = manifest_entry_avro_schema(spec.avro_partition_type());
+    let schema = AvroSchema::parse(&schema_json)
         .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro schema error: {e}")))?;
     let mut writer = AvroWriter::with_codec(&schema, Vec::new(), AvroCodec::Deflate);
-    let schema_json = serde_json::to_string(table_schema)?;
+    let meta_err =
+        |e: apache_avro::Error| IceAgeError::Iceberg(format!("manifest Avro metadata error: {e}"));
     writer
-        .add_user_metadata("schema".to_string(), schema_json.as_bytes())
-        .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro metadata error: {e}")))?;
+        .add_user_metadata(
+            "schema".to_string(),
+            serde_json::to_string(table_schema)?.as_bytes(),
+        )
+        .map_err(meta_err)?;
     writer
         .add_user_metadata(
             "schema-id".to_string(),
             table_schema.schema_id.to_string().as_bytes(),
         )
-        .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro metadata error: {e}")))?;
+        .map_err(meta_err)?;
     writer
-        .add_user_metadata("partition-spec".to_string(), b"[]")
-        .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro metadata error: {e}")))?;
+        .add_user_metadata(
+            "partition-spec".to_string(),
+            serde_json::to_string(&spec.fields_json)?.as_bytes(),
+        )
+        .map_err(meta_err)?;
     writer
-        .add_user_metadata("partition-spec-id".to_string(), b"0")
-        .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro metadata error: {e}")))?;
+        .add_user_metadata(
+            "partition-spec-id".to_string(),
+            spec.spec_id.to_string().as_bytes(),
+        )
+        .map_err(meta_err)?;
     writer
         .add_user_metadata("format-version".to_string(), b"2")
-        .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro metadata error: {e}")))?;
+        .map_err(meta_err)?;
+    let content = if files.first().is_some_and(|f| f.content != 0) {
+        "deletes"
+    } else {
+        "data"
+    };
     writer
-        .add_user_metadata("content".to_string(), b"data")
-        .map_err(|e| IceAgeError::Iceberg(format!("manifest Avro metadata error: {e}")))?;
-    for (file_path, record_count, file_size_in_bytes) in files {
-        let val = apache_avro::types::Value::Record(vec![
-            ("status".into(), apache_avro::types::Value::Int(1)),
-            (
-                "snapshot_id".into(),
-                apache_avro::types::Value::Union(
-                    1,
-                    Box::new(apache_avro::types::Value::Long(snapshot_id)),
-                ),
-            ),
-            (
-                "sequence_number".into(),
-                apache_avro::types::Value::Union(
-                    1,
-                    Box::new(apache_avro::types::Value::Long(sequence_number)),
-                ),
-            ),
-            (
-                "file_sequence_number".into(),
-                apache_avro::types::Value::Union(
-                    1,
-                    Box::new(apache_avro::types::Value::Long(sequence_number)),
-                ),
-            ),
+        .add_user_metadata("content".to_string(), content.as_bytes())
+        .map_err(meta_err)?;
+    use apache_avro::types::Value;
+    let some_long = |v: i64| Value::Union(1, Box::new(Value::Long(v)));
+    for f in files {
+        let val = Value::Record(vec![
+            ("status".into(), Value::Int(1)),
+            ("snapshot_id".into(), some_long(snapshot_id)),
+            ("sequence_number".into(), some_long(sequence_number)),
+            ("file_sequence_number".into(), some_long(sequence_number)),
             (
                 "data_file".into(),
-                apache_avro::types::Value::Record(vec![
-                    ("content".into(), apache_avro::types::Value::Int(0)),
-                    (
-                        "file_path".into(),
-                        apache_avro::types::Value::String(file_path.clone()),
-                    ),
-                    (
-                        "file_format".into(),
-                        apache_avro::types::Value::String("PARQUET".into()),
-                    ),
-                    (
-                        "partition".into(),
-                        apache_avro::types::Value::Record(vec![]),
-                    ),
-                    (
-                        "record_count".into(),
-                        apache_avro::types::Value::Long(*record_count),
-                    ),
+                Value::Record(vec![
+                    ("content".into(), Value::Int(f.content)),
+                    ("file_path".into(), Value::String(f.file_path.clone())),
+                    ("file_format".into(), Value::String("PARQUET".into())),
+                    ("partition".into(), spec.avro_partition_value(&f.partition)),
+                    ("record_count".into(), Value::Long(f.record_count)),
                     (
                         "file_size_in_bytes".into(),
-                        apache_avro::types::Value::Long(*file_size_in_bytes),
+                        Value::Long(f.file_size_in_bytes),
                     ),
                 ]),
             ),
@@ -1949,6 +3098,27 @@ mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int64Array, StringArray};
     use object_store::memory::InMemory;
+
+    fn data_file(path: &str, rows: i64, size: i64) -> DataFileEntry {
+        DataFileEntry {
+            content: 0,
+            file_path: path.into(),
+            record_count: rows,
+            file_size_in_bytes: size,
+            partition: Vec::new(),
+        }
+    }
+
+    fn data_manifest(path: &str, len: i64, files: i32, rows: i64) -> ManifestListWrite<'_> {
+        ManifestListWrite {
+            manifest_path: path,
+            manifest_length: len,
+            content: 0,
+            partition_spec_id: 0,
+            added_files_count: files,
+            added_rows_count: rows,
+        }
+    }
 
     #[tokio::test]
     async fn parquet_and_avro_manifest_roundtrip() {
@@ -1988,14 +3158,20 @@ mod tests {
             100,
             1,
             &iceberg_schema,
-            &[(pq_path.into(), 3, pq_buf.len() as i64)],
+            &ResolvedSpec::unpartitioned(0),
+            &[data_file(pq_path, 3, pq_buf.len() as i64)],
         )
         .unwrap();
         let m_path = "s3://othersite/iot/anomalies/metadata/m0.avro";
         router.put_bytes(m_path, m_bytes.clone()).await.unwrap();
 
-        let ml_bytes =
-            encode_manifest_list_avro(m_path, m_bytes.len() as i64, 1, 100, None, 1, 3).unwrap();
+        let ml_bytes = encode_manifest_list_avro(
+            100,
+            1,
+            None,
+            &[data_manifest(m_path, m_bytes.len() as i64, 1, 3)],
+        )
+        .unwrap();
         let ml_path = "s3://othersite/iot/anomalies/metadata/snap-100.avro";
         router.put_bytes(ml_path, ml_bytes).await.unwrap();
 
@@ -2029,6 +3205,7 @@ mod tests {
             }],
             properties: BTreeMap::new(),
             refs,
+            partitioning: Default::default(),
             statistics: vec![],
         };
 
@@ -2040,6 +3217,871 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(limited[0].num_rows(), 2);
+    }
+
+    // ---- Delete files and partitioned manifests (table safety) ----
+
+    fn ids_parquet(ids: &[i64]) -> Vec<u8> {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(ids.to_vec()))],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    }
+
+    fn position_deletes_parquet(rows: &[(&str, i64)]) -> Vec<u8> {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("file_path", DataType::Utf8, false),
+            ArrowField::new("pos", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    }
+
+    fn ids_schema() -> IcebergSchema {
+        IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: 0,
+            fields: vec![IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("long"),
+                doc: None,
+            }],
+        }
+    }
+
+    /// A table whose one snapshot has one data manifest (sequence `data_seq`) and, when
+    /// `deletes` is given, one delete manifest of `content` (1 position, 2 equality) at
+    /// sequence `delete_seq`.
+    async fn mor_table(
+        router: &StorageRouter,
+        data_seq: i64,
+        deletes: Option<(i32, i64, Vec<u8>)>,
+    ) -> (TableMetadata, String) {
+        let loc = "s3://mor/ns/t";
+        let data_path = format!("{loc}/data/d0.parquet");
+        let data = ids_parquet(&[1, 2, 3]);
+        let data_len = data.len() as i64;
+        router.put_bytes(&data_path, data).await.unwrap();
+        let spec = ResolvedSpec::unpartitioned(0);
+        let dm = encode_manifest_avro(
+            10,
+            data_seq,
+            &ids_schema(),
+            &spec,
+            &[data_file(&data_path, 3, data_len)],
+        )
+        .unwrap();
+        let dm_path = format!("{loc}/metadata/dm.avro");
+        let dm_len = dm.len() as i64;
+        router.put_bytes(&dm_path, dm).await.unwrap();
+
+        // Each manifest is listed with the sequence number it was written with.
+        let mut lists = vec![(dm_path.clone(), dm_len, 0, data_seq, 1, 3)];
+        if let Some((content, delete_seq, bytes)) = deletes {
+            let del_path = format!("{loc}/data/del0.parquet");
+            let del_len = bytes.len() as i64;
+            router.put_bytes(&del_path, bytes).await.unwrap();
+            let delm = encode_manifest_avro(
+                11,
+                delete_seq,
+                &ids_schema(),
+                &spec,
+                &[DataFileEntry {
+                    content,
+                    file_path: del_path,
+                    record_count: 1,
+                    file_size_in_bytes: del_len,
+                    partition: Vec::new(),
+                }],
+            )
+            .unwrap();
+            let delm_path = format!("{loc}/metadata/delm.avro");
+            let delm_len = delm.len() as i64;
+            router.put_bytes(&delm_path, delm).await.unwrap();
+            lists.push((delm_path, delm_len, 1, delete_seq, 1, 1));
+        }
+        // The manifest list encoder stamps one sequence number on every manifest; write one
+        // list per manifest and stitch the records, so each keeps its own.
+        let schema = AvroSchema::parse_str(MANIFEST_LIST_AVRO_SCHEMA).unwrap();
+        let mut w = AvroWriter::new(&schema, Vec::new());
+        for (path, len, content, seq, files, rows) in &lists {
+            let bytes = encode_manifest_list_avro(
+                11,
+                *seq,
+                None,
+                &[ManifestListWrite {
+                    manifest_path: path,
+                    manifest_length: *len,
+                    content: *content,
+                    partition_spec_id: 0,
+                    added_files_count: *files,
+                    added_rows_count: *rows,
+                }],
+            )
+            .unwrap();
+            for v in AvroReader::new(Cursor::new(bytes.as_slice())).unwrap() {
+                w.append(v.unwrap()).unwrap();
+            }
+        }
+        let ml_path = format!("{loc}/metadata/snap-11.avro");
+        router
+            .put_bytes(&ml_path, w.into_inner().unwrap())
+            .await
+            .unwrap();
+
+        let mut refs = BTreeMap::new();
+        refs.insert(
+            "main".into(),
+            SnapshotRef {
+                snapshot_id: 11,
+                ref_type: "branch".into(),
+                max_ref_age_ms: None,
+            },
+        );
+        let meta = TableMetadata {
+            format_version: 2,
+            table_uuid: "uuid-mor".into(),
+            location: loc.into(),
+            last_sequence_number: 2,
+            last_updated_ms: 0,
+            last_column_id: 1,
+            current_schema_id: 0,
+            schemas: vec![ids_schema()],
+            current_snapshot_id: Some(11),
+            snapshots: vec![Snapshot {
+                snapshot_id: 11,
+                parent_snapshot_id: None,
+                sequence_number: 2,
+                timestamp_ms: 1000,
+                manifest_list: ml_path,
+                summary: SnapshotSummary::default(),
+                schema_id: Some(0),
+            }],
+            properties: BTreeMap::new(),
+            refs,
+            statistics: vec![],
+            partitioning: Default::default(),
+        };
+        (meta, data_path)
+    }
+
+    fn ids_of(batches: &[RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<arrow::datatypes::Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn scan_applies_position_deletes() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let data_path = "s3://mor/ns/t/data/d0.parquet";
+        let dels = position_deletes_parquet(&[(data_path, 1)]);
+        let (meta, _) = mor_table(&router, 1, Some((1, 2, dels))).await;
+
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(ids_of(&rows), vec![1, 3], "deleted row 2 must not be read");
+        let limited = scan_table(&router, &meta, Some("main"), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&limited), vec![1]);
+        let files = plan_snapshot_files(&router, &meta.snapshots[0])
+            .await
+            .unwrap();
+        assert!(files.has_delete_files());
+        assert!(files.unsupported_reason().is_none());
+        assert!(snapshot_has_delete_files(&router, &meta, None)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn position_delete_older_than_data_file_does_not_apply() {
+        // Spec: a position delete applies only to data files with a data sequence number <= its own.
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let data_path = "s3://mor/ns/t/data/d0.parquet";
+        let dels = position_deletes_parquet(&[(data_path, 1)]);
+        let (meta, _) = mor_table(&router, 3, Some((1, 2, dels))).await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(ids_of(&rows), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn scan_refuses_equality_deletes() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let eq = ids_parquet(&[2]);
+        let (meta, _) = mor_table(&router, 1, Some((2, 2, eq))).await;
+        let err = scan_table(&router, &meta, None, Some(50))
+            .await
+            .unwrap_err();
+        match err {
+            IceAgeError::UnsupportedTable(m) => {
+                assert!(m.contains("1 equality delete file(s)"), "{m}");
+                assert!(m.contains("merge-on-read"), "{m}");
+                assert!(m.contains("compaction"), "{m}");
+            }
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_without_deletes_is_unchanged() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, _) = mor_table(&router, 1, None).await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(ids_of(&rows), vec![1, 2, 3]);
+        assert!(!snapshot_has_delete_files(&router, &meta, None)
+            .await
+            .unwrap());
+    }
+
+    #[test]
+    fn live_record_count_is_unknown_with_delete_files() {
+        let m = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // No delete totals at all (as IceAge 0.1.1 wrote): the summary cannot tell.
+        assert_eq!(live_record_count(&m(&[("total-records", "3")])), None);
+        assert_eq!(
+            live_record_count(&m(&[
+                ("total-records", "3"),
+                ("total-position-deletes", "0"),
+                ("total-delete-files", "0")
+            ])),
+            Some(3)
+        );
+        assert_eq!(
+            live_record_count(&m(&[
+                ("total-records", "3"),
+                ("total-position-deletes", "0")
+            ])),
+            None,
+            "only a recorded total-delete-files of 0 proves there are none"
+        );
+        // total-records minus total-position-deletes is wrong when a delete outlives its row
+        // (after compaction), so the summary alone gives no count.
+        assert_eq!(
+            live_record_count(&m(&[
+                ("total-records", "3"),
+                ("total-position-deletes", "1"),
+                ("total-delete-files", "1")
+            ])),
+            None
+        );
+        assert_eq!(
+            live_record_count(&m(&[
+                ("total-records", "3"),
+                ("total-equality-deletes", "1")
+            ])),
+            None
+        );
+        assert_eq!(
+            live_record_count(&m(&[("total-records", "3"), ("total-delete-files", "2")])),
+            None
+        );
+        assert_eq!(live_record_count(&m(&[])), None);
+    }
+
+    /// Spark and PyIceberg carry snapshot totals forward only when the parent had them: a
+    /// merge-on-read delete on top of a snapshot written without totals (IceAge 0.1.1) records
+    /// total-records 3 but no total-delete-files. The count must not be 3.
+    #[tokio::test]
+    async fn delete_on_a_parent_without_totals_is_counted_exactly() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let data_path = "s3://mor/ns/t/data/d0.parquet";
+        let dels = position_deletes_parquet(&[(data_path, 1)]);
+        let (mut meta, _) = mor_table(&router, 1, Some((1, 2, dels))).await;
+        let child = &mut meta.snapshots[0];
+        child.parent_snapshot_id = Some(10);
+        for (k, v) in [
+            ("operation", "delete"),
+            ("added-delete-files", "1"),
+            ("added-position-deletes", "1"),
+            ("total-records", "3"),
+        ] {
+            child
+                .summary
+                .additional_properties
+                .insert(k.into(), v.into());
+        }
+        let summary = &meta.snapshots[0].summary.additional_properties;
+        assert_eq!(live_record_count(summary), None);
+        assert_eq!(summary_has_no_delete_files(summary), None);
+        assert_eq!(
+            count_live_rows(&router, &meta, &meta.snapshots[0])
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn count_live_rows_counts_each_applicable_delete_once() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let data_path = "s3://mor/ns/t/data/d0.parquet";
+        // A duplicate, a position past the end of the file (left behind by compaction) and a
+        // delete for another file: only position 1 is a live delete.
+        let dels = position_deletes_parquet(&[
+            (data_path, 1),
+            (data_path, 1),
+            (data_path, 7),
+            ("s3://mor/ns/t/data/gone.parquet", 0),
+        ]);
+        let (meta, _) = mor_table(&router, 1, Some((1, 2, dels))).await;
+        let n = count_live_rows(&router, &meta, &meta.snapshots[0])
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(ids_of(&rows), vec![1, 3]);
+
+        let eq = ids_parquet(&[2]);
+        let (meta, _) = mor_table(&router, 1, Some((2, 2, eq))).await;
+        let err = count_live_rows(&router, &meta, &meta.snapshots[0])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IceAgeError::UnsupportedTable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn format_v3_tables_are_refused_by_the_native_reader() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (mut meta, _) = mor_table(&router, 1, None).await;
+        meta.format_version = 3;
+        let err = scan_table(&router, &meta, None, Some(1)).await.unwrap_err();
+        match err {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("format v3"), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+        assert!(matches!(
+            count_live_rows(&router, &meta, &meta.snapshots[0]).await,
+            Err(IceAgeError::UnsupportedTable(_))
+        ));
+    }
+
+    #[test]
+    fn position_delete_bounds_and_referenced_file_limit_where_it_applies() {
+        let entry = |content: i32, path: &str, seq: i64| ManifestFileEntry {
+            content,
+            file_path: path.into(),
+            file_format: "PARQUET".into(),
+            data_sequence_number: seq,
+            record_count: 1,
+            referenced_data_file: None,
+            file_path_bounds: None,
+        };
+        let a = entry(0, "s3://b/t/data/a.parquet", 1);
+        let c = entry(0, "s3://b/t/data/c.parquet", 1);
+        let mut d = entry(1, "s3://b/t/data/del.parquet", 2);
+        assert!(d.may_apply_to(&a) && d.may_apply_to(&c));
+        d.file_path_bounds = Some((a.file_path.clone(), "s3://b/t/data/b.parquet".into()));
+        assert!(d.may_apply_to(&a));
+        assert!(!d.may_apply_to(&c));
+        d.referenced_data_file = Some(c.file_path.clone());
+        assert!(!d.may_apply_to(&a));
+        assert!(d.may_apply_to(&c));
+        let newer = entry(0, "s3://b/t/data/c.parquet", 3);
+        assert!(!d.may_apply_to(&newer), "sequence number rule comes first");
+    }
+
+    /// One `long` column, optionally tagged with an Iceberg field id.
+    fn long_parquet(name: &str, field_id: Option<i32>, vals: &[i64]) -> Vec<u8> {
+        let mut field = ArrowField::new(name, DataType::Int64, false);
+        if let Some(id) = field_id {
+            field = field.with_metadata(std::collections::HashMap::from([(
+                PARQUET_FIELD_ID_KEY.to_string(),
+                id.to_string(),
+            )]));
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vals.to_vec()))],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    }
+
+    fn long_field(id: i32, name: &str) -> IcebergField {
+        IcebergField {
+            id,
+            name: name.into(),
+            required: false,
+            field_type: serde_json::json!("long"),
+            doc: None,
+        }
+    }
+
+    /// Replace the single data file of a `mor_table` with `bytes`, and give the table the schema
+    /// history `schemas` (the last one current, and the snapshot's).
+    async fn with_file_and_schemas(
+        router: &StorageRouter,
+        mut meta: TableMetadata,
+        data_path: &str,
+        bytes: Vec<u8>,
+        schemas: Vec<IcebergSchema>,
+    ) -> TableMetadata {
+        router.put_bytes(data_path, bytes).await.unwrap();
+        let current = schemas.last().unwrap().schema_id;
+        meta.current_schema_id = current;
+        // The scan reads with the snapshot's schema.
+        meta.snapshots[0].schema_id = Some(current);
+        meta.schemas = schemas;
+        meta
+    }
+
+    fn schema_of(id: i32, fields: Vec<IcebergField>) -> IcebergSchema {
+        IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: id,
+            fields,
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_maps_columns_by_field_id_across_a_rename() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        let history = vec![
+            schema_of(0, vec![long_field(1, "id")]),
+            schema_of(1, vec![long_field(1, "key")]),
+        ];
+
+        // Written before the rename, with field ids: read as `key`.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", Some(1), &[1, 2, 3]),
+            history.clone(),
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(rows[0].schema().field(0).name(), "key");
+        assert_eq!(ids_of(&rows), vec![1, 2, 3]);
+
+        // Without field ids the name `id` cannot be trusted after a rename: refused.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", None, &[1, 2, 3]),
+            history,
+        )
+        .await;
+        match scan_table(&router, &meta, None, None).await.unwrap_err() {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("no Iceberg field ids"), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_read_a_dropped_column_into_its_readded_namesake() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        // `v` (field 1) was dropped and a new `v` (field 2) added.
+        let history = vec![
+            schema_of(0, vec![long_field(1, "v")]),
+            schema_of(1, vec![]),
+            schema_of(2, vec![long_field(2, "v")]),
+        ];
+
+        // A file written before the drop carries field 1: the new `v` reads as NULL.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("v", Some(1), &[10, 20, 30]),
+            history.clone(),
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(rows[0].num_rows(), 3);
+        assert_eq!(rows[0].column(0).null_count(), 3);
+
+        // The same file without field ids cannot be told apart from a new one: refused.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("v", None, &[10, 20, 30]),
+            history,
+        )
+        .await;
+        assert!(matches!(
+            scan_table(&router, &meta, None, None).await,
+            Err(IceAgeError::UnsupportedTable(_))
+        ));
+
+        // With no rename or re-add in the history, files without ids are still matched by name.
+        let (meta, _) = mor_table(&router, 1, None).await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert_eq!(ids_of(&rows), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn main_reads_with_the_current_schema_and_snapshots_with_their_own() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        // `id` renamed to `key` after the last snapshot (which keeps schema 0).
+        let mut meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", Some(1), &[1, 2, 3]),
+            vec![
+                schema_of(0, vec![long_field(1, "id")]),
+                schema_of(1, vec![long_field(1, "key")]),
+            ],
+        )
+        .await;
+        meta.snapshots[0].schema_id = Some(0);
+        for r in [None, Some("main")] {
+            let rows = scan_table(&router, &meta, r, None).await.unwrap();
+            assert_eq!(rows[0].schema().field(0).name(), "key", "{r:?}");
+        }
+        let rows = scan_table(&router, &meta, Some("11"), None).await.unwrap();
+        assert_eq!(
+            rows[0].schema().field(0).name(),
+            "id",
+            "a snapshot id reads as written"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_value_that_does_not_fit_the_schema_type_is_an_error_not_null() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        let field = ArrowField::new("id", DataType::Utf8, false).with_metadata(
+            std::collections::HashMap::from([(PARQUET_FIELD_ID_KEY.to_string(), "1".to_string())]),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["1", "two", "3"]))],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            buf,
+            vec![schema_of(0, vec![long_field(1, "id")])],
+        )
+        .await;
+        match scan_table(&router, &meta, None, None).await.unwrap_err() {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("cannot be read as"), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+    }
+
+    /// `s` is a struct `{x: long}` (ids 2, 3), written with field ids.
+    fn struct_parquet(child: &str, child_id: i32) -> Vec<u8> {
+        let md = |id: i32| {
+            std::collections::HashMap::from([(PARQUET_FIELD_ID_KEY.to_string(), id.to_string())])
+        };
+        let x = ArrowField::new(child, DataType::Int64, true).with_metadata(md(child_id));
+        let s_type = DataType::Struct(vec![x.clone()].into());
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false).with_metadata(md(1)),
+            ArrowField::new("s", s_type, true).with_metadata(md(2)),
+        ]));
+        let s_arr = arrow::array::StructArray::from(vec![(
+            Arc::new(x),
+            Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3])), Arc::new(s_arr)],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    }
+
+    fn struct_schema(id: i32, child: &str) -> IcebergSchema {
+        schema_of(
+            id,
+            vec![
+                long_field(1, "id"),
+                IcebergField {
+                    id: 2,
+                    name: "s".into(),
+                    required: false,
+                    field_type: serde_json::json!({"type": "struct", "fields": [
+                        {"id": 3, "name": child, "required": false, "type": "long"}
+                    ]}),
+                    doc: None,
+                },
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn nested_columns_are_read_only_when_their_structure_matches() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+
+        // Same structure: read, with the table's own (normalized) struct type.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            struct_parquet("x", 3),
+            vec![struct_schema(0, "x")],
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        let s_col = rows[0].column(1).as_struct();
+        assert_eq!(s_col.column_names(), vec!["x"]);
+        assert_eq!(
+            s_col
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec(),
+            vec![10, 20, 30]
+        );
+        assert!(
+            rows[0].schema().field(1).data_type()
+                == &iceberg_read_type(&meta.schemas[0].fields[1].field_type).unwrap()
+        );
+
+        // `s.x` renamed to `s.xx` after the file was written: refused, not read as `x`.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            struct_parquet("x", 3),
+            vec![struct_schema(0, "x"), struct_schema(1, "xx")],
+        )
+        .await;
+        match scan_table(&router, &meta, None, None).await.unwrap_err() {
+            IceAgeError::UnsupportedTable(m) => assert!(m.contains("nested column \"s\""), "{m}"),
+            other => panic!("expected UnsupportedTable, got {other:?}"),
+        }
+
+        // A file without the struct column: a typed NULL struct, not a string column.
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            long_parquet("id", Some(1), &[1, 2, 3]),
+            vec![struct_schema(0, "x")],
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        assert!(matches!(rows[0].column(1).data_type(), DataType::Struct(_)));
+        assert_eq!(rows[0].column(1).null_count(), 3);
+    }
+
+    /// A data file PyIceberg 0.12.0 wrote (pyarrow 27, `SqlCatalog` append of
+    /// `id long, s struct<x string>, l list<long>`; rows (1, {x: "a"}, [10, 11]),
+    /// (2, {x: null}, []), (3, null, null)). It carries an `ARROW:schema` hint with
+    /// `struct<x: large_string>` and `large_list<int64>`, which the Parquet reader honours.
+    const PYICEBERG_NESTED: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pyiceberg_nested.parquet"
+    ));
+
+    #[tokio::test]
+    async fn pyiceberg_nested_columns_with_large_arrow_types_are_read() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, data_path) = mor_table(&router, 1, None).await;
+        let schema = schema_of(
+            0,
+            vec![
+                long_field(1, "id"),
+                IcebergField {
+                    id: 2,
+                    name: "s".into(),
+                    required: false,
+                    field_type: serde_json::json!({"type": "struct", "fields": [
+                        {"id": 4, "name": "x", "required": false, "type": "string"}
+                    ]}),
+                    doc: None,
+                },
+                IcebergField {
+                    id: 3,
+                    name: "l".into(),
+                    required: false,
+                    field_type: serde_json::json!({"type": "list", "element-id": 5,
+                        "element": "long", "element-required": false}),
+                    doc: None,
+                },
+            ],
+        );
+        let meta = with_file_and_schemas(
+            &router,
+            meta,
+            &data_path,
+            PYICEBERG_NESTED.to_vec(),
+            vec![schema],
+        )
+        .await;
+        let rows = scan_table(&router, &meta, None, None).await.unwrap();
+        let b = arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+        assert_eq!(ids_of(std::slice::from_ref(&b)), vec![1, 2, 3]);
+
+        let s_col = b.column(1).as_struct();
+        assert_eq!(s_col.column(0).data_type(), &DataType::Utf8);
+        let x = s_col.column(0).as_string::<i32>();
+        assert_eq!(x.value(0), "a");
+        assert!(x.is_null(1));
+        assert!(s_col.is_null(2));
+
+        let l_col = b.column(2).as_list::<i32>();
+        assert_eq!(
+            l_col
+                .value(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec(),
+            vec![10, 11]
+        );
+        assert_eq!(l_col.value(1).len(), 0);
+        assert!(l_col.is_null(2));
+    }
+
+    #[tokio::test]
+    async fn scan_with_a_limit_stops_before_later_manifests() {
+        let router =
+            StorageRouter::default().with_memory_store("s3://mor/", Arc::new(InMemory::new()));
+        let (meta, _) = mor_table(&router, 1, None).await;
+        // Append a second data manifest that does not exist: a scan that needs it fails, a scan
+        // whose limit the first manifest already fills never opens it.
+        let ml_path = meta.snapshots[0].manifest_list.clone();
+        let existing = router.get_bytes(&ml_path).await.unwrap();
+        let schema = AvroSchema::parse_str(MANIFEST_LIST_AVRO_SCHEMA).unwrap();
+        let mut w = AvroWriter::new(&schema, Vec::new());
+        for v in AvroReader::new(Cursor::new(&existing[..])).unwrap() {
+            w.append(v.unwrap()).unwrap();
+        }
+        let extra = encode_manifest_list_avro(
+            11,
+            1,
+            None,
+            &[data_manifest(
+                "s3://mor/ns/t/metadata/missing.avro",
+                10,
+                1,
+                5,
+            )],
+        )
+        .unwrap();
+        for v in AvroReader::new(Cursor::new(extra.as_slice())).unwrap() {
+            w.append(v.unwrap()).unwrap();
+        }
+        router
+            .put_bytes(&ml_path, w.into_inner().unwrap())
+            .await
+            .unwrap();
+
+        let limited = scan_table(&router, &meta, None, Some(2)).await.unwrap();
+        assert_eq!(ids_of(&limited), vec![1, 2]);
+        assert!(scan_table(&router, &meta, None, None).await.is_err());
+    }
+
+    #[test]
+    fn partitioned_manifest_records_spec_id_and_partition_values() {
+        let p: PartitionMetadata = serde_json::from_value(serde_json::json!({
+            "default-spec-id": 3,
+            "partition-specs": [{"spec-id": 3, "fields": [
+                {"source-id": 1, "field-id": 1000, "name": "id_trunc", "transform": "truncate[10]"}
+            ]}]
+        }))
+        .unwrap();
+        let spec = partition::resolve_write_spec("ns.t", &p, &ids_schema(), None).unwrap();
+        let mut f = data_file("s3://w/ns/t/data/a.parquet", 2, 100);
+        f.partition = vec![Some(partition::PartitionValue::Long(10))];
+        let mut g = data_file("s3://w/ns/t/data/b.parquet", 1, 100);
+        g.partition = vec![None];
+        let bytes = encode_manifest_avro(5, 1, &ids_schema(), &spec, &[f, g]).unwrap();
+        let reader = AvroReader::new(Cursor::new(bytes.as_slice())).unwrap();
+        let md = reader.user_metadata().clone();
+        assert_eq!(md.get("partition-spec-id").unwrap(), b"3");
+        let spec_json: serde_json::Value =
+            serde_json::from_slice(md.get("partition-spec").unwrap()).unwrap();
+        assert_eq!(spec_json[0]["field-id"], 1000);
+        assert_eq!(spec_json[0]["transform"], "truncate[10]");
+        let mut partitions = Vec::new();
+        for v in reader {
+            let apache_avro::types::Value::Record(fields) = v.unwrap() else {
+                panic!("not a record")
+            };
+            let Some(apache_avro::types::Value::Record(df)) = avro_field(&fields, "data_file")
+            else {
+                panic!("no data_file")
+            };
+            let Some(apache_avro::types::Value::Record(part)) = avro_field(df, "partition") else {
+                panic!("no partition")
+            };
+            partitions.push(avro_as_i64(&part[0].1));
+        }
+        assert_eq!(partitions, vec![Some(10), None]);
+        let entries = parse_manifest_entries(&bytes, 1).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].data_sequence_number, 1);
     }
 
     #[test]
@@ -2057,7 +4099,12 @@ mod tests {
             42,
             1,
             &iceberg_schema,
-            &[("s3://warehouse/ns/t/data/part-0.parquet".into(), 10, 512)],
+            &ResolvedSpec::unpartitioned(0),
+            &[data_file(
+                "s3://warehouse/ns/t/data/part-0.parquet",
+                10,
+                512,
+            )],
         )
         .unwrap();
 
@@ -2168,6 +4215,7 @@ mod tests {
             ],
             properties: BTreeMap::new(),
             refs: BTreeMap::new(),
+            partitioning: Default::default(),
             statistics: vec![build_statistics_file_metadata(
                 1,
                 stats_path,

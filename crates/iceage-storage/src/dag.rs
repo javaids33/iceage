@@ -252,11 +252,9 @@ pub async fn reconstruct_table_dag(
     let mut branch_summaries = Vec::with_capacity(metadata.refs.len());
     for (name, r) in &metadata.refs {
         let node_opt = node_by_id.get(&r.snapshot_id).copied();
-        let row_count = node_opt.and_then(|n| {
-            n.summary
-                .get("total-records")
-                .and_then(|v| v.parse::<i64>().ok())
-        });
+        // Live rows: delete files are subtracted, and the count is unknown (None) when the
+        // summary cannot say how many rows equality deletes removed.
+        let row_count = node_opt.and_then(|n| crate::iceberg::live_record_count(&n.summary));
         let role = classify_ref_role(name, &r.ref_type);
         let channel_tier = if name == "main" {
             Some("CURRENT".to_string())
@@ -443,6 +441,7 @@ mod tests {
                     max_ref_age_ms: None,
                 },
             )]),
+            partitioning: Default::default(),
             statistics: vec![
                 build_statistics_file_metadata(10, sp1, p1.len(), f1, &[blob1]),
                 build_statistics_file_metadata(20, sp2, p2.len(), f2, &[blob2]),

@@ -13,7 +13,7 @@ use iceage_core::Result;
 use iceage_exec::sail::{CatalogBridge, SailClient};
 use iceage_storage::db::{AssetHealthRecord, IntegrationRecord, StateDb};
 use iceage_storage::iceberg::{
-    find_code, scan_table, IcebergRestClient, NoCodeReason, TableMetadata,
+    find_code, live_record_count, scan_table, IcebergRestClient, NoCodeReason, TableMetadata,
 };
 use iceage_storage::routes::StorageRouter;
 
@@ -809,14 +809,12 @@ fn evaluate_volume_anomaly(
         let Some(snap) = metadata.snapshot_by_id(sid) else {
             break;
         };
-        if let Some(cnt) = snap
-            .summary
-            .additional_properties
-            .get("total-records")
-            .and_then(|v| v.parse::<i64>().ok())
-        {
-            history_rev.push(cnt);
-        }
+        // Live rows; a snapshot with delete files has an unknown count from its summary, so the
+        // series stops there (a gap would compare non-adjacent snapshots).
+        let Some(cnt) = live_record_count(&snap.summary.additional_properties) else {
+            break;
+        };
+        history_rev.push(cnt);
         walk = snap.parent_snapshot_id;
     }
 
@@ -1192,10 +1190,11 @@ mod tests {
                 manifest_list: String::new(),
                 summary: SnapshotSummary {
                     operation: Some("overwrite".into()),
-                    additional_properties: BTreeMap::from([(
-                        "total-records".into(),
-                        cnt.to_string(),
-                    )]),
+                    // As Iceberg writers record it: no delete files.
+                    additional_properties: BTreeMap::from([
+                        ("total-records".into(), cnt.to_string()),
+                        ("total-delete-files".into(), "0".into()),
+                    ]),
                 },
                 schema_id: Some(0),
             });
@@ -1270,6 +1269,7 @@ mod tests {
             snapshots,
             properties: BTreeMap::new(),
             refs,
+            partitioning: Default::default(),
             statistics,
         }
     }
@@ -1399,10 +1399,10 @@ mod tests {
                     manifest_list: String::new(),
                     summary: SnapshotSummary {
                         operation: Some("append".into()),
-                        additional_properties: BTreeMap::from([(
-                            "total-records".into(),
-                            "42".into(),
-                        )]),
+                        additional_properties: BTreeMap::from([
+                            ("total-records".into(), "42".into()),
+                            ("total-delete-files".into(), "0".into()),
+                        ]),
                     },
                     schema_id: Some(0),
                 }],
@@ -1415,6 +1415,7 @@ mod tests {
                         max_ref_age_ms: None,
                     },
                 )]),
+                partitioning: Default::default(),
                 statistics: vec![],
             },
         );

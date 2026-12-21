@@ -22,7 +22,10 @@ use uuid::Uuid;
 
 use iceage_core::security::{validate_alias, validate_identifier};
 use iceage_core::{IceAgeError, Result};
-use iceage_storage::iceberg::{scan_table, write_arrow_snapshot, IcebergRestClient};
+use iceage_storage::iceberg::{
+    count_live_rows, live_record_count, scan_table, snapshot_has_delete_files,
+    summary_has_no_delete_files, write_arrow_snapshot, IcebergRestClient, Snapshot, TableMetadata,
+};
 use iceage_storage::routes::StorageRouter;
 
 /// Minimal vendored Spark Connect 4.1.4 / LakeSail 0.8.0 protobuf definitions.
@@ -1124,6 +1127,14 @@ pub fn arrow_diff_rows(
 
 /// Catalog-aware execution bridge supporting both LakeSail-connected catalogs (e.g. `site-a`)
 /// and non-Sail catalogs (e.g. `site-b`) via Iceberg REST + `StorageRouter` + Arrow.
+/// What a [`CatalogBridge::write_arrow_to_branch_traced`] call did to the branch, known even when
+/// the write failed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BranchWriteTrace {
+    /// The call created the branch through LakeSail, pointing at this snapshot.
+    pub created_from: Option<i64>,
+}
+
 pub struct CatalogBridge<'a> {
     pub catalog_id: &'a str,
     pub rest: &'a IcebergRestClient,
@@ -1187,62 +1198,149 @@ impl<'a> CatalogBridge<'a> {
         batches: &[RecordBatch],
         snapshot_props: BTreeMap<String, String>,
     ) -> Result<i64> {
-        // Align schema & create table if missing via Iceberg REST first
-        let (loaded, aligned) = self.rest.align_arrow_to_table(fqn, batches).await?;
-        if let Some(sail) = self.sail {
-            // Brand-new tables (0 snapshots) cannot execute ALTER TABLE ... CREATE BRANCH on Sail;
-            // only fall back to REST + Parquet/Avro when writing onto a named branch of a 0-snapshot table.
-            if loaded.metadata.snapshots.is_empty() && branch.is_some() {
-                return write_arrow_snapshot(
-                    self.rest,
-                    self.router,
-                    fqn,
-                    branch,
-                    &aligned,
-                    snapshot_props,
-                )
-                .await;
-            }
-            if let Some(b) = branch {
-                if !loaded.metadata.refs.contains_key(b) {
-                    sail.create_branch(fqn, b).await?;
-                }
-            }
-            sail.write_arrow_to_branch(fqn, branch, &aligned, snapshot_props, false)
-                .await?;
-            if branch.is_some_and(|b| b != "main") {
-                self.rest.sync_current_schema_to_main(fqn).await?;
-            }
-            let refreshed = self.rest.load_table_fqn(fqn).await?;
-            let snap_id = if let Some(b) = branch {
-                refreshed
-                    .metadata
-                    .refs
-                    .get(b)
-                    .map(|r| r.snapshot_id)
-                    .ok_or_else(|| {
-                        IceAgeError::Iceberg(format!("branch {b} missing after Sail write"))
-                    })?
-            } else {
-                refreshed
-                    .metadata
-                    .current_snapshot()
-                    .map(|s| s.snapshot_id)
-                    .ok_or_else(|| {
-                        IceAgeError::Iceberg("main snapshot missing after Sail write".into())
-                    })?
-            };
-            Ok(snap_id)
-        } else {
-            write_arrow_snapshot(
+        let mut trace = BranchWriteTrace::default();
+        self.write_arrow_to_branch_traced(fqn, branch, batches, snapshot_props, &mut trace)
+            .await
+    }
+
+    /// [`Self::write_arrow_to_branch`], also recording in `trace` whether this call created the
+    /// branch through LakeSail and from which snapshot, which stays true when the write fails
+    /// afterwards. (A native write creates the branch in the same commit as its snapshot, so a
+    /// failed native write leaves no branch.)
+    pub async fn write_arrow_to_branch_traced(
+        &self,
+        fqn: &str,
+        branch: Option<&str>,
+        batches: &[RecordBatch],
+        snapshot_props: BTreeMap<String, String>,
+        trace: &mut BranchWriteTrace,
+    ) -> Result<i64> {
+        // Decide the write path from the table as it is now, before anything is changed. The
+        // native writer runs its own checks (format version, partition spec) before it aligns
+        // the schema, so a refused write leaves the table metadata untouched.
+        let Some(sail) = self.sail else {
+            return write_arrow_snapshot(
                 self.rest,
                 self.router,
                 fqn,
                 branch,
-                &aligned,
+                batches,
                 snapshot_props,
             )
-            .await
+            .await;
+        };
+        let existing = match self.rest.load_table_fqn(fqn).await {
+            Ok(l) => Some(l),
+            Err(IceAgeError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        // Brand-new tables (0 snapshots) cannot execute ALTER TABLE ... CREATE BRANCH on Sail;
+        // only fall back to REST + Parquet/Avro when writing onto a named branch of a 0-snapshot table.
+        // LakeSail 0.8 also refuses to overwrite a snapshot with live delete files
+        // (merge-on-read). The native writer replaces every row of the branch, so the rows
+        // written are exactly the input and no deleted row comes back.
+        let native = match &existing {
+            None => branch.is_some(),
+            Some(l) => {
+                let base_has_deletes = self.base_has_delete_files(&l.metadata, branch).await;
+                if base_has_deletes {
+                    tracing::info!(
+                        "{fqn}: the snapshot this write replaces has delete files; writing natively instead of through LakeSail"
+                    );
+                }
+                base_has_deletes || (l.metadata.snapshots.is_empty() && branch.is_some())
+            }
+        };
+        if native {
+            return write_arrow_snapshot(
+                self.rest,
+                self.router,
+                fqn,
+                branch,
+                batches,
+                snapshot_props,
+            )
+            .await;
+        }
+        if let Some(l) = &existing {
+            // Sail writes with the table's own partition spec; the format version is still ours
+            // to check before the schema is aligned.
+            iceage_storage::iceberg::check_native_format_version(&l.metadata, "writer")?;
+        }
+        // Align schema & create table if missing via Iceberg REST, then write through Sail. LakeSail
+        // writes with the table's current schema, so the alignment makes the written shape current;
+        // a write to a branch other than `main`, or a failed write, sets it back afterwards. The
+        // per-table lock keeps two IceAge builds in this process from interleaving those steps.
+        let lock = iceage_storage::iceberg::table_write_lock(fqn);
+        let _guard = lock.lock().await;
+        let a = self.rest.align_arrow_to_schema(fqn, batches, true).await?;
+        let written = async {
+            if let Some(b) = branch {
+                if !a.loaded.metadata.refs.contains_key(b) {
+                    sail.create_branch(fqn, b).await?;
+                    // Record where the new branch points, as the catalog has it now (main may
+                    // have moved since the alignment read it).
+                    match self.rest.load_table_fqn(fqn).await {
+                        Ok(l) => trace.created_from = l.metadata.refs.get(b).map(|r| r.snapshot_id),
+                        Err(e) => tracing::warn!(
+                            "{fqn}: could not read branch {b} after creating it; if this write fails it is not dropped: {e}"
+                        ),
+                    }
+                }
+            }
+            sail.write_arrow_to_branch(fqn, branch, &a.aligned, snapshot_props, false)
+                .await
+        }
+        .await;
+        if written.is_err() || branch.is_some_and(|b| b != "main") {
+            // Only undoes a change this alignment made, and only if nothing changed it since;
+            // never turns a successful write into an error.
+            self.rest.undo_current_schema_change(fqn, &a).await;
+        }
+        written?;
+        let refreshed = self.rest.load_table_fqn(fqn).await?;
+        let snap_id = if let Some(b) = branch {
+            refreshed
+                .metadata
+                .refs
+                .get(b)
+                .map(|r| r.snapshot_id)
+                .ok_or_else(|| {
+                    IceAgeError::Iceberg(format!("branch {b} missing after Sail write"))
+                })?
+        } else {
+            refreshed
+                .metadata
+                .current_snapshot()
+                .map(|s| s.snapshot_id)
+                .ok_or_else(|| {
+                    IceAgeError::Iceberg("main snapshot missing after Sail write".into())
+                })?
+        };
+        Ok(snap_id)
+    }
+
+    /// Whether the snapshot a write to `branch` replaces (the branch's head, or `main`'s when the
+    /// branch does not exist yet) has live delete files. Uses the snapshot summary when it proves
+    /// the answer, else reads the delete manifests; a read error counts as no.
+    async fn base_has_delete_files(&self, metadata: &TableMetadata, branch: Option<&str>) -> bool {
+        let snap = match branch.and_then(|b| metadata.refs.get(b)) {
+            Some(r) => metadata.snapshot_by_id(r.snapshot_id),
+            None => metadata.current_snapshot(),
+        };
+        let Some(snap) = snap else {
+            return false;
+        };
+        if let Some(none) = summary_has_no_delete_files(&snap.summary.additional_properties) {
+            return !none;
+        }
+        let snap_id = snap.snapshot_id.to_string();
+        match snapshot_has_delete_files(self.router, metadata, Some(&snap_id)).await {
+            Ok(has) => has,
+            Err(e) => {
+                tracing::debug!("could not list delete files of snapshot {snap_id}: {e}");
+                false
+            }
         }
     }
 
@@ -1488,7 +1586,42 @@ pub fn decode_arrow_ipc_stream(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
     Ok(out)
 }
 
-fn extract_scalar_i64(batches: &[RecordBatch]) -> Result<i64> {
+/// Exact live rows of `snap` of `fqn`, for the row-delta guardrail: the snapshot summary when it
+/// records no delete files, else counted from the manifests and position delete files, else
+/// (equality deletes, deletion vectors) counted by LakeSail. Errors when none of these can count
+/// the rows, so callers refuse instead of evaluating a guardrail against an unknown base.
+pub async fn exact_live_rows(
+    router: &StorageRouter,
+    sail: Option<&SailClient>,
+    fqn: &str,
+    metadata: &TableMetadata,
+    snap: &Snapshot,
+) -> Result<i64> {
+    if let Some(n) = live_record_count(&snap.summary.additional_properties) {
+        return Ok(n);
+    }
+    match count_live_rows(router, metadata, snap).await {
+        Ok(n) => Ok(n),
+        Err(IceAgeError::UnsupportedTable(why)) => {
+            let Some(sail) = sail else {
+                return Err(IceAgeError::UnsupportedTable(format!(
+                    "{why}. IceAge needs the row count of {fqn} on main for the row-delta guardrail; configure LakeSail for this catalog to count it"
+                )));
+            };
+            validate_identifier(fqn, true)?;
+            let batches = sail
+                .sql_query(&format!(
+                    "SELECT COUNT(*) AS n FROM {fqn} VERSION AS OF {}",
+                    snap.snapshot_id
+                ))
+                .await?;
+            extract_scalar_i64(&batches)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn extract_scalar_i64(batches: &[RecordBatch]) -> Result<i64> {
     for b in batches {
         if b.num_rows() > 0 && b.num_columns() > 0 {
             let col = b.column(0);
