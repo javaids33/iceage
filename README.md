@@ -215,8 +215,9 @@ volume mounts in the compose file and set `ICEAGE_SHARED_TMP_DIR`. Mounting the 
 gives the IceAge container control of the host's Docker daemon.
 
 > **Advanced / development:** `docker-compose.yml` runs IceAge alone and joins an external Docker
-> network named `exectable_default` from the private development stack IceAge grew out of. It is
-> not needed to evaluate IceAge.
+> network named `exectable_default` (a legacy name, kept for compatibility) where it expects MinIO,
+> the two Iceberg REST catalogs and LakeSail to be running already. It is not needed to evaluate
+> IceAge.
 
 ### 2. Build and run from source
 
@@ -295,7 +296,7 @@ versions and what to expect.
 2. **Puffin Bounds & Path Safety:**
    - Enforces `64 MiB` zstd decompression bomb caps, offset/footer bounds, and `1024` blob caps.
    - Tar unpacking rejects `..`, absolute paths, symlinks, and hardlinks.
-   - Puffin `blob-metadata` omits `rustlake-table-code-v1` in Iceberg `metadata.json` for PyIceberg `0.12` compatibility.
+   - Puffin `blob-metadata` omits the code blob type `rustlake-table-code-v1` (a legacy wire name, kept for compatibility) in Iceberg `metadata.json` for PyIceberg `0.12` compatibility.
 3. **Execution Sandboxes:**
    - **WASI (`wasmtime`):** Zero network, no host env vars, read-only `/in` Arrow IPC directory, deterministic fuel limit, and `512 MiB` memory cap.
    - **Polyglot (`python`, `node`, `bash`):** Container-isolated via `docker run --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=64`. When Docker is unavailable the run fails, unless `ICEAGE_POLYGLOT_SANDBOX=dev_fallback` is set: then IceAge runs an explicitly flagged `dev_fallback` mode with cleared host environment and surfaces a warning badge in logs and UI. A fallback script runs as the IceAge process, next to its state database and signing keys, so use it for local evaluation only.

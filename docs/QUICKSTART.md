@@ -51,7 +51,7 @@ curl -fsS http://127.0.0.1:18095/api/healthz
 
 ## 2. Seed the Multi-Branch Iceberg Demo Workspace
 
-Populate `site-a` with signed executable Iceberg tables, several Iceberg branches, an approved data pull request, and a hotfix PR whose quality gate fails. The seed first removes the previous demo (its PRs, channels, view and tables), so running it again resets the demo to the same state:
+Populate `site-a` with Iceberg tables that carry their signed code, several Iceberg branches, an approved data pull request, and a hotfix PR whose quality gate fails. The seed first removes the previous demo (its PRs, channels, view and tables), so running it again resets the demo to the same state:
 
 ```bash
 docker compose -f docker-compose.quickstart.yml exec iceage \
@@ -65,7 +65,7 @@ iceage --api-url http://127.0.0.1:18095 demo seed-multibranch
 ```
 
 Open **http://127.0.0.1:18095** to explore:
-- **Code & Tables** — Inspect schemas, embedded Ed25519-signed Puffin code bundles (`rustlake-table-code-v1`), and active schedules across `site-a` and `site-b`.
+- **Code & Tables** — Inspect schemas, embedded Ed25519-signed Puffin code bundles (blob type `rustlake-table-code-v1`, a legacy wire name, kept for compatibility), and active schedules across `site-a` and `site-b`.
 - **Commits & Branches** — Inspect the Git-style Iceberg snapshot DAG across all seeded branches and revert a table (you are asked to confirm and give a reason, which goes into the audit log).
 - **Pull Requests** — Review side-by-side code diffs, schema evolution verdicts, and LakeSail `EXCEPT ALL` row diffs before merging.
 

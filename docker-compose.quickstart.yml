@@ -1,7 +1,7 @@
 # IceAge Standalone 1-Command Quickstart Stack
 #
-# Completely self-contained developer & evaluator environment — NO external
-# `exectable_default` network or parent repository required.
+# Completely self-contained developer & evaluator environment: unlike docker-compose.yml, it
+# needs no external Docker network or other services.
 #
 # Usage (default single-node SQLite control plane):
 #   docker compose -f docker-compose.quickstart.yml up -d --build   # compile IceAge from source

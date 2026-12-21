@@ -2,8 +2,8 @@
 #
 # This file runs IceAge alone and joins an external Docker network named `exectable_default`,
 # where MinIO, two Iceberg REST catalogs (`iceberg-rest`, `iceberg-rest-b`) and LakeSail (`sail`)
-# are expected to be running already. That stack comes from the private development repository
-# IceAge grew out of and is not published; provide your own services under those names to use it.
+# are expected to be running already. No stack that creates them is published; provide your own
+# services under those names on that network to use this file.
 #
 # Usage:
 #   docker compose -f docker-compose.yml up -d --build
@@ -46,6 +46,7 @@ services:
       ICEAGE_POLYGLOT_SANDBOX: "${ICEAGE_POLYGLOT_SANDBOX:-dev_fallback}"
       # ICEAGE_SHARED_TMP_DIR: "/tmp/iceage-shared"
     networks:
+      # Legacy network name, kept for compatibility with existing setups.
       - exectable_default
     restart: unless-stopped
 
