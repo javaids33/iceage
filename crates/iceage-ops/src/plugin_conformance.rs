@@ -266,7 +266,11 @@ pub async fn run_conformance(dir: &Path, opts: &ConformanceOptions) -> Result<Co
         .canonicalize()
         .map_err(|e| IceAgeError::InvalidInput(format!("{}: {e}", dir.display())))?;
     // Drop the Windows verbatim prefix so paths in the report read normally.
-    let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\").to_string());
+    let dir = PathBuf::from(
+        dir.to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string(),
+    );
 
     // 1. Manifest
     let (manifest, manifest_path) = match PluginManifest::load_dir(&dir) {
@@ -276,7 +280,11 @@ pub async fn run_conformance(dir: &Path, opts: &ConformanceOptions) -> Result<Co
             return Ok(report("", &dir, String::new(), steps, vec![]));
         }
     };
-    steps.push("manifest parses", "pass", manifest_path.display().to_string());
+    steps.push(
+        "manifest parses",
+        "pass",
+        manifest_path.display().to_string(),
+    );
     match manifest.validate_v1() {
         Ok(()) => steps.push("manifest meets api_version 1", "pass", ""),
         Err(e) => steps.push("manifest meets api_version 1", "fail", e.to_string()),
@@ -555,7 +563,9 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":"1","result":{"status":"passed","logs":[1]}}"#
         )
         .is_err());
-        assert!(check_response_schema(r#"{"jsonrpc":"2.0","result":{"status":"passed"}}"#).is_err());
+        assert!(
+            check_response_schema(r#"{"jsonrpc":"2.0","result":{"status":"passed"}}"#).is_err()
+        );
         assert!(check_response_schema(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}"#
         )

@@ -4570,7 +4570,13 @@ async fn update_plugin_handler(
     }
     let out = state
         .plugin_installer
-        .update(&id, &req.to, req.confirm, req.options, &installer_actor(&user))
+        .update(
+            &id,
+            &req.to,
+            req.confirm,
+            req.options,
+            &installer_actor(&user),
+        )
         .await?;
     Ok(Json(out))
 }

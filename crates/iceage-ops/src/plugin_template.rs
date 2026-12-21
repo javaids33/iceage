@@ -75,10 +75,7 @@ pub fn render_text(template: &str, vars: &Value, secrets: &SecretScope<'_>) -> R
 fn render_string(s: &str, vars: &Value, secrets: &SecretScope<'_>) -> Result<Value> {
     let with_secrets = substitute_secrets(s, secrets)?;
     let trimmed = with_secrets.trim();
-    if trimmed.starts_with("{{")
-        && trimmed.ends_with("}}")
-        && trimmed.matches("{{").count() == 1
-    {
+    if trimmed.starts_with("{{") && trimmed.ends_with("}}") && trimmed.matches("{{").count() == 1 {
         let path = trimmed[2..trimmed.len() - 2].trim();
         return Ok(lookup(vars, path).cloned().unwrap_or(Value::Null));
     }
@@ -113,9 +110,9 @@ fn substitute_secrets(s: &str, secrets: &SecretScope<'_>) -> Result<String> {
     while let Some(start) = rest.find("${secret:") {
         out.push_str(&rest[..start]);
         let after = &rest[start + "${secret:".len()..];
-        let end = after.find('}').ok_or_else(|| {
-            IceAgeError::Plugin("unterminated ${secret:...} placeholder".into())
-        })?;
+        let end = after
+            .find('}')
+            .ok_or_else(|| IceAgeError::Plugin("unterminated ${secret:...} placeholder".into()))?;
         let name = after[..end].trim();
         let val = secrets.values.get(name).ok_or_else(|| {
             IceAgeError::Plugin(format!(

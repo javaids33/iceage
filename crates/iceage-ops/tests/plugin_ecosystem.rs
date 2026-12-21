@@ -135,8 +135,16 @@ async fn install_from_local_git_tag_pins_verifies_and_enforces() {
         .await
         .unwrap();
     assert_eq!(plan.status, "approval_required");
-    assert!(plan.plan.permission_lines.iter().any(|l| l.contains("secret:SLACK_WEBHOOK_URL")));
-    assert!(plan.plan.permission_lines.iter().any(|l| l.contains("merge-blocked")));
+    assert!(plan
+        .plan
+        .permission_lines
+        .iter()
+        .any(|l| l.contains("secret:SLACK_WEBHOOK_URL")));
+    assert!(plan
+        .plan
+        .permission_lines
+        .iter()
+        .any(|l| l.contains("merge-blocked")));
     assert!(db.list_plugins().unwrap().is_empty());
 
     let out = inst
@@ -155,28 +163,43 @@ async fn install_from_local_git_tag_pins_verifies_and_enforces() {
     assert_eq!(pin.version, "v0.1.0");
     assert_eq!(pin.source_kind, "git");
     assert!(pin.commit.as_ref().unwrap().len() >= 40);
-    assert_eq!(pin.digest, compute_tree_digest(&examples().join("slack-notify")).unwrap());
-    let store_dir = tmp
-        .path()
-        .join("store")
-        .join(format!("sha256-{}", pin.digest.trim_start_matches("sha256:")));
+    assert_eq!(
+        pin.digest,
+        compute_tree_digest(&examples().join("slack-notify")).unwrap()
+    );
+    let store_dir = tmp.path().join("store").join(format!(
+        "sha256-{}",
+        pin.digest.trim_start_matches("sha256:")
+    ));
     assert!(store_dir.join("iceage-plugin.yaml").is_file());
 
     // Installing the same tag again is a no-op; a different package with the same id is refused.
     let again = inst
-        .install(&source, InstallOptions { approve: true, ..Default::default() }, &actor())
+        .install(
+            &source,
+            InstallOptions {
+                approve: true,
+                ..Default::default()
+            },
+            &actor(),
+        )
         .await
         .unwrap();
     assert_eq!(again.status, "unchanged");
 
     // Audited.
     let audit = db.list_audit_events(50, None, None, None).unwrap();
-    assert!(audit.iter().any(|e| e.action == "plugin.install" && e.outcome == "SUCCESS"));
+    assert!(audit
+        .iter()
+        .any(|e| e.action == "plugin.install" && e.outcome == "SUCCESS"));
 
     // Runs against a webhook, only with the operator's secret, only at declared hook points.
     let (url, captured) = capture_server().await;
     let mut secrets = BTreeMap::new();
-    secrets.insert("SLACK_WEBHOOK_URL".to_string(), format!("{url}/services/T/B/SECRETPATH"));
+    secrets.insert(
+        "SLACK_WEBHOOK_URL".to_string(),
+        format!("{url}/services/T/B/SECRETPATH"),
+    );
     let reg = PluginRegistry::new(db.clone())
         .with_search_dirs(vec![])
         .with_secret_overrides(secrets);
@@ -211,7 +234,10 @@ async fn install_from_local_git_tag_pins_verifies_and_enforces() {
 
     // A local directory with the same id does not replace the pinned install.
     let local = tmp.path().join("local-plugins");
-    copy_dir(&examples().join("slack-notify"), &local.join("slack-notify"));
+    copy_dir(
+        &examples().join("slack-notify"),
+        &local.join("slack-notify"),
+    );
     reg.discover_plugins(&[local]).unwrap();
     assert!(reg.get_plugin("slack-notify").unwrap().pin.is_some());
 
@@ -321,7 +347,13 @@ async fn github_release_install_checks_sha_and_signature_then_updates_with_appro
         "license: Apache-2.0",
         &format!("license: Apache-2.0\npublisher:\n  name: Example Author\n  key: {pub_hex}"),
     );
-    let d1 = publish(&gh, "v0.1.0", &src, &tmp.path().join("dist1"), Some(&priv_hex));
+    let d1 = publish(
+        &gh,
+        "v0.1.0",
+        &src,
+        &tmp.path().join("dist1"),
+        Some(&priv_hex),
+    );
 
     let (db, inst) = new_installer(tmp.path());
     let inst = inst.with_github(&base, "http://127.0.0.1:9/never-used");
@@ -350,7 +382,13 @@ async fn github_release_install_checks_sha_and_signature_then_updates_with_appro
         rels.insert("v0.1.1".into(), bad);
     }
     let err = inst
-        .update("openlineage-emitter", "v0.1.1", true, InstallOptions::default(), &actor())
+        .update(
+            "openlineage-emitter",
+            "v0.1.1",
+            true,
+            InstallOptions::default(),
+            &actor(),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("checksum mismatch"), "{err}");
@@ -361,9 +399,21 @@ async fn github_release_install_checks_sha_and_signature_then_updates_with_appro
     copy_dir(&src, &src_other);
     set_manifest_field(&src_other, &pub_hex, &other_pub);
     set_manifest_field(&src_other, "version: 0.1.0", "version: 0.1.2");
-    publish(&gh, "v0.1.2", &src_other, &tmp.path().join("dist-other"), Some(&other_priv));
+    publish(
+        &gh,
+        "v0.1.2",
+        &src_other,
+        &tmp.path().join("dist-other"),
+        Some(&other_priv),
+    );
     let err = inst
-        .update("openlineage-emitter", "v0.1.2", true, InstallOptions::default(), &actor())
+        .update(
+            "openlineage-emitter",
+            "v0.1.2",
+            true,
+            InstallOptions::default(),
+            &actor(),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("different publisher key"), "{err}");
@@ -377,13 +427,25 @@ async fn github_release_install_checks_sha_and_signature_then_updates_with_appro
         "secrets: [OPENLINEAGE_URL]",
         "secrets: [OPENLINEAGE_URL, OPENLINEAGE_API_KEY]",
     );
-    publish(&gh, "v0.2.0", &src2, &tmp.path().join("dist2"), Some(&priv_hex));
+    publish(
+        &gh,
+        "v0.2.0",
+        &src2,
+        &tmp.path().join("dist2"),
+        Some(&priv_hex),
+    );
 
     let chk = inst.check_updates("openlineage-emitter").await.unwrap();
     assert!(chk.newer.contains(&"v0.2.0".to_string()), "{chk:?}");
 
     let pending = inst
-        .update("openlineage-emitter", "v0.2.0", true, InstallOptions::default(), &actor())
+        .update(
+            "openlineage-emitter",
+            "v0.2.0",
+            true,
+            InstallOptions::default(),
+            &actor(),
+        )
         .await
         .unwrap();
     assert_eq!(pending.status, "approval_required");
@@ -396,7 +458,10 @@ async fn github_release_install_checks_sha_and_signature_then_updates_with_appro
             "openlineage-emitter",
             "v0.2.0",
             false,
-            InstallOptions { approve: true, ..Default::default() },
+            InstallOptions {
+                approve: true,
+                ..Default::default()
+            },
             &actor(),
         )
         .await
@@ -407,7 +472,10 @@ async fn github_release_install_checks_sha_and_signature_then_updates_with_appro
             "openlineage-emitter",
             "v0.2.0",
             true,
-            InstallOptions { approve: true, ..Default::default() },
+            InstallOptions {
+                approve: true,
+                ..Default::default()
+            },
             &actor(),
         )
         .await
@@ -446,7 +514,11 @@ async fn github_release_install_checks_sha_and_signature_then_updates_with_appro
     let inst3 = inst3.with_github(&base, "http://127.0.0.1:9/never-used");
     let r = inst3.restore_pins(&wrong, &actor()).await;
     assert_eq!(r[0].status, "failed");
-    assert!(r[0].detail.contains("does not match the pinned"), "{}", r[0].detail);
+    assert!(
+        r[0].detail.contains("does not match the pinned"),
+        "{}",
+        r[0].detail
+    );
 
     // Remove refuses while a hook uses the plugin, then --force disables the hook.
     db.upsert_hook(&HookRecord {
@@ -481,7 +553,11 @@ async fn unsigned_or_tampered_packages_are_refused_when_signatures_matter() {
     let err = inst
         .install(
             &src.to_string_lossy(),
-            InstallOptions { approve: true, require_signed: true, ..Default::default() },
+            InstallOptions {
+                approve: true,
+                require_signed: true,
+                ..Default::default()
+            },
             &actor(),
         )
         .await
@@ -498,7 +574,12 @@ async fn unsigned_or_tampered_packages_are_refused_when_signatures_matter() {
     let unpacked = tmp.path().join("unpacked");
     iceage_ops::plugin_install::extract_tar_gz(&std::fs::read(&res.archive).unwrap(), &unpacked)
         .unwrap();
-    let root = std::fs::read_dir(&unpacked).unwrap().next().unwrap().unwrap().path();
+    let root = std::fs::read_dir(&unpacked)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     // Intact package verifies.
     let ok = inst
         .install(&root.to_string_lossy(), InstallOptions::default(), &actor())
@@ -510,7 +591,10 @@ async fn unsigned_or_tampered_packages_are_refused_when_signatures_matter() {
         .install(&root.to_string_lossy(), InstallOptions::default(), &actor())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("signature does not verify"), "{err}");
+    assert!(
+        err.to_string().contains("signature does not verify"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -585,7 +669,10 @@ actions:
         .unwrap();
     assert_eq!(resp.status, "failed");
     assert!(resp.logs[0].contains("307"), "{:?}", resp.logs);
-    assert!(captured.lock().unwrap().is_empty(), "redirect must not be followed");
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "redirect must not be followed"
+    );
 }
 
 #[tokio::test]

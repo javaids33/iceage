@@ -158,8 +158,15 @@ pub fn validate_data_sql(sql: &str) -> Result<()> {
         ));
     }
     for banned in [
-        " INSERT ", " UPDATE ", " DELETE ", " MERGE ", " DROP ", " ALTER ", " CREATE ",
-        " TRUNCATE ", " CALL ",
+        " INSERT ",
+        " UPDATE ",
+        " DELETE ",
+        " MERGE ",
+        " DROP ",
+        " ALTER ",
+        " CREATE ",
+        " TRUNCATE ",
+        " CALL ",
     ] {
         if format!(" {upper} ").contains(banned) {
             return Err(IceAgeError::Plugin(format!(
@@ -320,7 +327,10 @@ impl PluginManifest {
             }
             Ok(PluginKind::Http) => {
                 if perms.network.is_empty() {
-                    problems.push("http plugins must list the hosts they call under permissions.network".into());
+                    problems.push(
+                        "http plugins must list the hosts they call under permissions.network"
+                            .into(),
+                    );
                 }
                 if !self.entrypoint.contains("${secret:") {
                     match url::Url::parse(self.entrypoint.trim()) {
@@ -346,7 +356,8 @@ impl PluginManifest {
                         && h.body.is_none()
                         && h.action_bodies.is_empty()
                     {
-                        problems.push("webhook plugins need http.body or http.action_bodies".into());
+                        problems
+                            .push("webhook plugins need http.body or http.action_bodies".into());
                     }
                 }
                 for name in used {
@@ -729,7 +740,10 @@ impl PluginRegistry {
             actions,
             enabled: rec.enabled,
             api_version: 0,
-            permissions: pin.as_ref().map(|p| p.permissions.clone()).unwrap_or_default(),
+            permissions: pin
+                .as_ref()
+                .map(|p| p.permissions.clone())
+                .unwrap_or_default(),
             data_inputs: Vec::new(),
             pin,
         })
@@ -753,7 +767,11 @@ impl PluginRegistry {
 
     /// Network entries with `secret:NAME` replaced by the host[:port] of the URL in that secret,
     /// plus any extra hosts this registry was built with.
-    fn effective_network(&self, info: &PluginInfo, secrets: &BTreeMap<String, String>) -> Vec<String> {
+    fn effective_network(
+        &self,
+        info: &PluginInfo,
+        secrets: &BTreeMap<String, String>,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         for entry in &info.permissions.network {
             if let Some(name) = entry.strip_prefix("secret:") {
@@ -837,7 +855,10 @@ impl PluginRegistry {
         } else {
             let (program, args) = resolve_cli_invocation(&entry_path)?;
             let mut c = Command::new(&program);
-            c.args(&args).arg("--iceage-plugin").current_dir(&plugin_dir).env_clear();
+            c.args(&args)
+                .arg("--iceage-plugin")
+                .current_dir(&plugin_dir)
+                .env_clear();
 
             // Strictly non-secret OS runtime vars; nothing else from the IceAge process leaks in.
             for key in ["PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "TEMP", "TMP"] {
@@ -935,11 +956,8 @@ impl PluginRegistry {
         secrets: &BTreeMap<String, String>,
     ) -> Result<url::Url> {
         let scope = plugin_template::SecretScope { values: secrets };
-        let rendered = plugin_template::render_text(
-            info.entrypoint.trim(),
-            &serde_json::json!({}),
-            &scope,
-        )?;
+        let rendered =
+            plugin_template::render_text(info.entrypoint.trim(), &serde_json::json!({}), &scope)?;
         validate_http_url(&rendered).map_err(|_| {
             IceAgeError::Plugin(format!(
                 "HTTP plugin '{}' URL must start with http:// or https:// (after secrets are applied)",
@@ -1129,7 +1147,10 @@ impl PluginRegistry {
         let env: Vec<(String, String)> = secrets
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
-            .chain(std::iter::once(("ICEAGE_PLUGIN_ID".to_string(), info.id.clone())))
+            .chain(std::iter::once((
+                "ICEAGE_PLUGIN_ID".to_string(),
+                info.id.clone(),
+            )))
             .collect();
 
         let handle = std::thread::spawn(move || {
@@ -1364,7 +1385,9 @@ pub fn materialize_data_inputs(inputs: &mut serde_json::Value, dir: &Path) -> Re
     };
     for (name, val) in data.iter_mut() {
         if !is_valid_data_name(name) {
-            return Err(IceAgeError::Plugin(format!("invalid data input name {name:?}")));
+            return Err(IceAgeError::Plugin(format!(
+                "invalid data input name {name:?}"
+            )));
         }
         let Some(rows) = val.as_array() else { continue };
         let mut buf = String::new();

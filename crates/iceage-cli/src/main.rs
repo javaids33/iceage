@@ -23,10 +23,6 @@ use iceage_cicd::workflows::WorkflowBundleContext;
 use iceage_core::bundle::Bundle;
 use iceage_core::keyring::{sign_bundle, KeyStatus};
 use iceage_core::plugin::{PluginActionRequest, PluginExecutor};
-use iceage_ops::plugin_conformance::{run_conformance, ConformanceOptions};
-use iceage_ops::plugin_install::{
-    generate_publisher_key, pack_plugin, AuditActor, InstallOptions,
-};
 use iceage_core::security::{redact_secrets, validate_identifier};
 use iceage_exec::git_repo::{list_commits, package_from_git, sync_repo};
 use iceage_exec::runner::{execute_bundle_on_branch, BuildBranchOptions, ExecContext};
@@ -42,6 +38,8 @@ use iceage_ops::integrations::{
     list_integration_runs, list_integrations, run_integration, upsert_integration,
     IntegrationExecContext, UpsertIntegrationRequest,
 };
+use iceage_ops::plugin_conformance::{run_conformance, ConformanceOptions};
+use iceage_ops::plugin_install::{generate_publisher_key, pack_plugin, AuditActor, InstallOptions};
 use iceage_server::AppState;
 use iceage_storage::dag::reconstruct_table_dag;
 use iceage_storage::iceberg::{find_code, scan_table};
@@ -1323,9 +1321,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             PluginCommands::Remove { id, force } => {
-                let res = api
-                    .del(&format!("/api/plugins/{id}?force={force}"))
-                    .await?;
+                let res = api.del(&format!("/api/plugins/{id}?force={force}")).await?;
                 print_out(cli.json, &res, || {
                     println!("Removed plugin {id}");
                 });
@@ -3152,7 +3148,7 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
                     .await?;
                 let val = serde_json::to_value(&out)?;
                 print_out(cli.json, &val, || print_install_outcome(&val));
-            exit_if_not_applied(&val);
+                exit_if_not_applied(&val);
             }
         },
         PluginCommands::Remove { id, force } => {
@@ -3240,13 +3236,19 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
         }
         PluginCommands::Keygen { out } => {
             if out.exists() {
-                return Err(anyhow!("{} already exists; refusing to overwrite a key", out.display()));
+                return Err(anyhow!(
+                    "{} already exists; refusing to overwrite a key",
+                    out.display()
+                ));
             }
             let (private_hex, public_hex) = generate_publisher_key();
             std::fs::write(out, &private_hex)?;
             let val = json!({ "private_key_file": out, "public_key": public_hex });
             print_out(cli.json, &val, || {
-                println!("Private key written to {} (keep it secret; store it as a CI secret)", out.display());
+                println!(
+                    "Private key written to {} (keep it secret; store it as a CI secret)",
+                    out.display()
+                );
                 println!("Add to iceage-plugin.yaml:\n  publisher:\n    name: <you>\n    key: {public_hex}");
             });
         }
@@ -3272,7 +3274,11 @@ async fn cmd_plugins(state: &AppState, cli: &Cli, action: &PluginCommands) -> Re
                 for e in &hits {
                     println!(
                         "{:<28} {:<10} {:<12} {}  ({})",
-                        e.id, e.tier, e.kind, e.description, e.source_at(&e.latest)
+                        e.id,
+                        e.tier,
+                        e.kind,
+                        e.description,
+                        e.source_at(&e.latest)
                     );
                 }
             });
@@ -3352,7 +3358,9 @@ fn print_install_outcome(v: &Value) {
     }
     if let Some(added) = plan.get("added_permissions").filter(|a| !a.is_null()) {
         println!("  new since the installed version (needs --approve):");
-        if let Ok(p) = serde_json::from_value::<iceage_core::plugin::PluginPermissions>(added.clone()) {
+        if let Ok(p) =
+            serde_json::from_value::<iceage_core::plugin::PluginPermissions>(added.clone())
+        {
             for l in p.summary_lines() {
                 println!("    {l}");
             }

@@ -93,7 +93,10 @@ impl PluginPermissions {
     /// Permissions present in `self` that `previous` did not grant.
     pub fn added_since(&self, previous: &PluginPermissions) -> PluginPermissions {
         let diff = |a: &Vec<String>, b: &Vec<String>| {
-            a.iter().filter(|x| !b.contains(x)).cloned().collect::<Vec<_>>()
+            a.iter()
+                .filter(|x| !b.contains(x))
+                .cloned()
+                .collect::<Vec<_>>()
         };
         PluginPermissions {
             network: diff(&self.network, &previous.network),
@@ -118,7 +121,10 @@ impl PluginPermissions {
 
     /// True when `host` (and optional `port`) matches a declared network entry.
     pub fn allows_host(&self, host: &str, port: Option<u16>) -> bool {
-        let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
         self.network.iter().any(|entry| {
             let entry = entry.trim().to_ascii_lowercase();
             let (e_host, e_port) = match entry.rsplit_once(':') {
@@ -268,7 +274,11 @@ mod tests {
     #[test]
     fn permissions_host_matching_and_diff() {
         let p = PluginPermissions {
-            network: vec!["hooks.slack.com".into(), "*.example.org".into(), "127.0.0.1:9000".into()],
+            network: vec![
+                "hooks.slack.com".into(),
+                "*.example.org".into(),
+                "127.0.0.1:9000".into(),
+            ],
             ..Default::default()
         };
         assert!(p.allows_host("hooks.slack.com", Some(443)));

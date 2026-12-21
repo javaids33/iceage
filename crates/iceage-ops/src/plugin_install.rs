@@ -139,8 +139,7 @@ pub fn parse_source(raw: &str) -> Result<PluginSource> {
         })?;
         let ok = |s: &str| {
             !s.is_empty()
-                && s
-                    .chars()
+                && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         };
         if !ok(owner) || !ok(repo) || !valid_tag(tag) {
@@ -156,15 +155,17 @@ pub fn parse_source(raw: &str) -> Result<PluginSource> {
         });
     }
     if let Some(id) = body.strip_prefix("registry:") {
-        return Ok(PluginSource::Registry { id: id.trim().into() });
+        return Ok(PluginSource::Registry {
+            id: id.trim().into(),
+        });
     }
     let git_like = body.starts_with("git+")
-        || (body.contains("://") && split_tag(body).map(|(u, _)| u.ends_with(".git")) == Some(true));
+        || (body.contains("://")
+            && split_tag(body).map(|(u, _)| u.ends_with(".git")) == Some(true));
     if git_like {
         let b = body.strip_prefix("git+").unwrap_or(body);
-        let (url, tag) = split_tag(b).ok_or_else(|| {
-            IceAgeError::InvalidInput(format!("pin a tag: {b}@vX.Y.Z"))
-        })?;
+        let (url, tag) = split_tag(b)
+            .ok_or_else(|| IceAgeError::InvalidInput(format!("pin a tag: {b}@vX.Y.Z")))?;
         if !valid_tag(tag) {
             return Err(IceAgeError::InvalidInput(format!("invalid tag {tag:?}")));
         }
@@ -342,7 +343,10 @@ pub fn validate_index(index: &RegistryIndex) -> Result<()> {
             }
         }
         if split_tag(split_fragment(&e.source).0).is_some() {
-            problems.push(format!("{}: source must not contain a tag (use 'latest')", e.id));
+            problems.push(format!(
+                "{}: source must not contain a tag (use 'latest')",
+                e.id
+            ));
         }
         if let Err(err) = parse_source(&e.source_at(&e.latest)) {
             problems.push(format!("{}: {err}", e.id));
@@ -511,7 +515,10 @@ impl PluginInstaller {
             store_root,
             http: Client::builder()
                 .timeout(Duration::from_secs(120))
-                .user_agent(concat!("iceage-plugin-installer/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!(
+                    "iceage-plugin-installer/",
+                    env!("CARGO_PKG_VERSION")
+                ))
                 .build()
                 .expect("reqwest client"),
             github_api: std::env::var("ICEAGE_GITHUB_API_URL")
@@ -576,19 +583,19 @@ impl PluginInstaller {
     pub async fn load_index(&self) -> Result<RegistryIndex> {
         let loc = self.index_location.trim();
         let raw = if loc.starts_with("http://") || loc.starts_with("https://") {
-            let resp = self
-                .http
-                .get(loc)
-                .send()
-                .await
-                .map_err(|e| IceAgeError::Plugin(format!("fetching registry index failed: {e}")))?;
+            let resp =
+                self.http.get(loc).send().await.map_err(|e| {
+                    IceAgeError::Plugin(format!("fetching registry index failed: {e}"))
+                })?;
             if !resp.status().is_success() {
                 return Err(IceAgeError::Plugin(format!(
                     "registry index {loc} returned HTTP {}",
                     resp.status().as_u16()
                 )));
             }
-            resp.text().await.map_err(|e| IceAgeError::Plugin(e.to_string()))?
+            resp.text()
+                .await
+                .map_err(|e| IceAgeError::Plugin(e.to_string()))?
         } else {
             std::fs::read_to_string(loc.strip_prefix("file://").unwrap_or(loc))?
         };
@@ -600,15 +607,15 @@ impl PluginInstaller {
     /// Resolve `registry:<id>` to a concrete pinned source plus the publisher key to enforce.
     async fn resolve_registry(&self, id: &str) -> Result<(PluginSource, Option<String>, String)> {
         let idx = self.load_index().await?;
-        let entry = idx
-            .plugins
-            .iter()
-            .find(|e| e.id == id)
-            .ok_or_else(|| IceAgeError::NotFound(format!("plugin {id:?} is not in the registry index")))?;
+        let entry = idx.plugins.iter().find(|e| e.id == id).ok_or_else(|| {
+            IceAgeError::NotFound(format!("plugin {id:?} is not in the registry index"))
+        })?;
         let src = parse_source(&entry.source_at(&entry.latest))?;
         let key = if entry.tier == "verified" {
             Some(entry.publisher_key.clone().ok_or_else(|| {
-                IceAgeError::Plugin(format!("verified registry entry {id:?} has no publisher_key"))
+                IceAgeError::Plugin(format!(
+                    "verified registry entry {id:?} has no publisher_key"
+                ))
             })?)
         } else {
             entry.publisher_key.clone()
@@ -680,7 +687,10 @@ impl PluginInstaller {
                 tag,
                 subdir,
             } => {
-                let api = format!("{}/repos/{owner}/{repo}/releases/tags/{tag}", self.github_api);
+                let api = format!(
+                    "{}/repos/{owner}/{repo}/releases/tags/{tag}",
+                    self.github_api
+                );
                 let mut req = self
                     .http
                     .get(&api)
@@ -723,7 +733,9 @@ impl PluginInstaller {
                     .unwrap_or_default();
                 let mut packages: Vec<&(String, String)> = assets
                     .iter()
-                    .filter(|(n, _)| n.ends_with(PACKAGE_SUFFIX) || n.ends_with(".iceage-plugin.tgz"))
+                    .filter(|(n, _)| {
+                        n.ends_with(PACKAGE_SUFFIX) || n.ends_with(".iceage-plugin.tgz")
+                    })
                     .collect();
                 if packages.len() > 1 {
                     if let Some(sd) = subdir {
@@ -778,9 +790,12 @@ impl PluginInstaller {
                     }
                     many => {
                         return Err(IceAgeError::InvalidInput(format!(
-                            "release {tag} has several plugin packages ({}); add #<subdir> to pick one",
-                            many.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
-                        )))
+                        "release {tag} has several plugin packages ({}); add #<subdir> to pick one",
+                        many.iter()
+                            .map(|(n, _)| n.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )))
                     }
                 }
             }
@@ -969,9 +984,8 @@ impl PluginInstaller {
             }
             std::fs::rename(&tmp_dest, &dest)?;
         }
-        let manifest_path = find_manifest_path(&dest).ok_or_else(|| {
-            IceAgeError::Plugin("stored package lost its manifest".into())
-        })?;
+        let manifest_path = find_manifest_path(&dest)
+            .ok_or_else(|| IceAgeError::Plugin("stored package lost its manifest".into()))?;
         let pin = PluginPin {
             source: plan.source.clone(),
             source_kind: plan.source_kind.clone(),
@@ -1111,7 +1125,10 @@ impl PluginInstaller {
         );
         Ok(InstallOutcome {
             status: "installed".into(),
-            message: format!("installed {} {} ({})", plan.plugin_id, plan.manifest_version, plan.digest),
+            message: format!(
+                "installed {} {} ({})",
+                plan.plugin_id, plan.manifest_version, plan.digest
+            ),
             plan,
             plugin: Some(info),
         })
@@ -1137,7 +1154,10 @@ impl PluginInstaller {
     pub async fn list_tags(&self, source: &PluginSource) -> Result<Vec<String>> {
         let mut tags = match source {
             PluginSource::GitHub { owner, repo, .. } => {
-                let url = format!("{}/repos/{owner}/{repo}/releases?per_page=100", self.github_api);
+                let url = format!(
+                    "{}/repos/{owner}/{repo}/releases?per_page=100",
+                    self.github_api
+                );
                 let resp = self
                     .http
                     .get(&url)
@@ -1157,7 +1177,11 @@ impl PluginInstaller {
                     .map_err(|e| IceAgeError::Plugin(format!("invalid releases JSON: {e}")))?;
                 arr.iter()
                     .filter(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
-                    .filter_map(|r| r.get("tag_name").and_then(|t| t.as_str()).map(str::to_string))
+                    .filter_map(|r| {
+                        r.get("tag_name")
+                            .and_then(|t| t.as_str())
+                            .map(str::to_string)
+                    })
                     .collect::<Vec<_>>()
             }
             PluginSource::Git { url, .. } => git_ls_remote_tags(url).await?,
@@ -1288,7 +1312,10 @@ impl PluginInstaller {
             })
             .collect();
         if !refs.is_empty() && !force {
-            let names: Vec<String> = refs.iter().map(|h| format!("{} ({})", h.name, h.point)).collect();
+            let names: Vec<String> = refs
+                .iter()
+                .map(|h| format!("{} ({})", h.name, h.point))
+                .collect();
             self.audit(
                 actor,
                 "plugin.remove",
@@ -1399,7 +1426,11 @@ impl PluginInstaller {
         out
     }
 
-    async fn restore_one(&self, pin: &PluginPinDoc, actor: &AuditActor) -> Result<(String, String)> {
+    async fn restore_one(
+        &self,
+        pin: &PluginPinDoc,
+        actor: &AuditActor,
+    ) -> Result<(String, String)> {
         if let Some((rec, cur)) = self.installed_pin(&pin.id)? {
             if cur.digest == pin.digest {
                 if rec.enabled != pin.enabled {
@@ -1539,7 +1570,10 @@ fn locate_plugin_root(pkg: &Path, subdir: Option<&str>) -> Result<PathBuf> {
 }
 
 fn single_subdir(dir: &Path) -> Option<PathBuf> {
-    let entries: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).collect();
+    let entries: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .collect();
     match entries.as_slice() {
         [one] if one.path().is_dir() => Some(one.path()),
         _ => None,
@@ -1585,7 +1619,9 @@ pub fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<()> {
             entry.map_err(|e| IceAgeError::Plugin(format!("invalid plugin archive: {e}")))?;
         count += 1;
         if count > MAX_ARCHIVE_ENTRIES {
-            return Err(IceAgeError::Security("plugin archive has too many entries".into()));
+            return Err(IceAgeError::Security(
+                "plugin archive has too many entries".into(),
+            ));
         }
         let path = entry
             .path()
@@ -1593,7 +1629,10 @@ pub fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<()> {
             .to_string_lossy()
             .replace('\\', "/");
         let et = entry.header().entry_type();
-        if path.starts_with("pax_global_header") || et.is_pax_global_extensions() || et.is_pax_local_extensions() {
+        if path.starts_with("pax_global_header")
+            || et.is_pax_global_extensions()
+            || et.is_pax_local_extensions()
+        {
             continue;
         }
         let rel = path.trim_start_matches("./").trim_end_matches('/');
@@ -1756,7 +1795,9 @@ fn copy_filtered(root: &Path, from: &Path, to: &Path, ignores: &[String]) -> Res
         }
         let ft = entry.file_type()?;
         if ft.is_symlink() {
-            return Err(IceAgeError::Security(format!("symlink in plugin dir: {rel}")));
+            return Err(IceAgeError::Security(format!(
+                "symlink in plugin dir: {rel}"
+            )));
         }
         if ft.is_dir() {
             copy_filtered(root, &entry.path(), &to.join(&name), ignores)?;
@@ -1770,11 +1811,17 @@ fn copy_filtered(root: &Path, from: &Path, to: &Path, ignores: &[String]) -> Res
 /// Build `<id>-<version>.iceage-plugin.tar.gz` (deterministic: sorted, mtime 0, fixed modes),
 /// optionally signed, and add its line to `SHA256SUMS` in `out_dir`. Authors run this in their
 /// own release CI; see templates/*/.github/workflows/release.yml.
-pub fn pack_plugin(dir: &Path, out_dir: &Path, signing_key_hex: Option<&str>) -> Result<PackResult> {
+pub fn pack_plugin(
+    dir: &Path,
+    out_dir: &Path,
+    signing_key_hex: Option<&str>,
+) -> Result<PackResult> {
     let (manifest, _) = PluginManifest::load_dir(dir)?;
     manifest.validate_v1()?;
     let tmp = tempfile::TempDir::new()?;
-    let stage = tmp.path().join(format!("{}-{}", manifest.id, manifest.version));
+    let stage = tmp
+        .path()
+        .join(format!("{}-{}", manifest.id, manifest.version));
     copy_filtered(dir, dir, &stage, &pack_ignores(dir))?;
     if let Ok(entry) = safe_join_within(&stage, &manifest.entrypoint) {
         if manifest.parsed_kind()? != iceage_core::plugin::PluginKind::Http && !entry.is_file() {
@@ -1799,7 +1846,12 @@ pub fn pack_plugin(dir: &Path, out_dir: &Path, signing_key_hex: Option<&str>) ->
         let sig = sk.sign(&d);
         std::fs::write(stage.join(SIGNATURE_FILE), hex::encode(sig.to_bytes()))?;
         signed = true;
-    } else if manifest.publisher.as_ref().and_then(|p| p.key.as_ref()).is_some() {
+    } else if manifest
+        .publisher
+        .as_ref()
+        .and_then(|p| p.key.as_ref())
+        .is_some()
+    {
         return Err(IceAgeError::Plugin(
             "the manifest declares publisher.key, so the package must be signed (--signing-key-file)".into(),
         ));
@@ -1822,7 +1874,11 @@ pub fn pack_plugin(dir: &Path, out_dir: &Path, signing_key_hex: Option<&str>) ->
             let data = std::fs::read(stage.join(&rel))?;
             let mut header = tar::Header::new_ustar();
             header.set_size(data.len() as u64);
-            header.set_mode(if rel.ends_with(".sh") || rel.ends_with(".py") { 0o755 } else { 0o644 });
+            header.set_mode(if rel.ends_with(".sh") || rel.ends_with(".py") {
+                0o755
+            } else {
+                0o644
+            });
             header.set_mtime(0);
             header.set_uid(0);
             header.set_gid(0);
@@ -1904,9 +1960,14 @@ mod tests {
                 subdir: None
             }
         );
-        assert!(parse_source("github:acme/iceage-soda").is_err(), "tag required");
+        assert!(
+            parse_source("github:acme/iceage-soda").is_err(),
+            "tag required"
+        );
         assert_eq!(
-            parse_source("github:javaids33/iceage@v0.2.0#examples/plugins/x").unwrap().subdir(),
+            parse_source("github:javaids33/iceage@v0.2.0#examples/plugins/x")
+                .unwrap()
+                .subdir(),
             Some("examples/plugins/x")
         );
         match parse_source("git+file:///C:/repos/p.git@v0.1.0").unwrap() {
@@ -1931,7 +1992,10 @@ mod tests {
         ));
         assert!(parse_source("github:a/b@v1#../../etc").is_err());
         let gh = parse_source("github:a/b@v1.0.0#p").unwrap();
-        assert_eq!(gh.with_tag("v1.1.0").unwrap().display(), "github:a/b@v1.1.0#p");
+        assert_eq!(
+            gh.with_tag("v1.1.0").unwrap().display(),
+            "github:a/b@v1.1.0#p"
+        );
     }
 
     #[test]
@@ -1947,12 +2011,16 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(newer_tags(&tags, "v0.2.0"), vec!["v0.10.0"]);
-        assert_eq!(newer_tags(&tags, "v0.1.0"), vec!["v0.2.0", "v0.10.0", "v0.2.0-rc1"]);
+        assert_eq!(
+            newer_tags(&tags, "v0.1.0"),
+            vec!["v0.2.0", "v0.10.0", "v0.2.0-rc1"]
+        );
     }
 
     #[test]
     fn registry_index_is_valid() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry/index.json");
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry/index.json");
         let idx: RegistryIndex =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(idx.version, 1);
@@ -1973,6 +2041,10 @@ mod tests {
             capabilities: vec![],
         };
         assert_eq!(e.source_at("v1.0.0"), "github:o/r@v1.0.0#plugins/x");
-        validate_index(&RegistryIndex { version: 1, plugins: vec![e] }).unwrap();
+        validate_index(&RegistryIndex {
+            version: 1,
+            plugins: vec![e],
+        })
+        .unwrap();
     }
 }
