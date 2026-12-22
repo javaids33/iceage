@@ -1785,7 +1785,6 @@ mod router_tests {
     /// call. The DTO masks `secret`, and integrations mask URL credentials, but a webhook URL's
     /// userinfo password is shown in clear.
     #[tokio::test]
-    #[ignore = "bug: GET /api/webhooks shows URL credentials to viewers"]
     async fn bug_webhook_url_credentials_visible_to_viewer() {
         let srv = enforced_server().await;
         let admin = token_for(&srv.state, "ada", Role::Admin);
@@ -1833,6 +1832,71 @@ mod router_tests {
             Ok(r) => assert_eq!(r.status(), S::BAD_REQUEST),
             Err(e) => panic!("handler panicked and dropped the connection: {e}"),
         }
+    }
+
+    #[tokio::test]
+    async fn fixes_webhook_query_secrets_masked() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        let url = "https://hooks.example.invalid/services/T1/B2?token=qs-tok&API_KEY=qs-key&x=1";
+        let (s, created) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({"name": "ops", "url": url}),
+            )
+            .await;
+        assert_eq!(s, S::OK);
+        let (_, list) = srv
+            .send("GET", "/api/webhooks", &viewer, serde_json::Value::Null)
+            .await;
+        for text in [created.to_string(), list.to_string()] {
+            assert!(
+                !text.contains("qs-tok") && !text.contains("qs-key"),
+                "{text}"
+            );
+            assert!(
+                text.contains("hooks.example.invalid/services/T1/B2"),
+                "{text}"
+            );
+            assert!(text.contains("x=1"), "{text}");
+        }
+        // Delivery still uses the real stored URL.
+        let stored = srv.state.db.list_webhooks().unwrap();
+        assert_eq!(stored[0].url, url);
+    }
+
+    #[tokio::test]
+    async fn fixes_webhook_update_keeps_url_when_mask_submitted() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let url = "https://svc:hunter2@hooks.example.invalid/n?token=abc";
+        let (_, created) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({"name": "ops", "url": url, "secret": "hmac-secret"}),
+            )
+            .await;
+        let id = created["id"].as_str().unwrap().to_string();
+        let masked = created["url"].as_str().unwrap().to_string();
+        assert_ne!(masked, url);
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({"id": id, "name": "renamed", "url": masked, "secret": "***"}),
+            )
+            .await;
+        assert_eq!(s, S::OK);
+        let stored = &srv.state.db.list_webhooks().unwrap()[0];
+        assert_eq!(stored.name, "renamed");
+        assert_eq!(stored.url, url, "mask must not overwrite the stored URL");
+        assert_eq!(stored.secret.as_deref(), Some("hmac-secret"));
     }
 
     /// Route × role matrix: every role below a policy's floor is refused by the guard (403,

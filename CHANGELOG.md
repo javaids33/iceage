@@ -8,6 +8,7 @@
 
 ### Security
 
+- `/api/webhooks` responses now mask the password in a webhook URL's userinfo and the values of secret-looking query parameters (`token`, `key`, `sig`, `signature`, `secret`, `password`, `apikey`, `access_token`). The stored URL is unchanged, and submitting the masked URL back on edit keeps the stored one.
 - In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
 
 ## 0.1.2 - 2026-12-21

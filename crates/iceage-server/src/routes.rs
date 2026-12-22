@@ -4619,7 +4619,7 @@ impl From<iceage_storage::db::WebhookRecord> for WebhookDto {
         Self {
             id: w.id,
             name: w.name,
-            url: w.url,
+            url: iceage_core::security::mask_url_secrets(&w.url),
             secret: w
                 .secret
                 .filter(|s| !s.is_empty())
@@ -4648,6 +4648,23 @@ async fn create_webhook(
     State(state): State<AppState>,
     Json(req): Json<UpsertWebhookRequest>,
 ) -> ApiResult<Json<WebhookDto>> {
+    let mut req = req;
+    // An edit form that echoes back the masked URL/secret must not overwrite the stored values.
+    if let Some(existing) = req.id.as_deref().and_then(|id| {
+        state
+            .alerts
+            .list_webhooks()
+            .ok()?
+            .into_iter()
+            .find(|w| w.id == id)
+    }) {
+        if req.url.trim() == iceage_core::security::mask_url_secrets(&existing.url) {
+            req.url = existing.url.clone();
+        }
+        if req.secret.as_deref() == Some("***") {
+            req.secret = existing.secret.clone();
+        }
+    }
     let wh = state.alerts.upsert_webhook(req)?;
     Ok(Json(WebhookDto::from(wh)))
 }

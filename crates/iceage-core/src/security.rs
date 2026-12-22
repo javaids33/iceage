@@ -142,6 +142,42 @@ pub fn redact_secrets(text: &str) -> String {
     s.into_owned()
 }
 
+/// Mask the secrets in a webhook-style URL for API responses: the userinfo password and the
+/// values of query parameters whose key looks like a secret (`token`, `key`, `sig`, `signature`,
+/// `secret`, `password`, `apikey`/`api_key`, `access_token`; case-insensitive). The scheme, host,
+/// path and other parameters stay visible. The stored URL is never changed by this.
+pub fn mask_url_secrets(url: &str) -> String {
+    let masked = URI_CRED_RE.replace_all(url, "${1}***${3}").into_owned();
+    let (before_frag, frag) = match masked.find('#') {
+        Some(i) => (&masked[..i], &masked[i..]),
+        None => (masked.as_str(), ""),
+    };
+    let Some((base, query)) = before_frag.split_once('?') else {
+        return masked;
+    };
+    let query = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if is_secret_query_key(k) => format!("{k}=***"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{base}?{query}{frag}")
+}
+
+fn is_secret_query_key(key: &str) -> bool {
+    let norm: String = key
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .collect();
+    matches!(
+        norm.as_str(),
+        "token" | "key" | "sig" | "signature" | "secret" | "password" | "apikey" | "accesstoken"
+    )
+}
+
 fn is_sensitive_key_name(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     if matches!(
@@ -507,6 +543,25 @@ mod tests {
         assert!(!scrubbed.contains("xyz123"));
         assert!(scrubbed.contains("postgres://alice:***@db:5432/app"));
         assert!(scrubbed.contains("Bearer ***"));
+    }
+
+    #[test]
+    fn mask_url_secrets_masks_userinfo_and_secret_query_values() {
+        let m = mask_url_secrets(
+            "https://svc:hunter2@hooks.example.com/services/T1/B2?Token=abc&x=1&API_KEY=k&sig=s&ok=yes#f",
+        );
+        assert_eq!(
+            m,
+            "https://svc:***@hooks.example.com/services/T1/B2?Token=***&x=1&API_KEY=***&sig=***&ok=yes#f"
+        );
+        assert_eq!(
+            mask_url_secrets("http://127.0.0.1:9009/webhook"),
+            "http://127.0.0.1:9009/webhook"
+        );
+        assert_eq!(
+            mask_url_secrets("https://h/p?key=1&flag"),
+            "https://h/p?key=***&flag"
+        );
     }
 
     #[test]
