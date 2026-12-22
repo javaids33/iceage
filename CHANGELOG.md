@@ -6,6 +6,7 @@
 
 - The JSONL output protocol no longer wraps out-of-range int32 values or turns bad boolean, date and timestamp values into 0, false or 1970-01-01. Such values now fail the run with an error naming the column, row and value.
 - Exec bundle output is now read as the child runs. A bundle that writes more than 64 MiB to stdout is killed at once and fails with an output-limit error, instead of being buffered in host memory until the timeout. Stderr is capped at 1 MiB and the rest is discarded without failing the run.
+- A container run that is cancelled (client disconnect, aborted task, server shutdown) now removes its container instead of leaving it running. Containers carry `iceage.managed` and `iceage.deadline` labels, and the server removes labelled containers past their deadline at start-up and, at most once a minute, before a container run.
 
 ## 0.1.2 - 2026-12-21
 

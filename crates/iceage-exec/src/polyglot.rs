@@ -287,6 +287,18 @@ async fn run_in_container(
         crate::child_procs::EXEC_DIR_PREFIX,
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
+    // Orphans left by a crash are removed by the label sweep once past this deadline.
+    let deadline_label = format!(
+        "iceage.deadline={}",
+        unix_now().saturating_add(
+            config
+                .timeout_secs
+                .saturating_add(ORPHAN_DEADLINE_MARGIN_SECS)
+        )
+    );
+    sweep_orphan_containers_if_due(&config.docker_command).await;
+    // Removes the container if this future is dropped before the run finishes.
+    let mut guard = ContainerGuard::new(&config.docker_command, &container_name);
     let mut cmd = Command::new(&config.docker_command);
     cmd.args([
         "run",
@@ -295,6 +307,10 @@ async fn run_in_container(
         &container_name,
         "--label",
         "iceage.exec=1",
+        "--label",
+        "iceage.managed=1",
+        "--label",
+        &deadline_label,
         "--network=none",
         "--read-only",
         "--cap-drop=ALL",
@@ -321,15 +337,155 @@ async fn run_in_container(
     let res = run_child_with_timeout(cmd, config.timeout_secs, runtime).await;
     if let Err(IceAgeError::TransformFailed(msg)) = &res {
         if msg.contains("timed out") || msg.contains("output limit") {
-            let _ = Command::new(&config.docker_command)
-                .args(["rm", "-f", &container_name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+            guard.remove_now().await;
         }
     }
+    // `--rm` removed the container on a normal exit; nothing is left to clean up.
+    guard.disarm();
     res
+}
+
+/// Seconds added to the run timeout before the sweep may treat a container as orphaned.
+const ORPHAN_DEADLINE_MARGIN_SECS: u64 = 120;
+/// The sweep runs at most this often when triggered by container runs.
+const SWEEP_MIN_INTERVAL_SECS: u64 = 60;
+static LAST_SWEEP_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Owns a container name and force-removes the container on drop unless disarmed, so a cancelled
+/// run (client disconnect, aborted task, shutdown) does not leave it running.
+struct ContainerGuard {
+    docker_command: String,
+    name: String,
+    armed: bool,
+}
+
+impl ContainerGuard {
+    fn new(docker_command: &str, name: &str) -> Self {
+        Self {
+            docker_command: docker_command.to_string(),
+            name: name.to_string(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Removes the container now (timeout and output-limit paths) and disarms the guard.
+    async fn remove_now(&mut self) {
+        self.armed = false;
+        let _ = Command::new(&self.docker_command)
+            .args(["rm", "-f", &self.name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Never block the async runtime: a plain thread runs and reaps the removal.
+        let docker = self.docker_command.clone();
+        let name = self.name.clone();
+        let _ = std::thread::Builder::new()
+            .name("iceage-container-rm".into())
+            .spawn(move || {
+                let _ = std::process::Command::new(docker)
+                    .args(["rm", "-f", &name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+    }
+}
+
+/// Parses `docker ps -a --format '{{.ID}} {{.Labels}}'` output and returns the ids of containers
+/// whose `iceage.deadline` label is before `now`. Lines without a parseable deadline are kept.
+fn expired_container_ids(ps_output: &str, now: u64) -> Vec<String> {
+    ps_output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            let id = parts.next().filter(|i| !i.is_empty())?;
+            let labels = parts.next()?;
+            let deadline = labels
+                .split(',')
+                .find_map(|kv| kv.trim().strip_prefix("iceage.deadline="))?
+                .parse::<u64>()
+                .ok()?;
+            (deadline < now).then(|| id.to_string())
+        })
+        .collect()
+}
+
+/// Force-removes IceAge containers (label `iceage.managed=1`) that are past their deadline.
+/// Returns how many were removed. Failures, including a missing Docker, are logged and ignored.
+pub async fn sweep_orphan_containers(docker_command: &str) -> usize {
+    LAST_SWEEP_SECS.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
+    let listed = Command::new(docker_command)
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "label=iceage.managed=1",
+            "--format",
+            "{{.ID}} {{.Labels}}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+    let out = match listed {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            tracing::debug!(status = ?o.status, "orphan container sweep: docker ps failed");
+            return 0;
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "orphan container sweep skipped");
+            return 0;
+        }
+    };
+    let ids = expired_container_ids(&String::from_utf8_lossy(&out.stdout), unix_now());
+    let mut removed = 0;
+    for id in ids {
+        let ok = Command::new(docker_command)
+            .args(["rm", "-f", &id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            removed += 1;
+        } else {
+            tracing::warn!(container = %id, "orphan container sweep: removal failed");
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "removed orphaned exec containers");
+    }
+    removed
+}
+
+async fn sweep_orphan_containers_if_due(docker_command: &str) {
+    let last = LAST_SWEEP_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    if unix_now().saturating_sub(last) >= SWEEP_MIN_INTERVAL_SECS {
+        sweep_orphan_containers(docker_command).await;
+    }
 }
 
 async fn run_dev_fallback(
@@ -1106,7 +1262,7 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             std::fs::write(
                 &p,
                 format!(
-                    "@echo off\r\nif \"%1\"==\"info\" exit /b 0\r\nif \"%1\"==\"rm\" exit /b 0\r\necho %*>>\"{}\"\r\necho {{\"a\":1}}\r\n",
+                    "@echo off\r\nif \"%1\"==\"info\" exit /b 0\r\nif \"%1\"==\"rm\" exit /b 0\r\nif \"%1\"==\"ps\" exit /b 0\r\necho %*>>\"{}\"\r\necho {{\"a\":1}}\r\n",
                     log.display()
                 ),
             )
@@ -1120,7 +1276,7 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             std::fs::write(
                 &p,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" = info ] && exit 0\n[ \"$1\" = rm ] && exit 0\necho \"$@\" >> '{}'\necho '{{\"a\":1}}'\n",
+                    "#!/bin/sh\n[ \"$1\" = info ] && exit 0\n[ \"$1\" = rm ] && exit 0\n[ \"$1\" = ps ] && exit 0\necho \"$@\" >> '{}'\necho '{{\"a\":1}}'\n",
                     log.display()
                 ),
             )
@@ -1253,11 +1409,78 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
         assert_eq!(kept.len(), MAX_STDERR_BYTES);
     }
 
+    /// Dropping an in-flight container run runs `docker rm -f <name>` for its container.
+    #[tokio::test]
+    async fn fixes_container_guard_removes_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("rm.log");
+        #[cfg(windows)]
+        let prog = {
+            let p = tmp.path().join("rec_docker.cmd");
+            std::fs::write(
+                &p,
+                format!("@echo off\r\necho %*>>\"{}\"\r\n", log.display()),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("rec_docker.sh");
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let docker = prog.to_string_lossy().into_owned();
+        let fut = async {
+            let _guard = ContainerGuard::new(&docker, "iceage-exec-test123");
+            std::future::pending::<()>().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;
+        let mut seen = String::new();
+        for _ in 0..50 {
+            seen = std::fs::read_to_string(&log).unwrap_or_default();
+            if seen.contains("rm") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            seen.replace('"', "").contains("rm -f iceage-exec-test123"),
+            "expected rm -f after drop, got {seen:?}"
+        );
+
+        // A disarmed guard removes nothing.
+        let log2 = std::fs::read_to_string(&log).unwrap();
+        let mut g = ContainerGuard::new(&docker, "iceage-exec-other");
+        g.disarm();
+        drop(g);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), log2);
+    }
+
+    #[test]
+    fn fixes_sweep_parses_and_filters_by_deadline() {
+        let out = "aaa111 iceage.exec=1,iceage.managed=1,iceage.deadline=1000\n\
+                   bbb222 iceage.managed=1,iceage.deadline=5000,iceage.exec=1\n\
+                   ccc333 iceage.managed=1\n\
+                   ddd444 iceage.managed=1,iceage.deadline=notanumber\n\
+                   eee555 iceage.deadline=999\n\
+                   \n";
+        assert_eq!(expired_container_ids(out, 2000), vec!["aaa111", "eee555"]);
+        assert!(expired_container_ids(out, 500).is_empty());
+        assert!(expired_container_ids("", 2000).is_empty());
+    }
+
     /// A run whose future is dropped (client disconnect, cancelled task) kills only the
     /// `docker run` client; the container has no timeout of its own and keeps running.
     /// Needs Docker and the python:3.12-slim image. Cleans up the containers it finds.
     #[tokio::test]
-    #[ignore = "bug: dropping an in-flight container run orphans the container (no in-container timeout, no label sweep)"]
     async fn bug_cancelled_container_run_leaves_container_running() {
         if !docker_available().await {
             return;
