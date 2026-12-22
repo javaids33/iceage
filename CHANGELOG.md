@@ -73,6 +73,17 @@
 - `read_count_24h` on channel consumers is now a rolling 24-hour count, kept in hourly buckets (new table `channel_consumer_read_buckets`, created on open for existing databases). It used to only grow, so it showed lifetime reads. After upgrade, existing consumers show 0 until new reads arrive; `read_count_total` is unchanged.
 - The multi-statement SQL guard now ends a `--` comment at `\r` as Spark does, follows nested `/* */` comments, and honours `\"` in double-quoted strings, so a `;` hidden by a lexer mismatch is refused. `sql_assert` gates run through the same guard and are refused when they contain an unquoted `;`.
 - With `--api-url` set, `diff`, `run`, `pr ab`, `pr open --bundle`, `guardrails check` and `hooks test` now exit non-zero with an error. They used to run silently against the local state database and key, bypassing the server's access control.
+### Security
+
+- **GitOps import resolves secret placeholders only in secret fields.** `${ICEAGE_SECRET_*}` was
+  substituted from the server environment in any field, so an admin-submitted bundle could copy an
+  environment secret into a route endpoint or webhook URL. Placeholders are now honoured only in
+  `credentials_json`, `auth_config_json`, webhook `secret` and secret-named keys of `config_json`.
+  Placeholders inside `config_json` strings are accepted only where export would have put one (URI
+  password, Bearer token, whole-value PAT or `whsec_`). Anywhere else the plan and the import fail
+  with the field path before anything is written.
+- **GitOps export no longer blanks raw PAT, `whsec_` and PEM values in non-secret keys.** The
+  placeholder was expanded as a regex replacement template and came out empty.
 
 ## 0.1.2 - 2026-12-21
 
