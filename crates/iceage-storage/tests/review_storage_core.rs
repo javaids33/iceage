@@ -385,7 +385,6 @@ async fn bug_router_writes_local_files_without_a_configured_route() {
 /// anything else is displayed as verified code. (The scheduler passes `Some(&fqn)` to
 /// `verify_bundle`; the DAG does not.)
 #[tokio::test]
-#[ignore = "bug: DAG shows SignedVerified for a bundle that does not target the table"]
 async fn bug_dag_verifies_a_bundle_signed_for_another_table() {
     let (router, _) = memory_router();
     let mut kr = Keyring::default();
@@ -417,11 +416,49 @@ async fn bug_dag_verifies_a_bundle_signed_for_another_table() {
     let dag = reconstruct_table_dag(&router, "ns.t", &meta, &kr)
         .await
         .unwrap();
-    assert_ne!(
+    assert_eq!(
         dag.nodes[0].code_status,
-        CodeStatus::SignedVerified,
+        CodeStatus::TargetMismatch,
         "a bundle that writes other.table is shown as the verified code of ns.t"
     );
+    assert!(dag.nodes[0].entrypoint_preview.is_none());
+}
+
+/// A bundle signed by a registered key that does target the table is still `SignedVerified`.
+#[tokio::test]
+async fn fixes_dag_signed_bundle_for_this_table_still_verified() {
+    let (router, _) = memory_router();
+    let mut kr = Keyring::default();
+    let (_id, private) = kr.generate_key("ci", "eng").unwrap();
+    let sk = signing_key_from_hex(&private).unwrap();
+    let bundle = Bundle::new(BTreeMap::from([
+        (
+            "manifest.json".to_string(),
+            br#"{"name":"x","version":"1.0.0","kind":"sql","target":"ns.t","entrypoint":"q.sql"}"#
+                .to_vec(),
+        ),
+        ("q.sql".to_string(), b"SELECT 1".to_vec()),
+    ]))
+    .unwrap();
+    let props = sign_bundle(&bundle, &sk).unwrap();
+    let blob = Blob::new_table_code(10, 1, bundle.pack().unwrap(), props);
+    let (bytes, footer) = puffin::write(std::slice::from_ref(&blob), "iceage 0.1").unwrap();
+    let path = "s3://warehouse/ns/t/metadata/10.stats";
+    router.put_bytes(path, bytes.clone()).await.unwrap();
+
+    let mut meta: TableMetadata = serde_json::from_value(table(json!([]), json!({}))).unwrap();
+    meta.statistics = vec![build_statistics_file_metadata(
+        10,
+        path,
+        bytes.len(),
+        footer,
+        &[blob],
+    )];
+    let dag = reconstruct_table_dag(&router, "ns.t", &meta, &kr)
+        .await
+        .unwrap();
+    assert_eq!(dag.nodes[0].code_status, CodeStatus::SignedVerified);
+    assert!(dag.nodes[0].entrypoint_preview.is_some());
 }
 
 /// `sync_current_schema_to_main` (run after a Spark Connect rollback) sets the current schema with

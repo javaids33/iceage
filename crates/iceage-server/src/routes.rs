@@ -305,6 +305,7 @@ where
 fn map_code_status(s: &DagCodeStatus) -> &'static str {
     match s {
         DagCodeStatus::SignedVerified | DagCodeStatus::HistoricalVerified => "SIGNED_VERIFIED",
+        DagCodeStatus::TargetMismatch => "TARGET_MISMATCH",
         DagCodeStatus::UnregisteredSigner => "UNREGISTERED_SIGNER",
         DagCodeStatus::RevokedSigner | DagCodeStatus::TamperedOrInvalid => "REVOKED_SIGNER",
         DagCodeStatus::CompactionInherited => "COMPACTION_INHERITED",
@@ -695,8 +696,10 @@ async fn get_catalog_tree(
                     has_code = true;
                     code_kind = blob.properties.get("kind").cloned();
                     code_version = blob.properties.get("version").cloned();
+                    let mut targets_table = false;
                     if let Ok(bundle) = Bundle::unpack(&blob.payload) {
                         if let Ok(m) = bundle.manifest() {
+                            targets_table = iceage_core::keyring::manifest_targets_table(&m, &fqn);
                             code_kind = Some(m.kind);
                             code_version = Some(m.version);
                         }
@@ -708,7 +711,11 @@ async fn get_catalog_tree(
                         Ok(signer) => match keyring.get_by_pubkey(&signer) {
                             Some(k) => match k.status {
                                 KeyStatus::Active | KeyStatus::HistoricalVerifyOnly => {
-                                    "SIGNED_VERIFIED"
+                                    if targets_table {
+                                        "SIGNED_VERIFIED"
+                                    } else {
+                                        "TARGET_MISMATCH"
+                                    }
                                 }
                                 KeyStatus::Revoked => "REVOKED_SIGNER",
                             },
@@ -2095,12 +2102,16 @@ async fn build_lineage_graph_for_catalog(
                     if let Ok(bundle) = Bundle::unpack(&code.payload) {
                         manifest = bundle.manifest().ok();
                     }
+                    let targets_table = manifest
+                        .as_ref()
+                        .is_some_and(|m| iceage_core::keyring::manifest_targets_table(m, &fqn));
                     let st = match iceage_core::keyring::verify_signature_raw(
                         &code.payload,
                         &code.properties,
                     ) {
                         Ok(signer) => match keyring.get_by_pubkey(&signer) {
                             Some(k) if k.status == KeyStatus::Revoked => "REVOKED_SIGNER",
+                            Some(_) if !targets_table => "TARGET_MISMATCH",
                             Some(_) => "SIGNED_VERIFIED",
                             None => "UNREGISTERED_SIGNER",
                         },

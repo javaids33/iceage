@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A signed bundle copied from another table is no longer shown as verified code.** The commit
+  DAG, the asset tree and the lineage view marked any validly signed bundle `SIGNED_VERIFIED`, even
+  when its manifest targets a different table. They now report `TARGET_MISMATCH` (a warning in the
+  UI), and the DAG no longer previews the bundle's first output when none targets the table.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

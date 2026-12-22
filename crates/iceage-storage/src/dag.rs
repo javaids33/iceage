@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use iceage_core::bundle::{Bundle, GitProvenance, Manifest};
-use iceage_core::keyring::{verify_signature_raw, KeyStatus, Keyring};
+use iceage_core::keyring::{manifest_targets_table, verify_signature_raw, KeyStatus, Keyring};
 use iceage_core::puffin::RUSTLAKE_TABLE_CODE_V1;
 use iceage_core::Result;
 
@@ -14,6 +14,8 @@ use crate::routes::StorageRouter;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CodeStatus {
     SignedVerified,
+    /// The signature is valid, but the bundle's manifest does not target this table.
+    TargetMismatch,
     HistoricalVerified,
     UnregisteredSigner,
     RevokedSigner,
@@ -147,7 +149,7 @@ pub async fn reconstruct_table_dag(
             Err(_) => Vec::new(),
         };
 
-        let code_status;
+        let mut code_status;
         let mut signer: Option<String> = None;
         let mut code_sha256 = snap.summary.additional_properties.get(SUMMARY_SHA).cloned();
         let mut code_version = snap
@@ -188,15 +190,13 @@ pub async fn reconstruct_table_dag(
                 }
             }
 
+            let mut targets_table = false;
             if let Ok(bundle) = Bundle::unpack(&code_blob.payload) {
                 if let Ok(m) = bundle.manifest() {
                     git_provenance = m.git.clone();
+                    targets_table = manifest_targets_table(&m, fqn);
                     if let Ok(outs) = m.resolved_outputs() {
-                        let chosen = outs
-                            .iter()
-                            .find(|o| o.target == fqn)
-                            .or_else(|| outs.first());
-                        if let Some(out_spec) = chosen {
+                        if let Some(out_spec) = outs.iter().find(|o| o.target == fqn) {
                             if let Some(ep_bytes) = bundle.files.get(&out_spec.entrypoint) {
                                 entrypoint_preview = Some(preview_entrypoint(&m.kind, ep_bytes));
                             }
@@ -204,6 +204,14 @@ pub async fn reconstruct_table_dag(
                     }
                     manifest = Some(m);
                 }
+            }
+            // A valid signature only proves who signed the bundle, not which table it is for.
+            if matches!(
+                code_status,
+                CodeStatus::SignedVerified | CodeStatus::HistoricalVerified
+            ) && !targets_table
+            {
+                code_status = CodeStatus::TargetMismatch;
             }
         } else if snap.summary.additional_properties.contains_key(SUMMARY_SHA) {
             code_status = CodeStatus::StrippedStats;
