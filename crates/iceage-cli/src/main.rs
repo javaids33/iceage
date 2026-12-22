@@ -2763,6 +2763,7 @@ async fn cmd_health(state: &AppState, cli: &Cli, args: &HealthArgs) -> Result<()
             keyring: &keyring,
             alerts: &state.alerts,
             now: None,
+            namespaces: None,
         };
         evaluate_catalog_health(&ctx).await?
     } else {

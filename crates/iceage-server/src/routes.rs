@@ -4164,6 +4164,7 @@ async fn evaluate_asset_health(
             keyring: &keyring,
             alerts: &state.alerts,
             now: None,
+            namespaces: None,
         };
         let summary = evaluate_catalog_health(&ctx).await?;
         evaluated_catalogs += 1;

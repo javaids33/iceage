@@ -1519,6 +1519,13 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     pr.merged_at = Some(now_str);
     ctx.db.upsert_pull_request(&pr)?;
 
+    // A target whose scheduled build was failing is rebuilt on the next scheduler tick
+    // (reason `forced_after_fix_merge`, no backoff), so the fix is proven and its alert resolved.
+    let rerun = crate::scheduler::mark_rerun_after_fix_merge(ctx, &targets);
+    if !rerun.is_empty() {
+        tracing::info!(pr = pr.number, targets = ?rerun, "marked for rebuild after fix merge");
+    }
+
     // Experimental: LTS channels with auto_backport follow main (ICEAGE_AUTO_BACKPORT=1 only).
     if crate::channels::auto_backport_enabled() {
         for r in crate::channels::ChannelEngine::new(ctx.db.clone())
@@ -4213,6 +4220,52 @@ mod tests {
             .is_empty());
         let merged = merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap();
         assert_eq!(merged.status, PR_MERGED);
+    }
+
+    /// Merging a fix for a target whose scheduled build is failing marks it for an immediate
+    /// rebuild; merging into a healthy table marks nothing.
+    #[tokio::test]
+    async fn merge_marks_a_failing_target_for_rerun_after_fix() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let targets = vec![REVIEW_T.to_string()];
+        let opened = fx.open().await;
+        crate::scheduler::record_build_failure(
+            &ctx,
+            &crate::job_state::build_job(ctx.catalog_id, REVIEW_T),
+            &targets,
+            "schedule_due",
+            "boom",
+        );
+        assert!(!crate::scheduler::fix_merge_marked(&ctx, &targets));
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert!(crate::scheduler::fix_merge_marked(&ctx, &targets));
+    }
+
+    #[tokio::test]
+    async fn merge_into_a_healthy_target_marks_no_rerun() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let opened = fx.open().await;
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert!(!crate::scheduler::fix_merge_marked(
+            &ctx,
+            &[REVIEW_T.to_string()]
+        ));
     }
 
     /// The branch-age guardrail says "rebase/recheck required", and `update_pr_branch` rebuilds

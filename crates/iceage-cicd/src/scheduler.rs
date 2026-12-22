@@ -73,6 +73,11 @@ pub const RUN_SKIPPED_MAIN_MOVED: &str = "SKIPPED_MAIN_MOVED";
 /// Some targets of a multi-table bundle were fast-forwarded and others refused because their
 /// `main` moved; the run's error lists each target's outcome.
 pub const RUN_PARTIAL_MAIN_MOVED: &str = "PARTIAL_MAIN_MOVED";
+/// The build succeeded but changed a target's column names or types, and the target's guardrail
+/// `schema_change_policy` is not `allow`: nothing was fast-forwarded, the table was put on hold.
+pub const RUN_SCHEMA_CHANGE_BLOCKED: &str = "SCHEMA_CHANGE_BLOCKED";
+/// Reason of a run forced because a PR that fixed a failing table was merged.
+pub const REASON_FORCED_AFTER_FIX: &str = "forced_after_fix_merge";
 /// Consecutive main-moved discards after which the bundle backs off like a failing build.
 pub const MAIN_MOVED_BACKOFF_AFTER: u32 = 3;
 
@@ -80,6 +85,72 @@ pub const MAIN_MOVED_BACKOFF_AFTER: u32 = 3;
 /// (`main_snapshot`, `checked_at_ms`, `pins`). Health reads it to judge freshness.
 pub fn sched_key(catalog_id: &str, fqn: &str) -> String {
     format!("sched:{catalog_id}:{fqn}")
+}
+
+fn fix_merge_key(catalog_id: &str, fqn: &str) -> String {
+    format!("fixmerge:{catalog_id}:{fqn}")
+}
+
+/// After a PR merge: every target whose scheduled build is failing (an open failure streak) is
+/// marked so the next tick builds it at once, ignoring backoff, with reason
+/// `forced_after_fix_merge`. Returns the marked targets.
+pub fn mark_rerun_after_fix_merge(ctx: &CicdContext<'_>, targets: &[String]) -> Vec<String> {
+    let mut marked = Vec::new();
+    for t in targets {
+        let failing = job_state::load_streak(&ctx.db, &job_state::build_job(ctx.catalog_id, t));
+        if failing.is_some()
+            && ctx
+                .db
+                .put_kv(
+                    &fix_merge_key(ctx.catalog_id, t),
+                    &serde_json::json!({ "marked_at": Utc::now().to_rfc3339() }),
+                )
+                .is_ok()
+        {
+            marked.push(t.clone());
+        }
+    }
+    marked
+}
+
+pub fn fix_merge_marked(ctx: &CicdContext<'_>, targets: &[String]) -> bool {
+    targets.iter().any(|t| {
+        matches!(
+            ctx.db.get_kv(&fix_merge_key(ctx.catalog_id, t)),
+            Ok(Some(_))
+        )
+    })
+}
+
+/// A target and its `(added, removed, retyped)` columns.
+type TargetColumnChanges = (String, Vec<String>, Vec<String>, Vec<String>);
+
+/// `(added, removed, retyped)` column descriptions between two `(name, type)` lists.
+fn column_changes(
+    base: &[(String, String)],
+    head: &[(String, String)],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let b: BTreeMap<&str, &str> = base.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let h: BTreeMap<&str, &str> = head.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let added = h
+        .iter()
+        .filter(|(n, _)| !b.contains_key(*n))
+        .map(|(n, t)| format!("{n} {t}"))
+        .collect();
+    let removed = b
+        .iter()
+        .filter(|(n, _)| !h.contains_key(*n))
+        .map(|(n, t)| format!("{n} {t}"))
+        .collect();
+    let retyped = b
+        .iter()
+        .filter_map(|(n, bt)| {
+            h.get(n)
+                .filter(|ht| *ht != bt)
+                .map(|ht| format!("{n} {bt} -> {ht}"))
+        })
+        .collect();
+    (added, removed, retyped)
 }
 
 /// Last scheduled run that found nothing to commit for this table, if `main` has not moved since.
@@ -99,7 +170,7 @@ fn last_unchanged_run(
 
 pub async fn tick_schedules(
     ctx: &CicdContext<'_>,
-    namespace_filter: Option<&str>,
+    namespace_filter: Option<&[String]>,
     force: bool,
     now: Option<DateTime<Utc>>,
 ) -> Result<SchedulerTickReport> {
@@ -110,7 +181,7 @@ pub async fn tick_schedules(
     };
 
     let namespaces: Vec<String> = if let Some(ns) = namespace_filter {
-        vec![ns.to_string()]
+        ns.to_vec()
     } else {
         ctx.rest
             .list_namespaces()
@@ -196,8 +267,11 @@ pub async fn tick_schedules(
             let unchanged_run = last_unchanged_run(ctx, &fqn, main_snap);
 
             // Check if inputs advanced or cron schedule is due
+            let after_fix = !force && fix_merge_marked(ctx, &targets);
             let reason = if force {
                 Some("forced".to_string())
+            } else if after_fix {
+                Some(REASON_FORCED_AFTER_FIX.to_string())
             } else {
                 let mut why = None;
                 // A bundle that lists its own target as an input would see that input move after
@@ -261,7 +335,7 @@ pub async fn tick_schedules(
             if let Some(r) = reason {
                 // After failures, wait out the backoff (a forced run does not).
                 let primary = targets.first().cloned().unwrap_or_else(|| fqn.clone());
-                if !force {
+                if !force && !after_fix {
                     // Build failures back off; so does a bundle whose result was discarded
                     // three times in a row because main kept moving.
                     if let Some(streak) = job_state::in_backoff(
@@ -326,6 +400,9 @@ pub async fn tick_schedules(
             report.skipped_busy.push(targets.join(","));
             continue;
         };
+        for t in &targets {
+            let _ = ctx.db.delete_kv(&fix_merge_key(ctx.catalog_id, t));
+        }
         let started_at = Utc::now().to_rfc3339();
         let record_run = |status: &str, error: Option<String>, snaps: &BTreeMap<String, i64>| {
             record_scheduled_run(
@@ -498,6 +575,96 @@ pub async fn tick_schedules(
             }
             record_build_success(ctx, &build_job, &moved_job, &targets);
             record_run(RUN_UNCHANGED, None, &base_snapshots);
+            continue;
+        }
+
+        // A scheduled rebuild must not publish a schema change nobody reviewed: unless the
+        // target's guardrail allows schema changes, discard the build and hold the table.
+        let mut schema_changes: Vec<TargetColumnChanges> = Vec::new();
+        for t in &targets {
+            let (Some(&base), Some(&head)) = (base_snapshots.get(t), head_snapshots.get(t)) else {
+                continue;
+            };
+            let Ok(l) = ctx.rest.load_table_fqn(t).await else {
+                continue;
+            };
+            let shape = |id: i64| {
+                l.metadata.snapshot_schema(id).map(|sc| {
+                    sc.fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.field_type.to_string()))
+                        .collect::<Vec<_>>()
+                })
+            };
+            let (Some(b), Some(h)) = (shape(base), shape(head)) else {
+                continue;
+            };
+            if b == h {
+                continue;
+            }
+            let allowed =
+                crate::guardrails::resolve_guardrail_for_target(&ctx.db, ctx.catalog_id, Some(t))
+                    .map(|g| g.schema_change_policy == "allow")
+                    .unwrap_or(false);
+            if !allowed {
+                let (a, r, c) = column_changes(&b, &h);
+                schema_changes.push((t.clone(), a, r, c));
+            }
+        }
+        if !schema_changes.is_empty() {
+            let mut held = Vec::new();
+            for t in &targets {
+                let _ = bridge.drop_branch(t, &branch).await;
+            }
+            for (t, ..) in &schema_changes {
+                let mut props = BTreeMap::new();
+                props.insert(
+                    iceage_storage::iceberg::HOLD_PROPERTY.to_string(),
+                    "true".to_string(),
+                );
+                match ctx.rest.set_properties(t, props).await {
+                    Ok(_) => held.push(t.clone()),
+                    Err(e) => report.errors.push(format!("{t}: hold failed: {e}")),
+                }
+            }
+            let desc: Vec<String> = schema_changes
+                .iter()
+                .map(|(t, a, r, c)| {
+                    format!(
+                        "{t}: added [{}]; removed [{}]; retyped [{}]",
+                        a.join(", "),
+                        r.join(", "),
+                        c.join(", ")
+                    )
+                })
+                .collect();
+            let msg = format!(
+                "Scheduled rebuild would change the schema, so it was not published and the table was put on hold. {} A reviewed PR is needed to publish this schema change.",
+                desc.join(" | ")
+            );
+            tracing::warn!(catalog = %ctx.catalog_id, targets = ?targets, "{msg}");
+            if let Err(e) = ctx.alerts.emit(NewAlert {
+                severity: AlertSeverity::Warning,
+                category: AlertCategory::Drift,
+                catalog_id: Some(ctx.catalog_id.to_string()),
+                asset_fqn: Some(primary.clone()),
+                title: format!(
+                    "Scheduled rebuild blocked: schema change on {}",
+                    targets.join(", ")
+                ),
+                message: msg.clone(),
+                details_json: serde_json::json!({
+                    "reason": reason,
+                    "changes": schema_changes.iter().map(|(t, a, r, c)| serde_json::json!({
+                        "target": t, "added": a, "removed": r, "retyped": c
+                    })).collect::<Vec<_>>(),
+                    "held": held,
+                }),
+            }) {
+                tracing::warn!("failed to raise schema-change alert: {e}");
+            }
+            report.errors.push(format!("{}: {msg}", targets.join(",")));
+            record_run(RUN_SCHEMA_CHANGE_BLOCKED, Some(msg), &head_snapshots);
             continue;
         }
 
@@ -949,7 +1116,7 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         )
         .await
         .unwrap();
-        let r1 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r1 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert_eq!(r1.triggered_bundles.len(), 1);
@@ -972,7 +1139,7 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         )
         .await
         .unwrap();
-        let r2 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r2 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert!(r2.triggered_bundles.is_empty());
@@ -1080,7 +1247,7 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         )
         .await
         .unwrap();
-        let r1 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r1 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert!(
@@ -1103,7 +1270,7 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
         );
 
         // Nothing changed since that check, so the next tick does not run it again.
-        let r2 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r2 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert!(r2.triggered_bundles.is_empty());
@@ -1284,7 +1451,7 @@ for r in rows:
         let ctx = f.ctx();
         f.write("raw.src", &[0]).await; // bad input arrives
 
-        let r1 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r1 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert!(r1.triggered_bundles.is_empty());
@@ -1296,7 +1463,7 @@ for r in rows:
         );
 
         // Next tick: still due (input changed), but inside the 1-minute backoff.
-        let r2 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r2 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert_eq!(r2.skipped_backoff.len(), 1, "{r2:?}");
@@ -1304,7 +1471,7 @@ for r in rows:
 
         // After the backoff it runs again, fails again, and does not alert again.
         let later = Utc::now() + chrono::Duration::minutes(2);
-        let r3 = tick_schedules(&ctx, Some("mart"), false, Some(later))
+        let r3 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, Some(later))
             .await
             .unwrap();
         assert!(
@@ -1327,7 +1494,7 @@ for r in rows:
         // Input fixed: the next eligible run succeeds and recovers once.
         f.write("raw.src", &[1, 2]).await;
         let much_later = Utc::now() + chrono::Duration::minutes(10);
-        let r4 = tick_schedules(&ctx, Some("mart"), false, Some(much_later))
+        let r4 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, Some(much_later))
             .await
             .unwrap();
         assert_eq!(r4.triggered_bundles.len(), 1, "{r4:?}");
@@ -1363,8 +1530,9 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         .await;
         f.write("raw.src", &[1, 2]).await;
         let ctx = f.ctx();
+        let mart = ["mart".to_string()];
         let (report, concurrent) =
-            tokio::join!(tick_schedules(&ctx, Some("mart"), false, None), async {
+            tokio::join!(tick_schedules(&ctx, Some(&mart), false, None), async {
                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                 f.write("mart.dst", &[7]).await // e.g. a PR merge lands meanwhile
             });
@@ -1559,13 +1727,13 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         f.write("raw.src", &[1, 2]).await;
         let ctx = f.ctx();
         let guard = table_lock::lock_tables(f.rest.base_url(), &["mart.dst".to_string()]).await;
-        let r1 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r1 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert_eq!(r1.skipped_busy, vec!["mart.dst"]);
         assert!(r1.triggered_bundles.is_empty());
         drop(guard);
-        let r2 = tick_schedules(&ctx, Some("mart"), false, None)
+        let r2 = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
             .await
             .unwrap();
         assert_eq!(r2.triggered_bundles.len(), 1, "{r2:?}");
@@ -1592,7 +1760,7 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         let ctx = f.ctx();
         for i in 0..3 {
             let later = Utc::now() + chrono::Duration::minutes(2 * i);
-            let r = tick_schedules(&ctx, Some("mart"), false, Some(later))
+            let r = tick_schedules(&ctx, Some(&["mart".to_string()]), false, Some(later))
                 .await
                 .unwrap();
             assert!(r.triggered_bundles.is_empty(), "{r:?}");
@@ -1606,5 +1774,242 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         let meta = f.rest.load_table_fqn("mart.dst").await.unwrap().metadata;
         assert_eq!(meta.current_snapshot().unwrap().snapshot_id, dst);
         assert_eq!(f.refs().await, vec!["main"]);
+    }
+
+    /// An instance scoped to some namespaces does not build bundles in the others.
+    #[tokio::test]
+    async fn namespace_scope_limits_which_tables_are_scanned() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let f = fx().await;
+        f.seed(
+            manifest(serde_json::json!({})),
+            FAIL_ON_ZERO,
+            &[1],
+            serde_json::json!({}),
+        )
+        .await;
+        let ctx = f.ctx();
+        let raw_only = ["raw".to_string()];
+        let r = tick_schedules(&ctx, Some(&raw_only), true, None)
+            .await
+            .unwrap();
+        assert!(
+            r.triggered_bundles.is_empty() && r.unchanged.is_empty(),
+            "{r:?}"
+        );
+        assert_eq!(r.scanned_tables, 1, "only raw.src is scanned: {r:?}");
+        let both = ["raw".to_string(), "mart".to_string()];
+        let r = tick_schedules(&ctx, Some(&both), true, None).await.unwrap();
+        assert_eq!(r.scanned_tables, 2, "{r:?}");
+        assert_eq!(r.triggered_bundles.len() + r.unchanged.len(), 1, "{r:?}");
+    }
+
+    /// A table whose scheduled build failed is rebuilt on the next tick once a fix is merged
+    /// (reason `forced_after_fix_merge`, no backoff); success clears the streak and the alert.
+    #[tokio::test]
+    async fn fix_merge_forces_a_rerun_that_clears_the_failure() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let f = fx().await;
+        f.seed(
+            manifest(serde_json::json!({})),
+            FAIL_ON_ZERO,
+            &[1],
+            serde_json::json!({}),
+        )
+        .await;
+        let ctx = f.ctx();
+        let mart = ["mart".to_string()];
+        let targets = vec!["mart.dst".to_string()];
+        f.write("raw.src", &[0]).await;
+        let r1 = tick_schedules(&ctx, Some(&mart), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r1.errors.len(), 1, "{r1:?}");
+        assert_eq!(f.alerts_titled("Scheduled refresh failed").len(), 1);
+        // A table that is not failing is not marked.
+        assert!(mark_rerun_after_fix_merge(&ctx, &["raw.src".to_string()]).is_empty());
+        assert!(!fix_merge_marked(&ctx, &targets));
+
+        // The input is repaired and the PR merges; the build is still inside its backoff.
+        f.write("raw.src", &[1, 2]).await;
+        let r2 = tick_schedules(&ctx, Some(&mart), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r2.skipped_backoff.len(), 1, "{r2:?}");
+        assert_eq!(mark_rerun_after_fix_merge(&ctx, &targets), targets);
+
+        let r3 = tick_schedules(&ctx, Some(&mart), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r3.triggered_bundles.len(), 1, "{r3:?}");
+        assert_eq!(r3.triggered_bundles[0].reason, REASON_FORCED_AFTER_FIX);
+        assert!(job_state::load_streak(&f.db, "build:site-b:mart.dst").is_none());
+        assert_eq!(
+            f.alerts_titled("Scheduled refresh failed")[0].status,
+            "RESOLVED"
+        );
+        let runs =
+            f.db.list_scheduled_runs(Some("site-b"), Some("mart.dst"), 10)
+                .unwrap();
+        assert_eq!(runs[0].status, RUN_SUCCEEDED);
+        assert_eq!(runs[0].reason, REASON_FORCED_AFTER_FIX);
+        assert!(!fix_merge_marked(&ctx, &targets), "the mark is used up");
+    }
+
+    const COPY_ALL: &str = r#"import os, sys
+for l in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
+    sys.stdout.write(l)
+"#;
+
+    fn two_col_batch(ids: &[i64]) -> RecordBatch {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("note", DataType::Int64, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(ids.to_vec())),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// `SELECT *` over an input that gained a column: the scheduled rebuild is not published,
+    /// the table is put on hold, and one drift alert names the new column.
+    #[tokio::test]
+    async fn scheduled_rebuild_with_new_column_is_blocked_and_held() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let f = fx().await;
+        let before = f
+            .seed(
+                manifest(serde_json::json!({})),
+                COPY_ALL,
+                &[1],
+                serde_json::json!({}),
+            )
+            .await;
+        let ctx = f.ctx();
+        let mart = ["mart".to_string()];
+        write_arrow_snapshot(
+            &f.rest,
+            &f.router,
+            "raw.src",
+            Some("main"),
+            &[two_col_batch(&[1, 2])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let r = tick_schedules(&ctx, Some(&mart), false, None)
+            .await
+            .unwrap();
+        assert!(r.triggered_bundles.is_empty(), "{r:?}");
+        let after = f.rest.load_table_fqn("mart.dst").await.unwrap().metadata;
+        assert_eq!(
+            after.current_snapshot().map(|s| s.snapshot_id),
+            Some(before),
+            "main did not move"
+        );
+        assert!(after.is_held());
+        assert_eq!(f.refs().await, vec!["main"], "build branch dropped");
+        let runs =
+            f.db.list_scheduled_runs(Some("site-b"), Some("mart.dst"), 10)
+                .unwrap();
+        assert_eq!(runs[0].status, RUN_SCHEMA_CHANGE_BLOCKED);
+        let alerts = f.alerts_titled("schema change");
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].category, "drift");
+        assert!(
+            alerts[0].message.contains("added [note"),
+            "{}",
+            alerts[0].message
+        );
+        assert!(alerts[0].message.contains("reviewed PR is needed"));
+        // On hold: the next tick leaves it alone and does not alert again.
+        let r2 = tick_schedules(&ctx, Some(&mart), false, None)
+            .await
+            .unwrap();
+        assert!(r2.skipped_held.contains(&"mart.dst".to_string()), "{r2:?}");
+        assert_eq!(f.alerts_titled("schema change").len(), 1);
+    }
+
+    /// With `schema_change_policy = allow` the same rebuild is published.
+    #[tokio::test]
+    async fn scheduled_rebuild_with_new_column_publishes_when_policy_allows() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let f = fx().await;
+        f.seed(
+            manifest(serde_json::json!({})),
+            COPY_ALL,
+            &[1],
+            serde_json::json!({}),
+        )
+        .await;
+        crate::guardrails::upsert_guardrail(
+            &f.db,
+            crate::guardrails::UpsertGuardrailRequest {
+                scope: "global".into(),
+                require_signed_bundle: true,
+                require_active_signer: false,
+                require_gates_pass: true,
+                schema_change_policy: "allow".into(),
+                max_row_delta_percent: None,
+                require_git_clean: false,
+                max_branch_age_hours: 24,
+                require_approvals: 0,
+                require_independent_approver: false,
+            },
+        )
+        .unwrap();
+        let ctx = f.ctx();
+        write_arrow_snapshot(
+            &f.rest,
+            &f.router,
+            "raw.src",
+            Some("main"),
+            &[two_col_batch(&[1, 2])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let r = tick_schedules(&ctx, Some(&["mart".to_string()]), false, None)
+            .await
+            .unwrap();
+        assert_eq!(r.triggered_bundles.len(), 1, "{r:?}");
+        assert!(!f
+            .rest
+            .load_table_fqn("mart.dst")
+            .await
+            .unwrap()
+            .metadata
+            .is_held());
+        assert!(f.alerts_titled("schema change").is_empty());
+    }
+
+    #[test]
+    fn column_changes_lists_added_removed_and_retyped() {
+        let s = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+        let (a, r, c) = column_changes(
+            &s(&[("id", "long"), ("old", "string"), ("n", "int")]),
+            &s(&[("id", "long"), ("new", "string"), ("n", "long")]),
+        );
+        assert_eq!(a, vec!["new string"]);
+        assert_eq!(r, vec!["old string"]);
+        assert_eq!(c, vec!["n int -> long"]);
     }
 }
