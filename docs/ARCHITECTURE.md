@@ -148,7 +148,7 @@ role in one table, `ROUTE_POLICIES` in `crates/iceage-server/src/guard.rs`, enfo
 middleware that refuses unlisted routes. Refusals and changes are written to the audit log.
 [SECURITY.md](SECURITY.md) lists every route with its role and who audits it.
 - **`viewer`**: Read-only access to catalogs, commit DAGs, diffs, lineage, asset health, and alerts; read-only SQL preview.
-- **`engineer`**: Open, update and close data PRs (including from a git repo), trigger workflows, run integrations, create release channels, ack alerts, export redacted GitOps snapshots.
+- **`engineer`**: Open and update data PRs (including from a git repo), close or reject their own (Approver and Admin may close any), trigger workflows, run integrations, create release channels, ack alerts, export redacted GitOps snapshots.
 - **`approver`**: Approve/merge data PRs, revert tables, toggle holds, drop branches, promote/retire channels, retire migrations.
 - **`admin`**: Catalogs, storage routes, webhooks, plugins, workflow definitions, git repos, integrations, guardrails, lifecycle hooks, Ed25519 keyring trust/revocation, tokens, RBAC bindings, and GitOps imports.
 

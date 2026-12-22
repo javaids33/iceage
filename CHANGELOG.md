@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- An Engineer can now close or reject only the pull requests they opened; closing someone else's PR returns 403 `FORBIDDEN`. Approvers and Admins can still close or reject any PR.
+
 ### Security
 
 - In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.

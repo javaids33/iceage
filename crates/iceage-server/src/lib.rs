@@ -858,6 +858,89 @@ mod tests {
         assert_eq!(closed["description"], "Superseded by v2");
     }
 
+    fn seed_open_pr(state: &AppState, id: &str, author: &str) {
+        let now = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .upsert_pull_request(&iceage_storage::db::PullRequestRecord {
+                id: id.into(),
+                number: 77,
+                title: "t".into(),
+                description: String::new(),
+                catalog_id: "site-a".into(),
+                author: author.into(),
+                status: "OPEN".into(),
+                branch_name: format!("pr/{id}"),
+                targets_json: serde_json::json!([]),
+                base_snapshots_json: serde_json::json!({}),
+                head_snapshots_json: serde_json::json!({}),
+                bundle_sha256: String::new(),
+                git_repo_id: None,
+                git_ref: None,
+                git_commit_sha: None,
+                diff_summary_json: serde_json::json!({}),
+                blast_radius_json: serde_json::json!({}),
+                approvals_json: serde_json::json!([]),
+                expires_at: None,
+                created_at: now.clone(),
+                updated_at: now,
+                merged_at: None,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixes_engineer_cannot_close_or_reject_others_pr() {
+        let (base, state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+        seed_open_pr(&state, "pr-others", "alice@corp");
+        for body in [serde_json::json!({}), serde_json::json!({ "reject": true })] {
+            let resp = client
+                .post(format!("{base}/api/prs/pr-others/close"))
+                .header("X-IceAge-Actor", "bob@corp")
+                .header("X-IceAge-Role", "engineer")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let err: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(err["code"], "FORBIDDEN");
+            let pr = state.db.get_pull_request("pr-others").unwrap().unwrap();
+            assert_eq!(pr.status, "OPEN");
+        }
+        // An approver may close another user's PR.
+        let resp = client
+            .post(format!("{base}/api/prs/pr-others/close"))
+            .header("X-IceAge-Actor", "carol@corp")
+            .header("X-IceAge-Role", "approver")
+            .json(&serde_json::json!({ "reject": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pr = state.db.get_pull_request("pr-others").unwrap().unwrap();
+        assert_eq!(pr.status, "REJECTED");
+    }
+
+    #[tokio::test]
+    async fn fixes_engineer_can_close_own_pr() {
+        let (base, state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+        seed_open_pr(&state, "pr-own", "bob@corp");
+        let resp = client
+            .post(format!("{base}/api/prs/pr-own/close"))
+            .header("X-IceAge-Actor", "bob@corp")
+            .header("X-IceAge-Role", "engineer")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pr = state.db.get_pull_request("pr-own").unwrap().unwrap();
+        assert_eq!(pr.status, "CLOSED");
+    }
+
     #[tokio::test]
     async fn enterprise_auth_rbac_audit_scheduler_channels_and_gitops_routes() {
         let (base, state, tmp) = spawn_test_server().await;

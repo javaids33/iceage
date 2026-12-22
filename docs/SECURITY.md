@@ -28,7 +28,7 @@ Engineer, Approver and Admin. (`reviewer` and `maintainer` are accepted as names
 | Role | Can |
 |---|---|
 | Viewer | Read everything the API serves; run a read-only SQL preview; plan a GitOps import. |
-| Engineer | Open, update, recheck and close pull requests (including from a git repo); check in code; reproduce a table; trigger workflows; run integrations; create and advance migrations; manage release channels and consumers and send heartbeats; backport; evaluate asset health; ack and resolve alerts; export GitOps. |
+| Engineer | Open, update and recheck pull requests (including from a git repo); close or reject only the pull requests they opened (Approver and Admin may close or reject any); check in code; reproduce a table; trigger workflows; run integrations; create and advance migrations; manage release channels and consumers and send heartbeats; backport; evaluate asset health; ack and resolve alerts; export GitOps. |
 | Approver | Approve and merge pull requests; revert and hold tables; drop branches; promote and retire channels; retire migrations. |
 | Admin | Catalogs, storage routes, webhooks, plugins (discover, enable, run), workflow definitions, git repos, integrations (create, delete), signing keys, guardrails, hooks, tokens, role bindings, scheduler pause and resume, GitOps import, the demo seeder, and break-glass fast-forward. |
 

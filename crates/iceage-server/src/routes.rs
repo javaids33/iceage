@@ -3088,6 +3088,21 @@ async fn close_pr_handler(
         .db
         .get_pull_request(&id)?
         .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
+    // An Engineer may close or reject only PRs they opened; Approver and Admin may close any.
+    let reject_requested = body.as_ref().and_then(|b| b.reject).unwrap_or(false);
+    if user.role() < Role::Approver && pr_rec.author != user.subject() {
+        let action = if reject_requested {
+            "pr.reject"
+        } else {
+            "pr.close"
+        };
+        return Err(ApiError::from(IceAgeError::Forbidden(format!(
+            "role '{}' may {} only pull requests it opened; PR {} was opened by another user",
+            user.role().as_str(),
+            action,
+            pr_rec.number
+        ))));
+    }
     let cat = state.catalog_record(&pr_rec.catalog_id)?;
     let rest = state.rest_client(&cat);
     let router = state.router()?;
