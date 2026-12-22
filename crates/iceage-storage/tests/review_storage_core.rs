@@ -273,7 +273,6 @@ async fn fixes_native_write_refuses_list_and_map_columns() {
 /// decode (here an `lz4` blob; a transient storage error does the same) is then replaced by a
 /// file holding only the code blob, and the other engine's statistics are gone from the table.
 #[tokio::test]
-#[ignore = "bug: attach_code drops the snapshot's existing statistics when it cannot read them"]
 async fn bug_attach_code_drops_statistics_it_cannot_read() {
     let (router, _) = memory_router();
     // A Puffin file with one theta sketch blob compressed with lz4 (valid per the Puffin spec).
@@ -323,23 +322,88 @@ async fn bug_attach_code_drops_statistics_it_cannot_read() {
         BTreeMap::new(),
     )
     .await;
-    if res.is_err() {
-        return; // refusing to replace statistics it cannot read is the fix
-    }
+    // Must take the "keep the blob" branch: the lz4 blob is copied through unchanged.
+    res.expect("attach_code keeps blobs it cannot decode");
     let set_stats = posts(&mock)
         .into_iter()
         .find(|b| b["updates"][0]["action"] == "set-statistics")
         .expect("attach_code committed statistics");
-    let new_path = set_stats["updates"][0]["statistics"]["statistics-path"]
-        .as_str()
+    let stats = &set_stats["updates"][0]["statistics"];
+    let new_path = stats["statistics-path"].as_str().unwrap().to_string();
+    let raw = puffin::read_raw(&router.get_bytes(&new_path).await.unwrap()).unwrap();
+    let theta = raw
+        .iter()
+        .find(|b| b.blob_type == "apache-datasketches-theta-v1")
+        .unwrap_or_else(|| panic!("the theta sketch was dropped"));
+    assert_eq!(theta.stored, blob_bytes, "blob bytes must be identical");
+    assert_eq!(theta.codec.as_deref(), Some("lz4"));
+    assert_eq!(theta.fields, vec![1]);
+    assert_eq!((theta.snapshot_id, theta.sequence_number), (10, 1));
+    assert!(raw.iter().any(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1));
+    // The code blob stays out of table-metadata `blob-metadata`; the other blob is listed.
+    let listed: Vec<&str> = stats["blob-metadata"]
+        .as_array()
         .unwrap()
-        .to_string();
-    let blobs = puffin::read(&router.get_bytes(&new_path).await.unwrap()).unwrap();
-    let kinds: Vec<&str> = blobs.iter().map(|b| b.blob_type.as_str()).collect();
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec!["apache-datasketches-theta-v1"]);
+}
+
+/// A statistics file with a corrupt footer cannot be read, so `attach_code` refuses: it names the
+/// path, says nothing was replaced, and posts no `set-statistics`.
+#[tokio::test]
+async fn fixes_attach_code_refuses_unreadable_statistics_file() {
+    let (router, _) = memory_router();
+    let old_path = "s3://warehouse/ns/t/metadata/10-bad.stats";
+    router
+        .put_bytes(
+            old_path,
+            b"PFA1 this is not a valid puffin file PFA1".to_vec(),
+        )
+        .await
+        .unwrap();
+    let (rest, mock) = mock_catalog(table(
+        json!([{"id": 1, "name": "id", "required": false, "type": "long"}]),
+        json!({"statistics": [{
+            "snapshot-id": 10, "statistics-path": old_path,
+            "file-size-in-bytes": 41, "file-footer-size-in-bytes": 12, "blob-metadata": []
+        }]}),
+    ))
+    .await;
+    let err = attach_code(&rest, &router, "ns.t", 10, b"b".to_vec(), BTreeMap::new())
+        .await
+        .expect_err("an unreadable statistics file must refuse");
+    let msg = err.to_string();
+    assert!(msg.contains(old_path), "error must name the path: {msg}");
+    assert!(msg.contains("nothing was replaced"), "{msg}");
     assert!(
-        kinds.contains(&"apache-datasketches-theta-v1"),
-        "the theta sketch was dropped; the new statistics file holds only {kinds:?}"
+        !posts(&mock)
+            .iter()
+            .any(|b| b["updates"][0]["action"] == "set-statistics"),
+        "no set-statistics may be posted"
     );
+}
+
+/// A referenced statistics file that does not exist leaves nothing to preserve: proceed.
+#[tokio::test]
+async fn fixes_attach_code_proceeds_when_statistics_file_missing() {
+    let (router, _) = memory_router();
+    let (rest, mock) = mock_catalog(table(
+        json!([{"id": 1, "name": "id", "required": false, "type": "long"}]),
+        json!({"statistics": [{
+            "snapshot-id": 10,
+            "statistics-path": "s3://warehouse/ns/t/metadata/10-gone.stats",
+            "file-size-in-bytes": 1, "file-footer-size-in-bytes": 1, "blob-metadata": []
+        }]}),
+    ))
+    .await;
+    attach_code(&rest, &router, "ns.t", 10, b"b".to_vec(), BTreeMap::new())
+        .await
+        .expect("a missing statistics file does not block attaching code");
+    assert!(posts(&mock)
+        .iter()
+        .any(|b| b["updates"][0]["action"] == "set-statistics"));
 }
 
 /// Multi-level namespaces: the Iceberg REST spec joins namespace levels with the unit separator

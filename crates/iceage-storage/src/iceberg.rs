@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use iceage_core::puffin::{
-    self, build_statistics_file_metadata, Blob, StatisticsFileMetadata, RUSTLAKE_TABLE_CODE_V1,
+    self, build_statistics_file_metadata_raw, Blob, RawBlob, StatisticsFileMetadata,
+    RUSTLAKE_TABLE_CODE_V1,
 };
 use iceage_core::security::validate_identifier;
 use iceage_core::{IceAgeError, Result};
@@ -1487,6 +1488,45 @@ pub async fn find_code(
     Ok(Err(NoCodeReason::NoSnapshots))
 }
 
+/// The snapshot's current statistics blobs in stored form, or empty when it has no statistics
+/// file. Any failure to read an existing file is an error naming the path: `attach_code` must not
+/// replace a file it could not read.
+async fn read_existing_statistics_raw(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+) -> Result<Vec<RawBlob>> {
+    let Some(stats) = metadata.statistics_for(snapshot_id) else {
+        return Ok(Vec::new());
+    };
+    let path = &stats.statistics_path;
+    let bytes = match router.get_bytes(path).await {
+        Ok(b) => b,
+        Err(e) => {
+            // Only a file that is really absent is skipped; any other failure (transient
+            // storage error, permissions) refuses.
+            if matches!(router.exists(path).await, Ok(false)) {
+                // The table metadata points at a statistics file that no longer exists, so there
+                // is nothing to preserve and the new file will not carry anything over.
+                tracing::warn!(
+                    statistics_path = %path,
+                    snapshot_id,
+                    "statistics file referenced by table metadata is missing; attaching code without it"
+                );
+                return Ok(Vec::new());
+            }
+            return Err(IceAgeError::Storage(format!(
+                "cannot read existing statistics file {path}: {e}; nothing was replaced"
+            )));
+        }
+    };
+    puffin::read_raw(&bytes).map_err(|e| {
+        IceAgeError::Puffin(format!(
+            "cannot parse existing statistics file {path}: {e}; nothing was replaced"
+        ))
+    })
+}
+
 pub async fn attach_code(
     rest: &IcebergRestClient,
     router: &StorageRouter,
@@ -1501,26 +1541,28 @@ pub async fn attach_code(
         .snapshot_by_id(snapshot_id)
         .ok_or_else(|| IceAgeError::NotFound(format!("snapshot {snapshot_id} on {fqn}")))?;
 
-    let existing = read_blobs_for_snapshot(router, &loaded.metadata, snapshot_id)
-        .await
-        .unwrap_or_default();
-    let mut all_blobs: Vec<Blob> = existing
-        .into_iter()
-        .filter(|b| b.blob_type != RUSTLAKE_TABLE_CODE_V1)
-        .collect();
-    all_blobs.push(Blob::new_table_code(
+    // Keep the snapshot's other statistics blobs byte-for-byte (same codec, type, fields and
+    // properties), so a blob IceAge cannot decode survives. A file that cannot be read is an
+    // error: replacing it would silently drop another engine's statistics.
+    let mut all_blobs: Vec<RawBlob> =
+        read_existing_statistics_raw(router, &loaded.metadata, snapshot_id)
+            .await?
+            .into_iter()
+            .filter(|b| b.blob_type != RUSTLAKE_TABLE_CODE_V1)
+            .collect();
+    all_blobs.push(RawBlob::from_blob(&Blob::new_table_code(
         snapshot_id,
         snap.sequence_number,
         payload,
         properties,
-    ));
+    ))?);
 
-    let (file_bytes, footer_size) = puffin::write(&all_blobs, CREATED_BY)?;
+    let (file_bytes, footer_size) = puffin::write_raw(&all_blobs, CREATED_BY)?;
     let location = loaded.metadata.location.trim_end_matches('/');
     let stats_path = format!("{location}/metadata/{snapshot_id}-{}.stats", Uuid::new_v4());
     router.put_bytes(&stats_path, file_bytes.clone()).await?;
 
-    let stats_meta = build_statistics_file_metadata(
+    let stats_meta = build_statistics_file_metadata_raw(
         snapshot_id,
         stats_path,
         file_bytes.len(),
@@ -3488,6 +3530,7 @@ pub fn encode_manifest_avro(
 mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int64Array, StringArray};
+    use iceage_core::puffin::build_statistics_file_metadata;
     use object_store::memory::InMemory;
 
     fn data_file(path: &str, rows: i64, size: i64) -> DataFileEntry {
@@ -4008,7 +4051,10 @@ mod tests {
         w.write(&batch).unwrap();
         w.close().unwrap();
         let path = "s3://warehouse/t/data/del.parquet";
-        router.put_bytes(path, bytes::Bytes::from(buf)).await.unwrap();
+        router
+            .put_bytes(path, bytes::Bytes::from(buf))
+            .await
+            .unwrap();
         ManifestFileEntry {
             content: 1,
             file_path: path.into(),
