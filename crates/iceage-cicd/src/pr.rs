@@ -1226,6 +1226,13 @@ pub async fn close_pr(
             pr.number
         )));
     }
+    if !is_open_status(&pr.status) {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} is already {}",
+            pr.number,
+            pr.status.to_ascii_lowercase()
+        )));
+    }
 
     let targets: Vec<String> = serde_json::from_value(pr.targets_json.clone()).unwrap_or_default();
     let bridge = ctx.bridge();
@@ -4030,6 +4037,19 @@ mod tests {
         let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
         assert_eq!(stored.status, PR_MERGED);
         assert!(stored.merged_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn fixes_close_refuses_already_closed_pr() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        close_pr(&fx.ctx(), &opened.pr.id, false).await.unwrap();
+        assert!(close_pr(&fx.ctx(), &opened.pr.id, false).await.is_err());
+        assert!(close_pr(&fx.ctx(), &opened.pr.id, true).await.is_err());
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert_eq!(stored.status, PR_CLOSED);
     }
 
     /// A `pull_request` workflow failed, so the PR is CHECKS_FAILING, yet `merge_pr` only checks
