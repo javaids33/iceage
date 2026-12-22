@@ -457,9 +457,8 @@ impl ChannelEngine {
             contact_channel: req.contact_channel,
             migration_status: status.clone(),
             read_count_total: reads,
-            read_count_24h: req
-                .initial_reads
-                .unwrap_or_else(|| existing.as_ref().map(|e| e.read_count_24h).unwrap_or(0)),
+            // Ignored by the store: the 24h count comes from server-recorded read buckets.
+            read_count_24h: existing.as_ref().map(|e| e.read_count_24h).unwrap_or(0),
             first_seen_at: existing
                 .as_ref()
                 .map(|e| e.first_seen_at.clone())
@@ -562,6 +561,14 @@ impl ChannelEngine {
             },
         };
         self.db.upsert_channel_consumer(&rec)?;
+        self.db
+            .record_consumer_reads(&ch.id, &rec.consumer_name, inc)?;
+        let mut rec = rec;
+        rec.read_count_24h = self
+            .db
+            .get_channel_consumer(&ch.id, &rec.consumer_name)?
+            .map(|c| c.read_count_24h)
+            .unwrap_or(inc);
 
         let ev = ChannelReadEventRecord {
             id: StateDb::new_id(),

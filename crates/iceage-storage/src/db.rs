@@ -3053,8 +3053,8 @@ jobs:
             .prepare(
                 "SELECT id, channel_id, consumer_name, consumer_kind, owner, contact_channel,
                         migration_status, read_count_total,
-                        COALESCE((SELECT SUM(b.reads) FROM channel_consumer_read_buckets b
-                                  WHERE b.consumer_id = c.id AND b.hour >= ?2), 0),
+                        MAX(0, COALESCE((SELECT SUM(b.reads) FROM channel_consumer_read_buckets b
+                                  WHERE b.consumer_id = c.id AND b.hour >= ?2), 0)),
                         first_seen_at, last_seen_at, migrated_at, metadata_json
                  FROM release_channel_consumers c
                  WHERE channel_id = ?1
@@ -3079,19 +3079,9 @@ jobs:
             .find(|c| c.id == id_or_name || c.consumer_name == id_or_name))
     }
 
+    /// Upserts a consumer. `read_count_24h` on the record is ignored: reads are recorded by the
+    /// server through [`StateDb::record_consumer_reads`], never set by callers.
     pub fn upsert_channel_consumer(&self, c: &ReleaseChannelConsumerRecord) -> Result<()> {
-        self.upsert_channel_consumer_at(c, chrono::Utc::now().timestamp())
-    }
-
-    /// Upserts a consumer. `c.read_count_24h` is the desired rolling 24h count: the difference to
-    /// the stored buckets is booked into the bucket for `now_ts`, and buckets older than 24h are
-    /// pruned.
-    pub fn upsert_channel_consumer_at(
-        &self,
-        c: &ReleaseChannelConsumerRecord,
-        now_ts: i64,
-    ) -> Result<()> {
-        let hour = now_ts.div_euclid(3600);
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO release_channel_consumers (
@@ -3105,7 +3095,6 @@ jobs:
                 contact_channel=excluded.contact_channel,
                 migration_status=excluded.migration_status,
                 read_count_total=excluded.read_count_total,
-                read_count_24h=excluded.read_count_24h,
                 last_seen_at=excluded.last_seen_at,
                 migrated_at=excluded.migrated_at,
                 metadata_json=excluded.metadata_json",
@@ -3118,7 +3107,7 @@ jobs:
                 c.contact_channel,
                 c.migration_status,
                 c.read_count_total,
-                c.read_count_24h,
+                0_i64,
                 c.first_seen_at,
                 c.last_seen_at,
                 c.migrated_at,
@@ -3126,31 +3115,44 @@ jobs:
             ],
         )
         .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn record_consumer_reads(
+        &self,
+        channel_id: &str,
+        consumer_name: &str,
+        n: i64,
+    ) -> Result<()> {
+        self.record_consumer_reads_at(channel_id, consumer_name, n, chrono::Utc::now().timestamp())
+    }
+
+    /// Adds `n` (> 0) reads to the hourly bucket for `now_ts` and prunes buckets older than 24h.
+    pub fn record_consumer_reads_at(
+        &self,
+        channel_id: &str,
+        consumer_name: &str,
+        n: i64,
+        now_ts: i64,
+    ) -> Result<()> {
+        if n <= 0 {
+            return Ok(());
+        }
+        let hour = now_ts.div_euclid(3600);
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             "DELETE FROM channel_consumer_read_buckets WHERE hour < ?1",
             params![hour - 23],
         )
         .map_err(map_sql)?;
-        let current: i64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(reads), 0) FROM channel_consumer_read_buckets
-                 WHERE consumer_id = (SELECT id FROM release_channel_consumers
-                                      WHERE channel_id = ?1 AND consumer_name = ?2)",
-                params![c.channel_id, c.consumer_name],
-                |r| r.get(0),
-            )
-            .map_err(map_sql)?;
-        let delta = c.read_count_24h - current;
-        if delta != 0 {
-            conn.execute(
-                "INSERT INTO channel_consumer_read_buckets (consumer_id, hour, reads)
-                 SELECT id, ?3, ?4 FROM release_channel_consumers
-                 WHERE channel_id = ?1 AND consumer_name = ?2
-                 ON CONFLICT(consumer_id, hour) DO UPDATE SET reads = reads + excluded.reads",
-                params![c.channel_id, c.consumer_name, hour, delta],
-            )
-            .map_err(map_sql)?;
-        }
+        conn.execute(
+            "INSERT INTO channel_consumer_read_buckets (consumer_id, hour, reads)
+             SELECT id, ?3, ?4 FROM release_channel_consumers
+             WHERE channel_id = ?1 AND consumer_name = ?2
+             ON CONFLICT(consumer_id, hour) DO UPDATE SET reads = reads + excluded.reads",
+            params![channel_id, consumer_name, hour, n],
+        )
+        .map_err(map_sql)?;
         Ok(())
     }
 
@@ -3326,33 +3328,54 @@ mod tests {
     fn fixes_read_count_24h_drops_old_reads() {
         let db = StateDb::open_in_memory().unwrap();
         let t0 = 1_800_000_000_i64;
-        db.upsert_channel_consumer_at(&consumer(5, 5), t0).unwrap();
-        // 2h later two more reads: 24h count is 7.
-        let mut c = db
-            .list_channel_consumers_at("ch1", t0 + 7200)
-            .unwrap()
-            .remove(0);
-        assert_eq!(c.read_count_24h, 5);
-        c.read_count_total += 2;
-        c.read_count_24h += 2;
-        db.upsert_channel_consumer_at(&c, t0 + 7200).unwrap();
+        db.upsert_channel_consumer(&consumer(0, 0)).unwrap();
+        db.record_consumer_reads_at("ch1", "dash", 5, t0).unwrap();
+        db.record_consumer_reads_at("ch1", "dash", 2, t0 + 7200)
+            .unwrap();
         let c = db
             .list_channel_consumers_at("ch1", t0 + 7200)
             .unwrap()
             .remove(0);
-        assert_eq!((c.read_count_total, c.read_count_24h), (7, 7));
+        assert_eq!(c.read_count_24h, 7);
         // 25h after the first reads only the later two are inside the window.
         let c = db
             .list_channel_consumers_at("ch1", t0 + 25 * 3600)
             .unwrap()
             .remove(0);
-        assert_eq!((c.read_count_total, c.read_count_24h), (7, 2));
-        // 30h after, nothing is left; the lifetime total is unchanged.
+        assert_eq!(c.read_count_24h, 2);
         let c = db
             .list_channel_consumers_at("ch1", t0 + 30 * 3600)
             .unwrap()
             .remove(0);
-        assert_eq!((c.read_count_total, c.read_count_24h), (7, 0));
+        assert_eq!(c.read_count_24h, 0);
+    }
+
+    #[test]
+    fn fixes_client_cannot_lower_or_negate_read_count() {
+        let db = StateDb::open_in_memory().unwrap();
+        let t0 = 1_800_000_000_i64;
+        db.upsert_channel_consumer(&consumer(0, 0)).unwrap();
+        db.record_consumer_reads_at("ch1", "dash", 100, t0).unwrap();
+        // A client re-registering with a lower or negative value changes nothing.
+        for v in [0, -50, 9999] {
+            let mut c = consumer(100, v);
+            c.id = db.list_channel_consumers_at("ch1", t0).unwrap()[0]
+                .id
+                .clone();
+            db.upsert_channel_consumer(&c).unwrap();
+        }
+        let now = chrono::Utc::now().timestamp();
+        let c = db
+            .list_channel_consumers_at("ch1", t0 + 3600)
+            .unwrap()
+            .remove(0);
+        assert_eq!(c.read_count_24h, 100);
+        let c = db
+            .list_channel_consumers_at("ch1", t0 + 24 * 3600)
+            .unwrap()
+            .remove(0);
+        assert_eq!(c.read_count_24h, 0);
+        let _ = now;
     }
 
     #[test]
