@@ -38,6 +38,7 @@
   the cap. Growth is now summed across the store and refused with an error naming the cap, and
   multi-memory is turned off. WASI plugins in `iceage-ops` now share the same limiter, plus a
   wall-clock limit (the plugin timeout) and the `poll_oneoff` denial; before, they had only fuel.
+- A plugin gate now passes only when the plugin returns `status: "passed"`. A missing or unknown status, a malformed result or checks list, or any failed check now fails the gate with the reason in the plugin logs. Before, a missing status counted as passed.
 
 ## 0.1.2 - 2026-12-21
 
