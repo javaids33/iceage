@@ -256,7 +256,7 @@ pub fn is_sensitive_key_name(key: &str) -> bool {
         || k.ends_with("_api_key")
 }
 
-fn sanitize_env_segment(s: &str) -> String {
+pub fn sanitize_env_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_us = false;
     for ch in s.chars() {

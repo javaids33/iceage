@@ -139,6 +139,74 @@ fn starter_seed_matches_the_product_demo() {
 }
 
 #[test]
+fn engineer_closes_only_their_own_pr_and_a_closed_pr_stays_closed() {
+    let mut pg = Playground::new_at("starter", T0).unwrap();
+    // Make PR 1 the engineer's own; PR 2 keeps its other author.
+    let i = pg.state.pr_index("1").unwrap();
+    pg.state.prs[i].author = "data-engineer".to_string();
+    assert_ne!(
+        pg.state.prs[pg.state.pr_index("2").unwrap()].author,
+        "data-engineer"
+    );
+
+    let (s, body) = call(
+        &mut pg,
+        "data-engineer",
+        "POST",
+        "/api/prs/2/close",
+        json!({}),
+    );
+    assert_eq!(s, 403, "{body}");
+    assert_eq!(body["code"], "FORBIDDEN");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("only pull requests it opened"));
+    assert_eq!(denied(&pg, "pr.close").len(), 1);
+    let (s, _) = call(
+        &mut pg,
+        "data-engineer",
+        "POST",
+        "/api/prs/2/close",
+        json!({"reject": true}),
+    );
+    assert_eq!(s, 403);
+    assert_eq!(denied(&pg, "pr.reject").len(), 1);
+    assert_ne!(pr_status(&mut pg, 2), "CLOSED");
+
+    let (s, body) = call(
+        &mut pg,
+        "data-engineer",
+        "POST",
+        "/api/prs/1/close",
+        json!({}),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(pr_status(&mut pg, 1), "CLOSED");
+
+    // Closing a PR that is already closed is refused.
+    let (s, body) = call(
+        &mut pg,
+        "data-engineer",
+        "POST",
+        "/api/prs/1/close",
+        json!({}),
+    );
+    assert_eq!(s, 409, "{body}");
+
+    // An approver may close someone else's PR.
+    let (s, body) = call(
+        &mut pg,
+        "release-reviewer",
+        "POST",
+        "/api/prs/2/close",
+        json!({}),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(pr_status(&mut pg, 2), "CLOSED");
+}
+
+#[test]
 fn starter_full_flow() {
     let mut pg = Playground::new_at("starter", T0).unwrap();
 

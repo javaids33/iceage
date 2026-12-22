@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The in-browser playground now applies the server's rule for closing PRs: an Engineer may close or reject only PRs they opened (403 `FORBIDDEN`, recorded as a denial), Approver and Admin may close any, and closing a PR that is already closed or rejected is refused with 409. Before, the playground let an Engineer close anyone's PR.
 - Native writes now fail, naming the column, when a value does not fit the table's column type (for example an int64 that overflows an int, or text going into a long). Before, such values were stored as NULL.
 - Native writes to a table with a struct, list or map column (at any depth) are now refused with `UNSUPPORTED_TABLE` before anything is written. Before, a string was written under the nested column's field id, which no engine could read.
 - Reading a position delete file with a NULL `file_path` or `pos`, or a `pos` that does not fit int64, is now an error. Before, such rows were skipped or cast to NULL.
@@ -41,6 +42,7 @@
 - A plugin gate now passes only when the plugin returns `status: "passed"`. A missing or unknown status, a malformed result or checks list, or any failed check now fails the gate with the reason in the plugin logs. Before, a missing status counted as passed.
 ### Security
 
+- **GitOps export no longer writes webhook URL secrets.** A webhook `url` with any path, query, fragment or userinfo (Slack, Teams and Discord keep their secret in the path) is exported as `${ICEAGE_SECRET_WEBHOOK_<NAME>_URL}`; only a bare `scheme://host[:port]` is written as is. Import restores the URL from that variable, and accepts a placeholder in a webhook `url` only as the whole value.
 - **The storage router no longer reads or writes the server's own files for `file://` URIs.** With no
   storage route configured, any `file://` URI, including a table location, manifest path or
   statistics path taken from catalog metadata, resolved to the server's filesystem rooted at `/`.

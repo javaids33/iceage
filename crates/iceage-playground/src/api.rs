@@ -872,7 +872,23 @@ impl Playground {
                     )),
                 }
             }
-            ("POST", ["prs", id, "close"]) => self.close_route(actor, id, body),
+            ("POST", ["prs", id, "close"]) => {
+                let id = id.to_string();
+                let action = match parse_body::<CloseIn>(body) {
+                    Ok(b) if b.reject.unwrap_or(false) => "pr.reject",
+                    _ => "pr.close",
+                };
+                match self.close_route(actor, &id, body) {
+                    Ok(r) => Ok(r),
+                    Err(e) => Err(self.refuse(
+                        actor,
+                        action,
+                        "pull_request",
+                        Some(self.pr_resource_id(&id)),
+                        e,
+                    )),
+                }
+            }
             ("POST", ["prs", id, action @ ("recheck" | "update-branch")]) => {
                 let action = if *action == "recheck" {
                     "pr.recheck"
@@ -1937,6 +1953,21 @@ impl Playground {
         self.require(actor, Role::Engineer, "pr.close")?;
         let inp: CloseIn = parse_body(body)?;
         let reject = inp.reject.unwrap_or(false);
+        // Same rule as the server: an Engineer may close or reject only PRs they opened;
+        // Approver and Admin may close any.
+        let idx = self.pr_idx(id)?;
+        let (author, number) = {
+            let p = &self.state.prs[idx];
+            (p.author.clone(), p.number)
+        };
+        if actor.role < Role::Approver && author != actor.subject {
+            return Err(ApiError::from(IceAgeError::Forbidden(format!(
+                "role '{}' may {} only pull requests it opened; PR {} was opened by another user",
+                actor.role.as_str(),
+                if reject { "pr.reject" } else { "pr.close" },
+                number
+            ))));
+        }
         let mut pr = self.close_pr(id, reject)?;
         if let Some(reason) = inp.reason.filter(|s| !s.trim().is_empty()) {
             pr.description = if pr.description.trim().is_empty() {
