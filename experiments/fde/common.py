@@ -179,6 +179,8 @@ class Api:
     log: list = field(default_factory=list)
 
     def call(self, method: str, path: str, body=None) -> tuple[int, object]:
+        if body is None and method in ("POST", "PUT"):
+            body = {}  # the server parses a JSON body on these routes; an empty one is an error
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.base + path, data=data, method=method, headers={
             "Authorization": f"Bearer {self.token}", "content-type": "application/json"})

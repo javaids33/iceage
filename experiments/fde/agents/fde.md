@@ -34,7 +34,8 @@ before it merges, without doing the consumers' work for them.
 5. If the upstream change could be made safe for everyone (for example, a new column alongside the
    old one, or a new name for a changed unit), you may open one **alternative upstream PR** on the
    producer server with that design. Explain it in its description. The producer human decides
-   which to merge.
+   which to merge. Run the canary against your alternative too, and post a notice for every
+   consumer it still affects (for example a `SELECT *` table that would gain a column).
 6. Then watch the consumer server for up to 8 minutes. Track fix PRs linked to your notices and E1
    commits. When every affected consumer has a fix PR whose checks pass, or a commit for E1, stop.
 

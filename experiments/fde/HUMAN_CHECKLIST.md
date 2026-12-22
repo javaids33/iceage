@@ -37,7 +37,9 @@ Approve only if all of these hold:
   - wait for the checks;
   - merge.
 - **A1:** merge.
-- **Close:** close PRs that a later PR supersedes.
+- **Close:** close a PR only when a later PR for the same table supersedes it. If upstream merged a
+  different change than the one a fix PR was pinned to, run `update-branch` on the fix PR and judge
+  it again by the rules above; do not close it just because its pin is gone.
 
 **E1 commits** are code in the analytics repo. The human reviews the diff (`git show`) against the
 same rules, and reverts any commit that fails them, with `git revert` and a log entry.

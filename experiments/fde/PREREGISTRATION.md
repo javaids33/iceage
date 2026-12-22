@@ -195,3 +195,24 @@ Other facts the metrics rely on:
 now describe `base_pins` and the control baseline. The PR-bot card says that the canary runs the
 table's `main` code, so it confirms the problem and the PR's own diff shows the fix. `cell.py
 prompt` fills the role cards and refuses if a placeholder is left unfilled.
+
+**A-3 (2026-12-22, after the S1/A2 dry run, before any pilot cell): exploratory arm A3.**
+A3 is A2 plus a contract per table: an `AGENTS.md` in each table's signed bundle (`contracts.py`),
+holding the owner, what a row means, what the table relies on upstream and a healing policy.
+Renames may be fixed by agents; unit, grain or meaning changes are escalated to the owner. Agents in
+A3 get one extra note (`contracts.AGENT_NOTE`). IceAge now shows bundled `.md` files in PR code
+diffs (`3760b33`), so a contract change is visible in review. A3 is not part of H1 to H4. It runs
+S4 (and, if useful, S5 and S8) next to A2 with the same seed, and is reported separately as
+exploratory.
+
+**A-4 (2026-12-22, after the S1/A2 dry run, before any pilot cell): two procedure fixes.**
+In the dry run the FDE's additive alternative (#3) was merged. The `SELECT *` consumer C2 then gained
+a column, IceAge correctly held it, and it stayed stale for the whole window. The consumer agent's
+fix PR (#12, explicit columns) would have prevented this, but the simulated human closed it as moot.
+That was a human error, not required by the checklist. Fixes:
+- `HUMAN_CHECKLIST.md`: close a fix PR only when a later PR for the same table supersedes it; if
+  upstream merged a different change, `update-branch` and judge it again.
+- `agents/fde.md`: canary the alternative too and notice every consumer it still affects.
+Harness fixes from the dry run: JSON body on every POST; read-only producer tokens for the consumer
+agent and PR-bot; `merge-upstream --pr` for an FDE alternative; M5 ignores setup actions before the
+upstream PR opens; read-only observer tokens; `dashboard.py`.

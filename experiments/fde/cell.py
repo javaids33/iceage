@@ -64,13 +64,20 @@ def cmd_merge(a):
     cell = Cell.load(a.cell)
     api = apis(cell)["producer-human"]
     opened = [json.loads(l) for l in open(cell.dir / "events.jsonl") if '"upstream_open"' in l]
-    pr = [e for e in opened if e["step"] == a.step][-1]["pr"]
+    scripted = [e for e in opened if e["step"] == a.step][-1]["pr"]
+    pr = int(a.pr) if a.pr else scripted  # --pr: the FDE's alternative upstream PR
+    s0, cur = api.get(f"/api/prs/{pr}")
+    if isinstance(cur, dict) and cur.get("status") == "OUT_OF_DATE":
+        su, _ = api.post(f"/api/prs/{pr}/update-branch")
+        decision(cell, "producer", "update-branch", pr, "OUT_OF_DATE before merge", {"http": su})
+        stage.wait_pr(api, pr)
     s1, o1 = api.post(f"/api/prs/{pr}/approve")
     s2, o2 = api.post(f"/api/prs/{pr}/merge")
-    ev = event(cell, "upstream_merge", step=a.step, pr=pr, approve=s1, merge=s2,
+    ev = event(cell, "upstream_merge", step=a.step, pr=pr, scripted_pr=scripted, alternative=pr != scripted,
+               approve=s1, merge=s2,
                status=(o2 or {}).get("status") if isinstance(o2, dict) else None,
                error=(o2 or {}).get("error") if isinstance(o2, dict) else str(o2)[:200])
-    decision(cell, "producer", "approve+merge", pr, "upstream merge per arm rule")
+    decision(cell, "producer", "approve+merge", pr, a.reason or "upstream merge per arm rule")
     print(json.dumps(ev))
 
 
@@ -130,7 +137,7 @@ def cmd_prompt(a):
     values = {
         "upstream_pr": str(opened[-1]["pr"]) if opened else "?",
         "upstream_table": cell.t("stage.payments_clean"),
-        "consumer_tables": ", ".join(f"`{cell.t(f)}`" for f in scenarios.CONSUMERS),
+        "consumer_tables": "`, `".join(cell.t(f) for f in scenarios.CONSUMERS),  # cards wrap it in backticks
         "sandbox": str(cell.dir / "sandboxes" / a.role),
         "consumer_e1_anchor": cell.t("app.e1_export"),
         "pr_list": ", ".join(f"#{p}" for p in a.prs) if a.prs else "every open PR",
@@ -142,6 +149,9 @@ def cmd_prompt(a):
         raise SystemExit(f"unfilled placeholders in {a.role}: {left}")
     if "?" == values["upstream_pr"] and "{upstream_pr}" in (common.HERE / "agents" / f"{PROMPT_ROLES[a.role]}.md").read_text():
         raise SystemExit("no upstream PR opened in this cell yet")
+    if cell.arm == "A3":
+        import contracts
+        text += "\n" + contracts.AGENT_NOTE
     event(cell, "prompt", role=a.role, prs=a.prs)
     print(text)
 
@@ -164,6 +174,8 @@ def main():
     p.add_argument("--seed", type=int, default=7); p.add_argument("--slot", type=int, default=0); p.set_defaults(f=cmd_up)
     for name, f in (("open-upstream", cmd_open), ("merge-upstream", cmd_merge)):
         p = sub.add_parser(name); p.add_argument("cell"); p.add_argument("--step", type=int, default=0); p.set_defaults(f=f)
+        if name == "merge-upstream":
+            p.add_argument("--pr", default=None); p.add_argument("--reason", default="")
     p = sub.add_parser("human"); p.add_argument("cell"); p.add_argument("org", choices=["producer", "consumer"])
     p.add_argument("action", choices=["approve", "merge", "close", "update-branch"]); p.add_argument("pr")
     p.add_argument("--reason", default=""); p.set_defaults(f=cmd_human)

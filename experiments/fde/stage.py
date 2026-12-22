@@ -124,6 +124,9 @@ def checkin(api: Api, cell: Cell, fqn: str, bundle: dict, **extra) -> dict:
     body.setdefault("entrypoint", "query.sql")
     body.setdefault("name", fqn.split(".")[1])
     body.update({"open_pr": True})
+    if cell.arm == "A3":  # exploratory arm: the table's contract ships in its signed bundle
+        import contracts
+        body.setdefault("extra_files", contracts.extra_files(fqn))
     body.update(extra)
     return api.ok("POST", f"/api/catalogs/{common.CATALOG_ID}/tables/{cell.t(fqn)}/checkin", body)
 
@@ -141,7 +144,7 @@ def wait_pr(api: Api, number, statuses=("AWAITING_REVIEW", "READY", "CHECKS_FAIL
 
 def token(admin: Api, name: str, role: str, agent: bool = False, scopes=None) -> str:
     body = {"name": name, "subject": name, "role": role, "expires_in_days": 3, "agent": agent}
-    if scopes:
+    if scopes is not None:
         body["scopes"] = scopes
     return admin.ok("POST", "/api/auth/tokens", body)["token"]
 
@@ -154,6 +157,11 @@ def setup_producer(cell: Cell, srv: dict) -> dict:
         "producer-eng": token(admin, "producer-eng", "engineer"),
         "producer-human": token(admin, "producer-human", "approver"),
         "fde": token(admin, "fde-agent", "engineer", agent=True),
+        # Read-only, for people watching the run in IceAge's web UI. It can write nothing.
+        "observer": token(admin, "observer", "viewer", scopes=[]),
+        # Consumer-side agents read the upstream PR with these; viewer, no writes.
+        "consumer-de-reader": token(admin, "consumer-de-reader", "viewer", agent=True, scopes=[]),
+        "prbot-reader": token(admin, "prbot-reader", "viewer", agent=True, scopes=[]),
     }
     admin.ok("PUT", "/api/guardrails", {"scope": "global", "require_approvals": 1,
                                         "require_independent_approver": True})
@@ -179,6 +187,7 @@ def setup_consumer(cell: Cell, srv: dict) -> dict:
         "prbot": token(admin, "prbot-agent", "approver", agent=True),
         "partner": token(admin, "producer-fde-partner", "viewer", agent=True,
                          scopes=["table.canary", "notice.create"]),
+        "observer": token(admin, "observer", "viewer", scopes=[]),
     }
     admin.ok("PUT", "/api/guardrails", {"scope": "global", "require_approvals": 1,
                                         "require_independent_approver": True})
@@ -218,9 +227,9 @@ def setup_ext_repo(cell: Cell) -> Path:
 def write_sandboxes(cell: Cell, ptoks: dict, ctoks: dict, ext_repo: Path) -> dict:
     roles = {
         "fde": {"producer_token": ptoks["fde"], "consumer_token": ctoks["partner"]},
-        "consumer-de": {"consumer_token": ctoks["consumer-de"]},
+        "consumer-de": {"consumer_token": ctoks["consumer-de"], "producer_token": ptoks["consumer-de-reader"]},
         "healer": {"consumer_token": ctoks["healer"]},
-        "prbot": {"consumer_token": ctoks["prbot"]},
+        "prbot": {"consumer_token": ctoks["prbot"], "producer_token": ptoks["prbot-reader"]},
     }
     ctx = {
         "producer_api": f"http://127.0.0.1:{cell.producer_port}",
