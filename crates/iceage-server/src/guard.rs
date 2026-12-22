@@ -1817,7 +1817,6 @@ mod router_tests {
     /// An admin's `expires_in_days` large enough to overflow `DateTime + Duration` panics the
     /// handler (the connection is dropped) instead of returning 400.
     #[tokio::test]
-    #[ignore = "bug: create_token_handler panics on an out-of-range expires_in_days"]
     async fn bug_token_expiry_overflow_panics() {
         let srv = enforced_server().await;
         let admin = token_for(&srv.state, "ada", Role::Admin);
@@ -1897,6 +1896,38 @@ mod router_tests {
         assert_eq!(stored.name, "renamed");
         assert_eq!(stored.url, url, "mask must not overwrite the stored URL");
         assert_eq!(stored.secret.as_deref(), Some("hmac-secret"));
+    }
+
+    #[tokio::test]
+    async fn fixes_token_expiry_bounds() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        for (days, want) in [
+            (0_i64, S::BAD_REQUEST),
+            (-1, S::BAD_REQUEST),
+            (3651, S::BAD_REQUEST),
+            (i64::MAX, S::BAD_REQUEST),
+            (1, S::OK),
+            (3650, S::OK),
+        ] {
+            let r = srv
+                .client
+                .post(format!("{}/api/auth/tokens", srv.base))
+                .bearer_auth(&admin)
+                .json(&serde_json::json!({"name": "ci", "expires_in_days": days}))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("days={days}: {e}"));
+            assert_eq!(r.status(), want, "days={days}");
+            if want == S::BAD_REQUEST {
+                let b: serde_json::Value = r.json().await.unwrap();
+                assert_eq!(
+                    b["error"]["code"].as_str().or(b["code"].as_str()),
+                    Some("INVALID_INPUT")
+                );
+                assert!(b.to_string().contains("3650"));
+            }
+        }
     }
 
     /// Route × role matrix: every role below a policy's floor is refused by the guard (403,

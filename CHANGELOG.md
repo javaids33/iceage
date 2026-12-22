@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `POST /api/auth/tokens` returns 400 `INVALID_INPUT` when `expires_in_days` is outside 1 to 3650, instead of panicking on an overflowing value.
 - An Engineer can now close or reject only the pull requests they opened; closing someone else's PR returns 403 `FORBIDDEN`. Approvers and Admins can still close or reject any PR.
 
 ### Security
