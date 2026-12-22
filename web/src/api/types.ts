@@ -587,7 +587,13 @@ export interface AssetHealthItem {
 }
 
 export interface AssetHealthSummary {
-  overall_score: number;
+  /** null when every catalog was unreachable; show "unreachable", never a score. */
+  overall_score: number | null;
+  /** 'ok' | 'partial' (some tables errored or a catalog was unreachable) | 'unreachable' */
+  status?: 'ok' | 'partial' | 'unreachable';
+  errored_count?: number;
+  errors?: Array<{ catalog_id: string; asset_fqn: string; message: string }>;
+  unreachable_catalogs?: Array<{ catalog_id: string; error: string }>;
   total_assets: number;
   healthy_count: number;
   warning_count: number;

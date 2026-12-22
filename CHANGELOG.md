@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **Asset health no longer scores an unreachable catalog as healthy, and one bad table no longer aborts the run.** If listing a catalog's namespaces fails, the health result now has status `unreachable` with the redacted error, no score, and one deduplicated critical alert (`health_catalog_unreachable:<catalog>`). The API returns `overall_score: null` and the UI shows "unreachable". A table that fails to load or evaluate is reported in `errors` (status `partial`) and the run continues with the other tables; a table dropped mid-run (404) is skipped. Failures to raise health alerts are now logged instead of ignored.
 - **One health alert per asset, however the score moves.** The "Asset health degraded" alert used to carry the score in its title, and open alerts were matched by title, so every score change opened another alert and sent another webhook. It is now matched by asset (`health_degraded:<asset>`), with the score in the details. A repeat at the same severity updates the open alert quietly. A rise in severity (warning to critical) updates it and sends one new notification.
 - **Asset health no longer counts Iceberg tags as stale branches.** Tags such as release markers are long-lived by design. Before, a tag older than the branch age limit lowered the maintenance score and raised a stale-branch alert. Only refs of type `branch` (or with no type) are checked now.
 

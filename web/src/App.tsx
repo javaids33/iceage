@@ -604,7 +604,11 @@ export const App: React.FC = () => {
           try {
             const r = await api.evaluateAssetHealth(activeCatalogIdRef.current);
             setAssetHealth(r);
-            notify('ok', 'Asset health evaluated', `${r.overall_score}/100 across ${r.total_assets} assets`);
+            if (r.overall_score === null) {
+              notify('error', 'Catalog unreachable', 'Asset health could not be evaluated');
+            } else {
+              notify('ok', 'Asset health evaluated', `${r.overall_score}/100 across ${r.total_assets} assets`);
+            }
           } catch (err) {
             notify('error', 'Evaluation failed', describeApiError(err));
           }

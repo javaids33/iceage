@@ -4034,7 +4034,13 @@ impl From<iceage_storage::db::AssetHealthRecord> for AssetHealthItemDto {
 
 #[derive(Serialize)]
 struct AssetHealthSummaryDto {
-    overall_score: i64,
+    /// `null` when every evaluated catalog was unreachable: there is no score to show.
+    overall_score: Option<i64>,
+    /// `"ok"`, `"partial"` (some tables or namespaces errored) or `"unreachable"`.
+    status: String,
+    errored_count: usize,
+    errors: Vec<iceage_ops::health::HealthAssetError>,
+    unreachable_catalogs: Vec<UnreachableCatalogDto>,
     total_assets: usize,
     healthy_count: usize,
     warning_count: usize,
@@ -4042,9 +4048,31 @@ struct AssetHealthSummaryDto {
     assets: Vec<AssetHealthItemDto>,
 }
 
+#[derive(Serialize)]
+struct UnreachableCatalogDto {
+    catalog_id: String,
+    error: String,
+}
+
 fn map_health_summary(s: iceage_ops::health::HealthSummary) -> AssetHealthSummaryDto {
+    let unreachable = s.status == "unreachable";
     AssetHealthSummaryDto {
-        overall_score: s.average_score.round() as i64,
+        overall_score: if unreachable {
+            None
+        } else {
+            Some(s.average_score.round() as i64)
+        },
+        status: s.status.clone(),
+        errored_count: s.errors.len(),
+        errors: s.errors.clone(),
+        unreachable_catalogs: if unreachable {
+            vec![UnreachableCatalogDto {
+                catalog_id: s.catalog_id.clone(),
+                error: s.error.clone().unwrap_or_default(),
+            }]
+        } else {
+            Vec::new()
+        },
         total_assets: s.total_assets,
         healthy_count: s.healthy_count,
         warning_count: s.warning_count,
@@ -4090,6 +4118,9 @@ async fn evaluate_asset_health(
     let router = state.router()?;
     let keyring = state.keyring()?;
     let mut all_records = Vec::new();
+    let mut all_errors = Vec::new();
+    let mut unreachable_catalogs = Vec::new();
+    let mut evaluated_catalogs = 0usize;
     for cat in targets {
         let rest = state.rest_client(&cat);
         let sail = state.sail_client(&cat)?;
@@ -4104,11 +4135,35 @@ async fn evaluate_asset_health(
             now: None,
         };
         let summary = evaluate_catalog_health(&ctx).await?;
+        evaluated_catalogs += 1;
+        if summary.status == "unreachable" {
+            unreachable_catalogs.push(UnreachableCatalogDto {
+                catalog_id: summary.catalog_id.clone(),
+                error: summary.error.clone().unwrap_or_default(),
+            });
+        }
+        all_errors.extend(summary.errors);
         all_records.extend(summary.assets);
     }
 
     let combined = summarize_health("all", all_records);
-    Ok(Json(map_health_summary(combined)))
+    let mut dto = map_health_summary(combined);
+    let all_unreachable = evaluated_catalogs > 0 && unreachable_catalogs.len() == evaluated_catalogs;
+    dto.status = if all_unreachable {
+        "unreachable"
+    } else if !unreachable_catalogs.is_empty() || !all_errors.is_empty() {
+        "partial"
+    } else {
+        "ok"
+    }
+    .to_string();
+    if all_unreachable {
+        dto.overall_score = None;
+    }
+    dto.errored_count = all_errors.len();
+    dto.errors = all_errors;
+    dto.unreachable_catalogs = unreachable_catalogs;
+    Ok(Json(dto))
 }
 
 async fn get_asset_health_detail(
