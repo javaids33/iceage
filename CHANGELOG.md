@@ -1,6 +1,38 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 - 2026-12-21
+
+Fixes for the bugs found in the v0.1.2 code review, plus a few found while testing this release. Upgrade if you run an earlier version; several are security fixes.
+
+### Security
+
+- **GitOps export no longer writes webhook URL secrets.** A webhook `url` with any path, query, fragment or userinfo (Slack, Teams and Discord keep their secret in the path) is exported as `${ICEAGE_SECRET_WEBHOOK_<NAME>_URL}`; only a bare `scheme://host[:port]` is written as is. Import restores the URL from that variable, and accepts a placeholder in a webhook `url` only as the whole value.
+- **The storage router no longer reads or writes the server's own files for `file://` URIs.** With no
+  storage route configured, any `file://` URI, including a table location, manifest path or
+  statistics path taken from catalog metadata, resolved to the server's filesystem rooted at `/`.
+  Now an unrouted `file://` URI is refused with an error that says how to configure a route. **Upgrading:**
+  if you keep a warehouse on local disk, add a storage route with provider `local` and a `file://`
+  prefix, for example prefix `file:///data/warehouse` and config `{"root_path": "/data/warehouse"}`
+  (`root_path` defaults to the prefix path). Access is confined to that root: `..` segments and
+  symlinks that lead outside it are refused. `memory://` is unchanged.
+- `/api/webhooks` responses show a webhook URL only as scheme, host and port plus `/…#fp=<8 hex>`, a fingerprint of the stored URL, for every role. Slack and Teams webhooks keep their secret in the path, so the path, query and any userinfo are hidden. The stored URL is unchanged, and submitting the masked URL back on edit keeps the stored one.
+- In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
+- **Asset health no longer scores an unreachable catalog as healthy, and one bad table no longer aborts the run.** If listing a catalog's namespaces fails, the health result now has status `unreachable` with the redacted error, no score, and one deduplicated critical alert (`health_catalog_unreachable:<catalog>`), which is resolved automatically the next time the catalog answers. The API returns `overall_score: null` and the UI shows "unreachable". A table that fails to load or evaluate is reported in `errors` (status `partial`) and the run continues with the other tables; a table dropped mid-run (404) is skipped. Failures to raise health alerts are now logged instead of ignored.
+- **One health alert per asset, however the score moves.** The "Asset health degraded" alert used to carry the score in its title, and open alerts were matched by title, so every score change opened another alert and sent another webhook. It is now matched by asset (`health_degraded:<asset>`), with the score in the details. A repeat at the same severity updates the open alert quietly. A rise in severity (warning to critical) updates it and sends one new notification.
+- **Asset health no longer counts Iceberg tags as stale branches.** Tags such as release markers are long-lived by design. Before, a tag older than the branch age limit lowered the maintenance score and raised a stale-branch alert. Only refs of type `branch` (or with no type) are checked now.
+- With `--api-url`, the CLI now percent-encodes catalog, table, PR, channel, consumer and other ids and query values in request URLs. An id containing `/`, `?`, `#`, `%` or a space used to produce a wrong request.
+- `read_count_24h` on channel consumers is now a rolling 24-hour count, kept in hourly buckets (new table `channel_consumer_read_buckets`, created on open for existing databases). It used to only grow, so it showed lifetime reads. After upgrade, existing consumers show 0 until new reads arrive; `read_count_total` is unchanged.
+- The multi-statement SQL guard now ends a `--` comment at `\r` as Spark does, follows nested `/* */` comments, and honours `\"` in double-quoted strings, so a `;` hidden by a lexer mismatch is refused. `sql_assert` gates run through the same guard and are refused when they contain an unquoted `;`.
+- With `--api-url` set, `diff`, `run`, `pr ab`, `pr open --bundle`, `guardrails check` and `hooks test` now exit non-zero with an error. They used to run silently against the local state database and key, bypassing the server's access control.
+- **GitOps import resolves secret placeholders only in secret fields.** `${ICEAGE_SECRET_*}` was
+  substituted from the server environment in any field, so an admin-submitted bundle could copy an
+  environment secret into a route endpoint or webhook URL. Placeholders are now honoured only in
+  `credentials_json`, `auth_config_json`, webhook `secret` and secret-named keys of `config_json`.
+  Placeholders inside `config_json` strings are accepted only where export would have put one (URI
+  password, Bearer token, whole-value PAT or `whsec_`). Anywhere else the plan and the import fail
+  with the field path before anything is written.
+- **GitOps export no longer blanks raw PAT, `whsec_` and PEM values in non-secret keys.** The
+  placeholder was expanded as a regex replacement template and came out empty.
 
 ### Fixed
 
@@ -43,20 +75,6 @@
   multi-memory is turned off. WASI plugins in `iceage-ops` now share the same limiter, plus a
   wall-clock limit (the plugin timeout) and the `poll_oneoff` denial; before, they had only fuel.
 - A plugin gate now passes only when the plugin returns `status: "passed"`. A missing or unknown status, a malformed result or checks list, or any failed check now fails the gate with the reason in the plugin logs. Before, a missing status counted as passed.
-### Security
-
-- **GitOps export no longer writes webhook URL secrets.** A webhook `url` with any path, query, fragment or userinfo (Slack, Teams and Discord keep their secret in the path) is exported as `${ICEAGE_SECRET_WEBHOOK_<NAME>_URL}`; only a bare `scheme://host[:port]` is written as is. Import restores the URL from that variable, and accepts a placeholder in a webhook `url` only as the whole value.
-- **The storage router no longer reads or writes the server's own files for `file://` URIs.** With no
-  storage route configured, any `file://` URI, including a table location, manifest path or
-  statistics path taken from catalog metadata, resolved to the server's filesystem rooted at `/`.
-  Now an unrouted `file://` URI is refused with an error that says how to configure a route. **Upgrading:**
-  if you keep a warehouse on local disk, add a storage route with provider `local` and a `file://`
-  prefix, for example prefix `file:///data/warehouse` and config `{"root_path": "/data/warehouse"}`
-  (`root_path` defaults to the prefix path). Access is confined to that root: `..` segments and
-  symlinks that lead outside it are refused. `memory://` is unchanged.
-
-### Fixed
-
 - A storage route prefix now matches only on a path boundary. A route for `s3://bucket` used to also
   match `s3://bucket-other/...` and hand that bucket the first route's credentials and endpoint.
 - **A signed bundle copied from another table is no longer shown as verified code.** The commit
@@ -66,29 +84,6 @@
 - The Postgres and MySQL integration builders now quote and percent-encode the user, password, host and database they put in a connection string. A password containing a space, quote, backslash, `@`, `#`, `/`, `:`, `?` or `%` no longer breaks the connection or changes the host or parameters it points to.
 - `POST /api/auth/tokens` returns 400 `INVALID_INPUT` when `expires_in_days` is outside 1 to 3650, instead of panicking on an overflowing value.
 - An Engineer can now close or reject only the pull requests they opened; closing someone else's PR returns 403 `FORBIDDEN`. Approvers and Admins can still close or reject any PR.
-
-### Security
-
-- `/api/webhooks` responses show a webhook URL only as scheme, host and port plus `/…#fp=<8 hex>`, a fingerprint of the stored URL, for every role. Slack and Teams webhooks keep their secret in the path, so the path, query and any userinfo are hidden. The stored URL is unchanged, and submitting the masked URL back on edit keeps the stored one.
-- In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
-- **Asset health no longer scores an unreachable catalog as healthy, and one bad table no longer aborts the run.** If listing a catalog's namespaces fails, the health result now has status `unreachable` with the redacted error, no score, and one deduplicated critical alert (`health_catalog_unreachable:<catalog>`), which is resolved automatically the next time the catalog answers. The API returns `overall_score: null` and the UI shows "unreachable". A table that fails to load or evaluate is reported in `errors` (status `partial`) and the run continues with the other tables; a table dropped mid-run (404) is skipped. Failures to raise health alerts are now logged instead of ignored.
-- **One health alert per asset, however the score moves.** The "Asset health degraded" alert used to carry the score in its title, and open alerts were matched by title, so every score change opened another alert and sent another webhook. It is now matched by asset (`health_degraded:<asset>`), with the score in the details. A repeat at the same severity updates the open alert quietly. A rise in severity (warning to critical) updates it and sends one new notification.
-- **Asset health no longer counts Iceberg tags as stale branches.** Tags such as release markers are long-lived by design. Before, a tag older than the branch age limit lowered the maintenance score and raised a stale-branch alert. Only refs of type `branch` (or with no type) are checked now.
-- With `--api-url`, the CLI now percent-encodes catalog, table, PR, channel, consumer and other ids and query values in request URLs. An id containing `/`, `?`, `#`, `%` or a space used to produce a wrong request.
-- `read_count_24h` on channel consumers is now a rolling 24-hour count, kept in hourly buckets (new table `channel_consumer_read_buckets`, created on open for existing databases). It used to only grow, so it showed lifetime reads. After upgrade, existing consumers show 0 until new reads arrive; `read_count_total` is unchanged.
-- The multi-statement SQL guard now ends a `--` comment at `\r` as Spark does, follows nested `/* */` comments, and honours `\"` in double-quoted strings, so a `;` hidden by a lexer mismatch is refused. `sql_assert` gates run through the same guard and are refused when they contain an unquoted `;`.
-- With `--api-url` set, `diff`, `run`, `pr ab`, `pr open --bundle`, `guardrails check` and `hooks test` now exit non-zero with an error. They used to run silently against the local state database and key, bypassing the server's access control.
-### Security
-
-- **GitOps import resolves secret placeholders only in secret fields.** `${ICEAGE_SECRET_*}` was
-  substituted from the server environment in any field, so an admin-submitted bundle could copy an
-  environment secret into a route endpoint or webhook URL. Placeholders are now honoured only in
-  `credentials_json`, `auth_config_json`, webhook `secret` and secret-named keys of `config_json`.
-  Placeholders inside `config_json` strings are accepted only where export would have put one (URI
-  password, Bearer token, whole-value PAT or `whsec_`). Anywhere else the plan and the import fail
-  with the field path before anything is written.
-- **GitOps export no longer blanks raw PAT, `whsec_` and PEM values in non-secret keys.** The
-  placeholder was expanded as a regex replacement template and came out empty.
 
 ## 0.1.2 - 2026-12-21
 

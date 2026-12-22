@@ -8,9 +8,9 @@
 #   docker compose -f docker-compose.quickstart.yml up -d           # use ghcr.io/javaids33/iceage
 #                                                                   # (pulled if not on this machine)
 #
-# Pin the published image with ICEAGE_VERSION, e.g. `ICEAGE_VERSION=0.1.2` (tags: latest, 0, 0.1,
-# 0.1.2, 0.1.1, 0.1.0). The published image is v0.1.2; `--build` gives you main. v0.1.2 fixes the
-# role and audit gaps in the v0.1.1 security notice:
+# Pin the published image with ICEAGE_VERSION, e.g. `ICEAGE_VERSION=0.1.3` (tags: latest, 0, 0.1,
+# 0.1.3, 0.1.2, 0.1.1, 0.1.0). The published image is v0.1.3; `--build` gives you main. Run 0.1.2 or
+# later: it fixes the role and audit gaps in the v0.1.1 security notice:
 # https://github.com/javaids33/iceage/releases/tag/v0.1.1
 #
 # IceAge runs in dev_header auth mode here: no login, and anyone who can reach port 18095 can act

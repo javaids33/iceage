@@ -15,8 +15,8 @@ docker compose -f docker-compose.quickstart.yml up -d --build
 The first build compiles the Rust binary and the web UI inside Docker and takes several minutes.
 To skip it, leave out `--build`: Compose then uses the published
 `ghcr.io/javaids33/iceage:${ICEAGE_VERSION:-latest}` image, pulling it if it is not already on your
-machine (set `ICEAGE_VERSION=0.1.2` to pin a release), and only builds the small LakeSail image.
-The published image is v0.1.2; `--build` gives you `main`. v0.1.2 fixes the role and audit gaps
+machine (set `ICEAGE_VERSION=0.1.3` to pin a release), and only builds the small LakeSail image.
+The published image is v0.1.3; `--build` gives you `main`. Run 0.1.2 or later: it fixes the role and audit gaps
 described in the security notice on the
 [v0.1.1 release](https://github.com/javaids33/iceage/releases/tag/v0.1.1).
 

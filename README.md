@@ -72,14 +72,15 @@ shows an on-premises install and what a serverless version would take.
 
 ## Install
 
-- **Container image:** `ghcr.io/javaids33/iceage` (tags `latest`, `0`, `0.1`, `0.1.2`, `0.1.1`, `0.1.0`;
-  `latest`, `0` and `0.1` point to 0.1.2), public, no login needed:
-  `docker pull ghcr.io/javaids33/iceage:0.1.2`. From 0.1.1, the image run on its own needs an auth
+- **Container image:** `ghcr.io/javaids33/iceage` (tags `latest`, `0`, `0.1`, `0.1.3`, `0.1.2`, `0.1.1`, `0.1.0`;
+  `latest`, `0` and `0.1` point to 0.1.3), public, no login needed:
+  `docker pull ghcr.io/javaids33/iceage:0.1.3`. From 0.1.1, the image run on its own needs an auth
   setting before it starts (see [Security Model](#security-model)); the quickstart below sets it.
-- **Which version you get:** the published image is v0.1.2. Building with `--build` (as in
-  [Try it](#try-it)) gives you `main`. If you run v0.1.1 or v0.1.0, upgrade: v0.1.2 fixes the
+- **Which version you get:** the published image is v0.1.3. Building with `--build` (as in
+  [Try it](#try-it)) gives you `main`. If you run an earlier version, upgrade: v0.1.2 fixed the
   role and audit gaps described in the security notice on the
-  [v0.1.1 release](https://github.com/javaids33/iceage/releases/tag/v0.1.1).
+  [v0.1.1 release](https://github.com/javaids33/iceage/releases/tag/v0.1.1), and v0.1.3 fixes
+  further security and correctness bugs (see [CHANGELOG.md](CHANGELOG.md)).
 - **Binaries:** binaries for each release are attached on the
   [Releases page](https://github.com/javaids33/iceage/releases).
 - **From source:** see [Build and run from source](#2-build-and-run-from-source).
@@ -100,7 +101,7 @@ minutes. Later runs reuse the build cache.
 
 **Skip the build:** run `docker compose -f docker-compose.quickstart.yml up -d` without `--build`.
 Compose then uses the published `ghcr.io/javaids33/iceage:latest` image instead of compiling
-IceAge; set `ICEAGE_VERSION=0.1.2` to pin a release. If an image with that name is already on your
+IceAge; set `ICEAGE_VERSION=0.1.3` to pin a release. If an image with that name is already on your
 machine (including one you built with `--build`), Compose uses it; otherwise it pulls it. The small
 LakeSail image is still built locally (it installs `pysail` with pip).
 
