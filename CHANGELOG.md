@@ -59,6 +59,11 @@
   when its manifest targets a different table. They now report `TARGET_MISMATCH` (a warning in the
   UI), and the DAG no longer previews the bundle's first output when none targets the table.
 - The Postgres and MySQL integration builders now quote and percent-encode the user, password, host and database they put in a connection string. A password containing a space, quote, backslash, `@`, `#`, `/`, `:`, `?` or `%` no longer breaks the connection or changes the host or parameters it points to.
+- An Engineer can now close or reject only the pull requests they opened; closing someone else's PR returns 403 `FORBIDDEN`. Approvers and Admins can still close or reject any PR.
+
+### Security
+
+- In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
 
 ## 0.1.2 - 2026-12-21
 

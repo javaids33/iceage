@@ -28,7 +28,7 @@ Engineer, Approver and Admin. (`reviewer` and `maintainer` are accepted as names
 | Role | Can |
 |---|---|
 | Viewer | Read everything the API serves; run a read-only SQL preview; plan a GitOps import. |
-| Engineer | Open, update, recheck and close pull requests (including from a git repo); check in code; reproduce a table; trigger workflows; run integrations; create and advance migrations; manage release channels and consumers and send heartbeats; backport; evaluate asset health; ack and resolve alerts; export GitOps. |
+| Engineer | Open, update and recheck pull requests (including from a git repo); close or reject only the pull requests they opened (Approver and Admin may close or reject any); check in code; reproduce a table; trigger workflows; run integrations; create and advance migrations; manage release channels and consumers and send heartbeats; backport; evaluate asset health; ack and resolve alerts; export GitOps. |
 | Approver | Approve and merge pull requests; revert and hold tables; drop branches; promote and retire channels; retire migrations. |
 | Admin | Catalogs, storage routes, webhooks, plugins (discover, enable, run), workflow definitions, git repos, integrations (create, delete), signing keys, guardrails, hooks, tokens, role bindings, scheduler pause and resume, GitOps import, the demo seeder, and break-glass fast-forward. |
 
@@ -199,6 +199,15 @@ These `GET` routes need only a valid token (any role) and are not audited:
   with the `Host` header) is refused with 403 `CROSS_ORIGIN_REFUSED` and audited as `DENIED`.
   CORS alone does not stop a "simple" cross-site `POST` from being sent, and in `dev_header` mode
   such a request would run as the local admin.
+- In `dev_header` mode every request (reads included) is checked for its `Host`, also when
+  `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` exposes the bind (the quickstart container does). Accepted:
+  loopback names (`localhost`, `*.localhost`, `[::1]`, `127.0.0.0/8`), any IP literal, names in
+  `ICEAGE_DEV_ALLOWED_HOSTS` (comma-separated, port ignored) and hosts of origins in
+  `ICEAGE_CORS_ALLOWED_ORIGINS`. Anything else, including a missing `Host`, gets 403
+  `HOST_REFUSED`. This blocks DNS rebinding, where a page on an attacker's DNS name that resolves
+  to 127.0.0.1 sends matching `Origin` and `Host` and would otherwise pass the check above. A
+  rebound page's `Host` is never an IP literal, so LAN access by address keeps working. Enforced
+  mode is unaffected.
 - `ICEAGE_CORS_ALLOWED_ORIGINS` (comma-separated, for example
   `https://iceage.example.com,http://localhost:5173`) allows other origins, for both CORS and this
   check. `*` and `null` are ignored. Behind a proxy that rewrites `Host` or changes the port (for
