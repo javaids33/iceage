@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- In `dev_header` mode the API refuses requests whose `Host` is not a loopback name (403 `HOST_REFUSED`), which closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

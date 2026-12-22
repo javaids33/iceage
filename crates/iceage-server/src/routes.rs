@@ -265,6 +265,11 @@ pub fn build_router(state: AppState) -> Router {
         .layer(crate::guard::cors_layer(
             &crate::guard::allowed_origins_from_env(),
         ))
+        // Outermost: refuse non-loopback Host values in dev_header mode (DNS rebinding).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::guard::enforce_dev_host,
+        ))
         .with_state(state)
 }
 

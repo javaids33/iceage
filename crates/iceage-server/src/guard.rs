@@ -408,6 +408,68 @@ pub fn cors_layer(allowed: &[String]) -> tower_http::cors::CorsLayer {
         ])
 }
 
+/// True when `host` (a `Host` header value, with or without a port) names the loopback
+/// interface: `localhost`, any `*.localhost`, `[::1]`, or an address in 127.0.0.0/8.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ip, _)) => ip,
+            None => return false,
+        }
+    } else {
+        host.rsplit_once(':').map_or(host, |(n, _)| n)
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+    name.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Why a request's `Host` is refused in `dev_header` mode, or `None` when it is fine. DNS
+/// rebinding points an attacker's name at 127.0.0.1, so the browser sends matching `Origin` and
+/// `Host` and the cross-origin check passes; only the `Host` value gives it away. A request with
+/// no `Host` (not a browser) passes. Hosts listed (as origins) in [`CORS_ALLOWED_ORIGINS_ENV`]
+/// also pass.
+pub fn dev_host_refusal(headers: &axum::http::HeaderMap, allowed: &[String]) -> Option<String> {
+    let host = headers
+        .get(axum::http::header::HOST)?
+        .to_str()
+        .unwrap_or("")
+        .trim();
+    if is_loopback_host(host) {
+        return None;
+    }
+    let listed = allowed.iter().any(|o| {
+        o.strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://"))
+            .is_some_and(|a| a.eq_ignore_ascii_case(host))
+    });
+    if listed {
+        return None;
+    }
+    Some(format!(
+        "Host {host:?} refused: in dev_header auth mode the API answers only to loopback host          names (localhost, 127.0.0.1, [::1]), which blocks DNS rebinding. Use ICEAGE_AUTH_MODE=enforced          for other host names, or list the origin in {CORS_ALLOWED_ORIGINS_ENV}"
+    ))
+}
+
+/// Applies [`dev_host_refusal`] to every request (reads included, since a rebound page can read
+/// the responses) when the server runs in `dev_header` mode on a loopback bind. Enforced mode and
+/// the explicitly network-exposed dev bind (`ICEAGE_ALLOW_INSECURE_DEV_AUTH=1`) are unaffected.
+pub async fn enforce_dev_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if state.auth_config.mode == iceage_core::rbac::AuthMode::DevHeader
+        && !state.auth_config.dev_auth_network_exposed
+    {
+        if let Some(reason) = dev_host_refusal(req.headers(), &allowed_origins_from_env()) {
+            return ApiError::new(StatusCode::FORBIDDEN, "HOST_REFUSED", &reason).into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// Refuses a state-changing request that a browser sent from another site. CORS alone does not
 /// stop a "simple" cross-site `POST` from being sent, and in `dev_header` mode such a request
 /// would run as the local admin. Requests without an `Origin` header (curl, the CLI, servers) and
@@ -1551,7 +1613,6 @@ mod router_tests {
     /// treats it as same-origin and, in `dev_header` mode, the write runs as the local admin.
     /// The loopback-only bind does not help: the browser is on the loopback side.
     #[tokio::test]
-    #[ignore = "bug: cross_origin_refusal trusts Host; a DNS-rebound page writes as local admin"]
     async fn bug_dns_rebinding_passes_cross_origin_check_in_dev_mode() {
         let (base, port, state, _tmp) = dev_server().await;
         let rebound = format!("rebind.attacker.example:{port}");
@@ -1570,6 +1631,31 @@ mod router_tests {
             "foreign Host accepted (scheduler paused: {paused})"
         );
         assert!(!paused);
+    }
+
+    #[tokio::test]
+    async fn fixes_dev_mode_accepts_loopback_hosts() {
+        let (base, port, _state, _tmp) = dev_server().await;
+        for host in [
+            format!("localhost:{port}"),
+            format!("127.0.0.1:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            let resp = reqwest::Client::new()
+                .get(format!("{base}/api/healthz"))
+                .header("host", &host)
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(resp.status(), S::FORBIDDEN, "loopback host {host} refused");
+        }
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/api/healthz"))
+            .header("host", format!("rebind.attacker.example:{port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), S::FORBIDDEN, "foreign Host read accepted");
     }
 
     /// Webhook URLs are returned verbatim by `GET /api/webhooks`, which any token (Viewer) may
