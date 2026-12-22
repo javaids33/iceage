@@ -64,6 +64,8 @@
 ### Security
 
 - In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
+- **One health alert per asset, however the score moves.** The "Asset health degraded" alert used to carry the score in its title, and open alerts were matched by title, so every score change opened another alert and sent another webhook. It is now matched by asset (`health_degraded:<asset>`), with the score in the details. A repeat at the same severity updates the open alert quietly. A rise in severity (warning to critical) updates it and sends one new notification.
+- **Asset health no longer counts Iceberg tags as stale branches.** Tags such as release markers are long-lived by design. Before, a tag older than the branch age limit lowered the maintenance score and raised a stale-branch alert. Only refs of type `branch` (or with no type) are checked now.
 
 ## 0.1.2 - 2026-12-21
 

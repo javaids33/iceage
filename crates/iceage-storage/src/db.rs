@@ -1976,6 +1976,26 @@ jobs:
         Ok(rows)
     }
 
+    /// Refresh an existing alert in place (used when a deduplicated alert recurs).
+    pub fn update_alert_content(
+        &self,
+        id: &str,
+        severity: &str,
+        category: &str,
+        title: &str,
+        message: &str,
+        details_json: &serde_json::Value,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE alerts SET severity = ?2, category = ?3, title = ?4, message = ?5, details_json = ?6 WHERE id = ?1",
+                params![id, severity, category, title, message, details_json.to_string()],
+            )
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
     pub fn update_alert_status(&self, id: &str, status: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let resolved_at = if status == "RESOLVED" {

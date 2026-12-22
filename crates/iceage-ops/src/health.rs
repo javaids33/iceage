@@ -464,6 +464,11 @@ async fn evaluate_table_asset(
         if ref_name == "main" {
             continue;
         }
+        // Tags (release markers, audit points) are long-lived by design; only branches can be
+        // stale. An empty type counts as a branch, which is the Iceberg default for a ref.
+        if !(snap_ref.ref_type.is_empty() || snap_ref.ref_type == "branch") {
+            continue;
+        }
         if let Some(snap) = metadata.snapshot_by_id(snap_ref.snapshot_id) {
             let age_ms = now_ms.saturating_sub(snap.timestamp_ms);
             if age_ms > max_age_ms {
@@ -542,25 +547,28 @@ async fn evaluate_table_asset(
         } else {
             AlertCategory::Freshness
         };
-        alerts_to_emit.push(NewAlert {
-            severity: sev,
-            category: cat,
-            catalog_id: Some(ctx.catalog_id.to_string()),
-            asset_fqn: Some(fqn.to_string()),
-            title: format!("Asset health degraded on {fqn} (score {score}/100)"),
-            message: issues
-                .iter()
-                .map(|i| i.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; "),
-            details_json: serde_json::json!({
-                "score": score,
-                "freshness_score": freshness_score,
-                "quality_score": quality_score,
-                "contract_score": contract_score,
-                "maintenance_score": maintenance_score,
-            }),
-        });
+        alerts_to_emit.push(
+            NewAlert {
+                severity: sev,
+                category: cat,
+                catalog_id: Some(ctx.catalog_id.to_string()),
+                asset_fqn: Some(fqn.to_string()),
+                title: format!("Asset health degraded on {fqn}"),
+                message: issues
+                    .iter()
+                    .map(|i| i.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                details_json: serde_json::json!({
+                    "score": score,
+                    "freshness_score": freshness_score,
+                    "quality_score": quality_score,
+                    "contract_score": contract_score,
+                    "maintenance_score": maintenance_score,
+                }),
+            }
+            .with_dedup_key(format!("health_degraded:{fqn}")),
+        );
     }
 
     for alert in alerts_to_emit {
@@ -1691,7 +1699,6 @@ mod tests {
     /// Release tags (`create_tag`, e.g. `release_v1_0`) are long-lived by design; only branches
     /// can be "stale".
     #[tokio::test]
-    #[ignore = "bug: health counts Iceberg tags as stale branches (no ref_type check)"]
     async fn bug_health_flags_release_tags_as_stale_branches() {
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
@@ -1726,10 +1733,43 @@ mod tests {
         assert_eq!(rec.maintenance_score, 100);
     }
 
+    /// A ref with no type is a branch (the Iceberg default), so it can still be stale.
+    #[tokio::test]
+    async fn fixes_health_ref_without_type_counts_as_branch() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://warehouse/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 20, 0).unwrap();
+        let recent_ms = (now - Duration::minutes(2)).timestamp_millis();
+        let old_ms = (now - Duration::days(30)).timestamp_millis();
+        let mut meta = build_signed_mv_meta(
+            &router,
+            "mart.untyped",
+            &priv_hex,
+            None,
+            None,
+            &[100],
+            &[recent_ms],
+            Some(("old_ref", old_ms)),
+        )
+        .await;
+        meta.refs.get_mut("old_ref").unwrap().ref_type = String::new();
+        let rest_url =
+            spawn_health_mock_rest(HashMap::from([("mart.untyped".to_string(), meta)])).await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+
+        let summary = evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, now))
+            .await
+            .unwrap();
+        assert_eq!(summary.assets[0].stale_branches_count, 1);
+    }
+
     /// The "Asset health degraded" title embeds the score, and dedup keys on the title, so every
     /// score change opens another alert (and webhook) for the same asset while the first is open.
     #[tokio::test]
-    #[ignore = "bug: degraded-score alert re-fires on every score change (score is in the dedup title)"]
     async fn bug_health_degraded_alert_refires_when_score_changes() {
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);

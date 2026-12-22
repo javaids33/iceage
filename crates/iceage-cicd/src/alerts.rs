@@ -25,6 +25,14 @@ pub enum AlertSeverity {
 }
 
 impl AlertSeverity {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Info => 0,
+            Self::Warning => 1,
+            Self::Critical => 2,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Info => "info",
@@ -103,6 +111,31 @@ pub struct NewAlert {
     pub details_json: serde_json::Value,
 }
 
+/// Key in `details_json` that holds an optional stable dedup identity.
+const DEDUP_KEY_FIELD: &str = "dedup_key";
+
+impl NewAlert {
+    /// Give this alert a stable dedup identity, so `emit_and_deliver_dedup` matches open alerts
+    /// by `(catalog_id, asset_fqn, dedup_key)` instead of by title. Keep volatile values such as
+    /// scores out of the key.
+    pub fn with_dedup_key(mut self, key: impl Into<String>) -> Self {
+        if !self.details_json.is_object() {
+            self.details_json = serde_json::json!({});
+        }
+        if let Some(obj) = self.details_json.as_object_mut() {
+            obj.insert(
+                DEDUP_KEY_FIELD.into(),
+                serde_json::Value::String(key.into()),
+            );
+        }
+        self
+    }
+
+    fn dedup_key(&self) -> Option<&str> {
+        self.details_json.get(DEDUP_KEY_FIELD)?.as_str()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertWebhookRequest {
     #[serde(default)]
@@ -174,15 +207,51 @@ impl AlertEngine {
         Ok((record, deliveries))
     }
 
-    /// Persist and deliver a structured alert only if no `OPEN` alert with the same
-    /// `(catalog_id, asset_fqn, category, title)` already exists.
+    /// Persist and deliver a structured alert only if no `OPEN` alert with the same identity
+    /// already exists. The identity is `(catalog_id, asset_fqn, dedup_key)` when the alert has a
+    /// dedup key (see [`NewAlert::with_dedup_key`]), else `(catalog_id, asset_fqn, category, title)`.
+    ///
+    /// With a dedup key, a recurrence refreshes the open alert's severity, message and details.
+    /// It notifies again (and returns `Some`) only when the severity rose.
     pub async fn emit_and_deliver_dedup(
         &self,
         new_alert: NewAlert,
     ) -> Result<Option<(AlertRecord, Vec<WebhookDeliveryRecord>)>> {
-        let scrubbed_title = redact_secrets(&new_alert.title);
         let category_str = new_alert.category.as_str();
         let open_alerts = self.db.list_alerts(Some("OPEN"))?;
+        if let Some(key) = new_alert.dedup_key() {
+            let existing = open_alerts.iter().find(|a| {
+                a.catalog_id == new_alert.catalog_id
+                    && a.asset_fqn == new_alert.asset_fqn
+                    && a.details_json.get(DEDUP_KEY_FIELD).and_then(|v| v.as_str()) == Some(key)
+            });
+            let Some(existing) = existing else {
+                return Ok(Some(self.emit_and_deliver(new_alert).await?));
+            };
+            let escalated = AlertSeverity::parse(&existing.severity)
+                .map(|old| new_alert.severity.rank() > old.rank())
+                .unwrap_or(false);
+            let mut record = existing.clone();
+            record.severity = new_alert.severity.as_str().to_string();
+            record.category = category_str.to_string();
+            record.title = redact_secrets(&new_alert.title);
+            record.message = redact_secrets(&new_alert.message);
+            record.details_json = new_alert.details_json;
+            self.db.update_alert_content(
+                &record.id,
+                &record.severity,
+                &record.category,
+                &record.title,
+                &record.message,
+                &record.details_json,
+            )?;
+            if !escalated {
+                return Ok(None);
+            }
+            let deliveries = self.deliver_matching_webhooks(&record).await?;
+            return Ok(Some((record, deliveries)));
+        }
+        let scrubbed_title = redact_secrets(&new_alert.title);
         let duplicate = open_alerts.iter().any(|a| {
             a.catalog_id == new_alert.catalog_id
                 && a.asset_fqn == new_alert.asset_fqn
@@ -563,5 +632,122 @@ mod tests {
         let test_deliveries = engine.test_webhook(&wh.id).await.unwrap();
         assert_eq!(test_deliveries.len(), 1);
         assert_eq!(test_deliveries[0].http_status, Some(200));
+    }
+
+    async fn spawn_counting_webhook(engine: &AlertEngine) -> Arc<AtomicUsize> {
+        let state = MockReceiverState::default();
+        let attempts = state.attempts.clone();
+        let app = Router::new()
+            .route("/hook", post(mock_webhook_handler))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        engine
+            .upsert_webhook(UpsertWebhookRequest {
+                id: None,
+                name: "all".into(),
+                url: format!("http://{addr}/hook"),
+                secret: None,
+                events: vec!["*".into()],
+                enabled: true,
+            })
+            .unwrap();
+        attempts
+    }
+
+    fn health_alert(severity: AlertSeverity, score: i64) -> NewAlert {
+        NewAlert {
+            severity,
+            category: AlertCategory::Freshness,
+            catalog_id: Some("site-a".into()),
+            asset_fqn: Some("mart.decaying".into()),
+            title: "Asset health degraded on mart.decaying".into(),
+            message: format!("score {score}"),
+            details_json: serde_json::json!({ "score": score }),
+        }
+        .with_dedup_key("health_degraded:mart.decaying")
+    }
+
+    #[tokio::test]
+    async fn fixes_health_alert_escalates_once_on_severity_increase() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let engine = AlertEngine::new(db).with_backoff_ms([5, 5, 5]);
+        let hits = spawn_counting_webhook(&engine).await;
+
+        // First occurrence notifies.
+        assert!(engine
+            .emit_and_deliver_dedup(health_alert(AlertSeverity::Warning, 55))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Same severity, lower score: detail refreshed, no notification.
+        assert!(engine
+            .emit_and_deliver_dedup(health_alert(AlertSeverity::Warning, 45))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let open = engine.list_alerts(Some("OPEN")).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].details_json["score"], 45);
+
+        // Severity rises: same alert is updated and re-notified exactly once.
+        assert!(engine
+            .emit_and_deliver_dedup(health_alert(AlertSeverity::Critical, 30))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let open = engine.list_alerts(Some("OPEN")).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].severity, "critical");
+        assert_eq!(open[0].details_json["score"], 30);
+
+        // Staying critical is quiet.
+        assert!(engine
+            .emit_and_deliver_dedup(health_alert(AlertSeverity::Critical, 20))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(engine.list_alerts(Some("OPEN")).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fixes_other_alert_sources_still_dedup_by_title() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let engine = AlertEngine::new(db).with_backoff_ms([5, 5, 5]);
+        let hits = spawn_counting_webhook(&engine).await;
+        let plain = |title: &str, severity| NewAlert {
+            severity,
+            category: AlertCategory::Freshness,
+            catalog_id: Some("site-a".into()),
+            asset_fqn: Some("mart.x".into()),
+            title: title.into(),
+            message: "m".into(),
+            details_json: serde_json::json!({}),
+        };
+        let a = |t, sev| engine.emit_and_deliver_dedup(plain(t, sev));
+        assert!(a("Freshness SLA breach on mart.x", AlertSeverity::Warning)
+            .await
+            .unwrap()
+            .is_some());
+        // Same title, even at higher severity: still suppressed.
+        assert!(a("Freshness SLA breach on mart.x", AlertSeverity::Critical)
+            .await
+            .unwrap()
+            .is_none());
+        // Different title: a new alert.
+        assert!(a("Volume anomaly drop on mart.x", AlertSeverity::Warning)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(engine.list_alerts(Some("OPEN")).unwrap().len(), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }
