@@ -76,6 +76,58 @@ pub const RUN_PARTIAL_MAIN_MOVED: &str = "PARTIAL_MAIN_MOVED";
 /// The build succeeded but changed a target's column names or types, and the target's guardrail
 /// `schema_change_policy` is not `allow`: nothing was fast-forwarded, the table was put on hold.
 pub const RUN_SCHEMA_CHANGE_BLOCKED: &str = "SCHEMA_CHANGE_BLOCKED";
+/// Table property naming why the scheduler's schema gate put a table on hold. Only holds that
+/// carry this value are released automatically when a reviewed PR merges into the table.
+pub const HOLD_REASON_PROPERTY: &str = "iceage.hold_reason";
+pub const HOLD_REASON_SCHEMA_CHANGE: &str = "schema_change";
+
+/// Dedup key of the drift alert the schema gate raises for `fqn`.
+pub fn schema_gate_dedup_key(fqn: &str) -> String {
+    format!("schema_change_blocked:{fqn}")
+}
+
+/// After a reviewed PR merged: lift the hold the schema gate put on each target (and only that
+/// hold) and resolve the gate's drift alert. Returns the released targets.
+pub async fn release_schema_gate_holds(
+    ctx: &CicdContext<'_>,
+    targets: &[String],
+    pr_number: i64,
+) -> Vec<String> {
+    let mut released = Vec::new();
+    for t in targets {
+        let Ok(l) = ctx.rest.load_table_fqn(t).await else {
+            continue;
+        };
+        if l.metadata
+            .properties
+            .get(HOLD_REASON_PROPERTY)
+            .map(String::as_str)
+            != Some(HOLD_REASON_SCHEMA_CHANGE)
+        {
+            continue;
+        }
+        let removals = vec![
+            iceage_storage::iceberg::HOLD_PROPERTY.to_string(),
+            HOLD_REASON_PROPERTY.to_string(),
+        ];
+        if let Err(e) = ctx.rest.remove_properties(t, removals).await {
+            tracing::warn!(table = %t, "could not release schema-change hold: {e}");
+            continue;
+        }
+        let resolved = ctx
+            .alerts
+            .resolve_dedup(Some(ctx.catalog_id), Some(t), &schema_gate_dedup_key(t))
+            .unwrap_or(0);
+        tracing::info!(
+            table = %t,
+            alerts_resolved = resolved,
+            "schema-change hold released: reviewed PR #{pr_number} published the schema"
+        );
+        released.push(t.clone());
+    }
+    released
+}
+
 /// Reason of a run forced because a PR that fixed a failing table was merged.
 pub const REASON_FORCED_AFTER_FIX: &str = "forced_after_fix_merge";
 /// Consecutive main-moved discards after which the bundle backs off like a failing build.
@@ -643,24 +695,27 @@ pub async fn tick_schedules(
                 desc.join(" | ")
             );
             tracing::warn!(catalog = %ctx.catalog_id, targets = ?targets, "{msg}");
-            if let Err(e) = ctx.alerts.emit(NewAlert {
-                severity: AlertSeverity::Warning,
-                category: AlertCategory::Drift,
-                catalog_id: Some(ctx.catalog_id.to_string()),
-                asset_fqn: Some(primary.clone()),
-                title: format!(
-                    "Scheduled rebuild blocked: schema change on {}",
-                    targets.join(", ")
-                ),
-                message: msg.clone(),
-                details_json: serde_json::json!({
-                    "reason": reason,
-                    "changes": schema_changes.iter().map(|(t, a, r, c)| serde_json::json!({
-                        "target": t, "added": a, "removed": r, "retyped": c
-                    })).collect::<Vec<_>>(),
-                    "held": held,
-                }),
-            }) {
+            if let Err(e) = ctx.alerts.emit(
+                NewAlert {
+                    severity: AlertSeverity::Warning,
+                    category: AlertCategory::Drift,
+                    catalog_id: Some(ctx.catalog_id.to_string()),
+                    asset_fqn: Some(primary.clone()),
+                    title: format!(
+                        "Scheduled rebuild blocked: schema change on {}",
+                        targets.join(", ")
+                    ),
+                    message: msg.clone(),
+                    details_json: serde_json::json!({
+                        "reason": reason,
+                        "changes": schema_changes.iter().map(|(t, a, r, c)| serde_json::json!({
+                            "target": t, "added": a, "removed": r, "retyped": c
+                        })).collect::<Vec<_>>(),
+                        "held": held,
+                    }),
+                }
+                .with_dedup_key(schema_gate_dedup_key(&primary)),
+            ) {
                 tracing::warn!("failed to raise schema-change alert: {e}");
             }
             report.errors.push(format!("{}: {msg}", targets.join(",")));
@@ -1920,6 +1975,13 @@ for l in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
             "main did not move"
         );
         assert!(after.is_held());
+        assert_eq!(
+            after
+                .properties
+                .get(HOLD_REASON_PROPERTY)
+                .map(String::as_str),
+            Some(HOLD_REASON_SCHEMA_CHANGE)
+        );
         assert_eq!(f.refs().await, vec!["main"], "build branch dropped");
         let runs =
             f.db.list_scheduled_runs(Some("site-b"), Some("mart.dst"), 10)

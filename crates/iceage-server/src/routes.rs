@@ -1894,8 +1894,14 @@ async fn set_hold_handler(
         props.insert(HOLD_PROPERTY.to_string(), "true".to_string());
         rest.set_properties(&fqn, props).await?;
     } else {
-        rest.remove_properties(&fqn, vec![HOLD_PROPERTY.to_string()])
-            .await?;
+        rest.remove_properties(
+            &fqn,
+            vec![
+                HOLD_PROPERTY.to_string(),
+                iceage_cicd::scheduler::HOLD_REASON_PROPERTY.to_string(),
+            ],
+        )
+        .await?;
     }
     record_audit(
         &state,

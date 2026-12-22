@@ -85,6 +85,12 @@ Verdict key: **works** (ran it, did what it says), **partly** (runs, with the pr
   target's guardrail `schema_change_policy` is `allow`. The run is recorded as
   `SCHEMA_CHANGE_BLOCKED`, the table is put on hold, and one drift alert (warning) lists the
   added, removed and retyped columns and says a reviewed PR is needed.
+- The gate sets two table properties: `table-code.hold=true` and `iceage.hold_reason=schema_change`.
+  When a PR merges into a table carrying that reason, `merge_pr` removes both properties and
+  resolves the gate's drift alert (the log says the reviewed PR #N published the schema); the next
+  scheduled build compares against the new `main`. Holds without that reason (post-merge check,
+  revert, manual) are never released by a merge. The manual release
+  (`POST /tables/{fqn}/hold {hold:false}`) removes the reason property too.
 
 ## 3. Live run (measured)
 
