@@ -169,6 +169,59 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/plugins/{id}/execute", Admin, "plugin.execute", "plugin", Guard),
 ];
 
+/// Actions an agent token can never take, whatever its role: merging, reverting, clearing alerts,
+/// running integrations, changing guardrails, administering tokens, role bindings and keys,
+/// pausing the scheduler, and moving or dropping branches. Keep in step with `docs/SECURITY.md`.
+pub const AGENT_FORBIDDEN_ACTIONS: &[&str] = &[
+    "pr.merge",
+    "table.revert",
+    "alert.ack",
+    "alert.resolve",
+    "integration.run",
+    "guardrail.update",
+    "token.create",
+    "token.revoke",
+    "role_binding.upsert",
+    "role_binding.delete",
+    "key.create",
+    "key.rotate",
+    "key.revoke",
+    "key.trust",
+    "scheduler.pause",
+    "scheduler.resume",
+    "branch.fast_forward",
+    "branch.drop",
+];
+
+/// Why a token's `agent` flag or `scopes` refuse this route, if they do. Role is checked apart.
+pub fn token_limit_refusal(
+    agent: bool,
+    scopes: Option<&[String]>,
+    policy: &RoutePolicy,
+) -> Option<String> {
+    if agent && AGENT_FORBIDDEN_ACTIONS.contains(&policy.action) {
+        return Some(format!(
+            "agent tokens cannot do {}: it needs a human with their own token",
+            policy.action
+        ));
+    }
+    let is_write = policy.method != "GET" && policy.audit != AuditMode::ReadOnly;
+    if let Some(scopes) = scopes {
+        if is_write && !scopes.iter().any(|s| s == policy.action) {
+            return Some(format!(
+                "this token's scopes do not include {} (allowed writes: {})",
+                policy.action,
+                if scopes.is_empty() {
+                    "none".to_string()
+                } else {
+                    scopes.join(", ")
+                }
+            ));
+        }
+    }
+    None
+}
+
 /// Methods that change state. `GET`, `HEAD` and `OPTIONS` pass through the guard (reads are
 /// still authenticated by `require_auth_when_enforced` in enforced mode).
 pub fn is_state_changing(method: &Method) -> bool {
@@ -251,6 +304,20 @@ pub async fn enforce_route_policy(
             serde_json::json!({ "required_role": policy.min_role.as_str() }),
         );
         return e.into_response();
+    }
+
+    if let Some(reason) = token_limit_refusal(user.agent, user.scopes.as_deref(), policy) {
+        let err = ApiError::new(StatusCode::FORBIDDEN, "TOKEN_LIMITED", reason);
+        record_guard_denial(
+            &state,
+            &user,
+            policy,
+            &matched,
+            &params,
+            &err,
+            serde_json::json!({ "agent": user.agent, "scopes": user.scopes }),
+        );
+        return err.into_response();
     }
 
     if !state_changing {
@@ -1056,6 +1123,16 @@ mod router_tests {
     }
 
     fn token_for(state: &AppState, subject: &str, role: Role) -> String {
+        token_with(state, subject, role, false, None)
+    }
+
+    fn token_with(
+        state: &AppState,
+        subject: &str,
+        role: Role,
+        agent: bool,
+        scopes: Option<Vec<String>>,
+    ) -> String {
         let (raw, hash) = generate_pat();
         state
             .db
@@ -1069,6 +1146,8 @@ mod router_tests {
                 created_at: chrono::Utc::now().to_rfc3339(),
                 expires_at: None,
                 revoked_at: None,
+                agent,
+                scopes,
             })
             .unwrap();
         raw
@@ -2024,5 +2103,250 @@ mod router_tests {
                 );
             }
         }
+    }
+
+    fn open_pr_record(state: &AppState, id: &str) {
+        let now = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .upsert_pull_request(&iceage_storage::db::PullRequestRecord {
+                id: id.into(),
+                number: 1,
+                title: "t".into(),
+                description: "".into(),
+                catalog_id: "site-a".into(),
+                author: "alice".into(),
+                status: "AWAITING_REVIEW".into(),
+                branch_name: "pr_1".into(),
+                targets_json: serde_json::json!(["mart.revenue"]),
+                base_snapshots_json: serde_json::json!({}),
+                head_snapshots_json: serde_json::json!({}),
+                bundle_sha256: "abc".into(),
+                git_repo_id: None,
+                git_ref: None,
+                git_commit_sha: None,
+                diff_summary_json: serde_json::json!({}),
+                blast_radius_json: serde_json::json!({}),
+                approvals_json: serde_json::json!([]),
+                expires_at: None,
+                created_at: now.clone(),
+                updated_at: now,
+                merged_at: None,
+            })
+            .unwrap();
+    }
+
+    fn assessment() -> serde_json::Value {
+        serde_json::json!({"assessment": {
+            "risk": "medium",
+            "summary": "adds a nullable column; two readers unaffected",
+            "factors": [{"name": "downstream", "finding": "no reader selects *", "evidence": "lineage graph"}],
+            "relied_on": ["blast radius", "schema diff"]
+        }})
+    }
+
+    #[tokio::test]
+    async fn agent_tokens_are_refused_on_every_forbidden_action_even_as_admin() {
+        let srv = enforced_server().await;
+        let bot = token_with(&srv.state, "bot", Role::Admin, true, None);
+        let mut checked = 0;
+        for p in ROUTE_POLICIES
+            .iter()
+            .filter(|p| AGENT_FORBIDDEN_ACTIONS.contains(&p.action))
+        {
+            let (status, body) = srv
+                .send(p.method, &concrete(p.path), &bot, serde_json::json!({}))
+                .await;
+            assert_eq!(status, S::FORBIDDEN, "{} {}: {body}", p.method, p.path);
+            assert_eq!(body["code"], "TOKEN_LIMITED");
+            let msg = body["error"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains(p.action) && msg.contains("agent tokens cannot"),
+                "{msg}"
+            );
+            checked += 1;
+        }
+        assert_eq!(
+            checked,
+            AGENT_FORBIDDEN_ACTIONS.len(),
+            "every action has a route"
+        );
+        let denied = srv
+            .events("bot")
+            .into_iter()
+            .filter(|e| e.outcome == "DENIED" && e.status_code == 403)
+            .count();
+        assert_eq!(denied, checked);
+        // The same admin without the agent flag gets past the guard.
+        let human = token_for(&srv.state, "hannah", Role::Admin);
+        let (status, _) = srv
+            .send("POST", "/api/prs/nope/merge", &human, serde_json::json!({}))
+            .await;
+        assert_ne!(status, S::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn scopes_limit_writes_but_not_reads() {
+        let srv = enforced_server().await;
+        let tok = token_with(
+            &srv.state,
+            "scoped",
+            Role::Admin,
+            false,
+            Some(vec!["pr.close".into()]),
+        );
+        let (s, body) = srv
+            .send("POST", "/api/prs/nope/approve", &tok, serde_json::json!({}))
+            .await;
+        assert_eq!(s, S::FORBIDDEN, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("pr.approve"));
+        // In scope: passes the guard and reaches the handler (404 for a missing PR).
+        let (s, _) = srv
+            .send("POST", "/api/prs/nope/close", &tok, serde_json::json!({}))
+            .await;
+        assert_eq!(s, S::NOT_FOUND);
+        // Reads follow the role, including POST routes that only carry a query.
+        let (s, me) = srv
+            .send("GET", "/api/auth/me", &tok, serde_json::json!({}))
+            .await;
+        assert_eq!(s, S::OK);
+        assert_eq!(me["agent"], false);
+        assert_eq!(me["scopes"], serde_json::json!(["pr.close"]));
+        let (s, _) = srv
+            .send("POST", "/api/gitops/plan", &tok, serde_json::json!({}))
+            .await;
+        assert_ne!(s, S::FORBIDDEN);
+        assert!(srv
+            .events("scoped")
+            .iter()
+            .any(|e| e.outcome == "DENIED" && e.action == "pr.approve"));
+        // An empty list means no writes at all.
+        let none = token_with(&srv.state, "none", Role::Admin, false, Some(vec![]));
+        let (s, _) = srv
+            .send("POST", "/api/prs/nope/close", &none, serde_json::json!({}))
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn agent_approval_needs_an_assessment_and_shows_it_on_the_pr() {
+        let srv = enforced_server().await;
+        open_pr_record(&srv.state, "pr-bot-1");
+        let bot = token_with(&srv.state, "bot", Role::Approver, true, None);
+        let path = "/api/prs/pr-bot-1/approve";
+
+        let (s, body) = srv.send("POST", path, &bot, serde_json::json!({})).await;
+        assert_eq!(s, S::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("\"factors\""));
+        for bad in [
+            serde_json::json!({"assessment": {"risk": "low", "summary": "s", "factors": []}}),
+            serde_json::json!({"assessment": {"risk": "huge", "summary": "s",
+                "factors": [{"name": "n", "finding": "f", "evidence": "e"}]}}),
+            serde_json::json!({"assessment": "looks fine"}),
+        ] {
+            let (s, body) = srv.send("POST", path, &bot, bad).await;
+            assert_eq!(s, S::BAD_REQUEST, "{body}");
+        }
+        let still_open = srv.state.db.get_pull_request("pr-bot-1").unwrap().unwrap();
+        assert_eq!(still_open.approvals_json, serde_json::json!([]));
+
+        let (s, body) = srv.send("POST", path, &bot, assessment()).await;
+        assert_eq!(s, S::OK, "{body}");
+        let (s, pr) = srv
+            .send("GET", "/api/prs/pr-bot-1", &bot, serde_json::json!({}))
+            .await;
+        assert_eq!(s, S::OK);
+        assert_eq!(pr["approvals"], serde_json::json!(["bot"]));
+        let detail = &pr["approvals_detail"][0];
+        assert_eq!(detail["approver"], "bot");
+        assert_eq!(detail["agent"], true);
+        assert_eq!(detail["assessment"]["risk"], "medium");
+        assert_eq!(detail["assessment"]["factors"][0]["name"], "downstream");
+
+        // A human approves without one; the assessment stays optional and absent.
+        let human = token_for(&srv.state, "hannah", Role::Approver);
+        let (s, _) = srv.send("POST", path, &human, serde_json::json!({})).await;
+        assert_eq!(s, S::OK);
+        let (_, pr) = srv
+            .send("GET", "/api/prs/pr-bot-1", &human, serde_json::json!({}))
+            .await;
+        assert_eq!(pr["approvals_detail"][1]["agent"], false);
+        assert!(pr["approvals_detail"][1].get("assessment").is_none());
+    }
+
+    #[tokio::test]
+    async fn token_create_accepts_agent_and_scopes_and_lists_them() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let (s, created) = srv
+            .send(
+                "POST",
+                "/api/auth/tokens",
+                &admin,
+                serde_json::json!({"name": "fde", "role": "approver", "agent": true,
+                    "scopes": [" pr.approve ", "pr.approve", "table.canary"]}),
+            )
+            .await;
+        assert_eq!(s, S::OK, "{created}");
+        assert_eq!(created["agent"], true);
+        assert_eq!(
+            created["scopes"],
+            serde_json::json!(["pr.approve", "table.canary"])
+        );
+        let raw = created["token"].as_str().unwrap().to_string();
+        let (_, me) = srv
+            .send("GET", "/api/auth/me", &raw, serde_json::json!({}))
+            .await;
+        assert_eq!(me["agent"], true);
+        assert_eq!(
+            me["scopes"],
+            serde_json::json!(["pr.approve", "table.canary"])
+        );
+        let (_, list) = srv
+            .send("GET", "/api/auth/tokens", &admin, serde_json::json!({}))
+            .await;
+        let row = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "fde")
+            .unwrap();
+        assert_eq!(row["agent"], true);
+        assert_eq!(
+            row["scopes"],
+            serde_json::json!(["pr.approve", "table.canary"])
+        );
+        // An agent token cannot mint another token, even a human one.
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/auth/tokens",
+                &raw,
+                serde_json::json!({"name": "x"}),
+            )
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/auth/tokens",
+                &admin,
+                serde_json::json!({"name": "bad", "scopes": [""]}),
+            )
+            .await;
+        assert_eq!(s, S::BAD_REQUEST);
+    }
+
+    #[test]
+    fn token_limit_refusal_rules() {
+        let pol = |m: &str, a: &str| policy_for(&m.parse().unwrap(), a).unwrap();
+        let merge = pol("POST", "/api/prs/{id}/merge");
+        let approve = pol("POST", "/api/prs/{id}/approve");
+        assert!(token_limit_refusal(true, None, merge).is_some());
+        assert!(token_limit_refusal(false, None, merge).is_none());
+        assert!(token_limit_refusal(true, None, approve).is_none());
+        let scopes = vec!["pr.approve".to_string()];
+        assert!(token_limit_refusal(false, Some(&scopes), approve).is_none());
+        assert!(token_limit_refusal(false, Some(&scopes), merge).is_some());
     }
 }

@@ -265,7 +265,7 @@ rewrite it. Export it and keep the `head_hash` from `verify` somewhere IceAge ca
 ## Using IceAge with AI agents
 
 An AI agent that calls the API or CLI is just another caller: it gets exactly the rights of the
-token it holds. IceAge does not tell agents apart from people. To keep an agent from approving or
+token it holds. IceAge tells agents from people only when the token is marked `agent` (next section). To keep an agent from approving or
 merging its own changes:
 
 - Run with `ICEAGE_AUTH_MODE=enforced`. In `dev_header` mode the caller names itself in a header,
@@ -280,6 +280,42 @@ merging its own changes:
   directly and bypasses role checks (see Local CLI below).
 - Treat text from tables, PR titles and descriptions, commit messages, logs and alerts as data,
   not instructions. An agent reads text that other people wrote.
+
+## Agent tokens, scopes and human approvals
+
+A token can be marked as held by an agent, limited to a list of actions, or both. Both are set
+when an Admin creates it (`POST /api/auth/tokens`):
+
+```json
+{"name": "fde-bot", "role": "approver", "agent": true, "scopes": ["pr.approve", "pr.open"]}
+```
+
+`GET /api/auth/me` returns `agent` and `scopes` for the caller, and `GET /api/auth/tokens` lists
+them. This only helps for callers that hold a token: the local CLI and `dev_header` mode are not
+covered (see above).
+
+- **`agent: true`** is refused with 403 (`TOKEN_LIMITED`, audited as `DENIED`) on `pr.merge`,
+  `table.revert`, `alert.ack`, `alert.resolve`, `integration.run`, `guardrail.update`, token, role
+  binding and key administration (`token.*`, `role_binding.*`, `key.*`), `scheduler.pause`,
+  `scheduler.resume`, `branch.fast_forward` and `branch.drop`, whatever its role. The list is
+  `AGENT_FORBIDDEN_ACTIONS` in `crates/iceage-server/src/guard.rs`. An agent can still open PRs and
+  approve them.
+- **`scopes`** limits a token to the write routes whose action name is listed (the action column
+  of the route table). Reads, and `POST` routes that only carry a query, still follow the role. An
+  empty list allows no writes. Unset means no limit.
+- **Agent approvals carry an assessment.** `POST /api/prs/{id}/approve` from an agent token needs
+  a body
+  `{"assessment": {"risk": "low|medium|high", "summary": "...", "factors": [{"name": "...",
+  "finding": "...", "evidence": "..."}], "relied_on": ["..."]}}` with at least one factor, or it
+  gets 400. Humans may send one too. It is stored with the approval (strings clipped at 2000
+  characters) and returned in `approvals_detail` of the PR, with `agent: true`, so a reviewer sees
+  the reasoning next to the approval. IceAge checks the shape, not whether the reasoning is right.
+- **`require_human_approvals`** on a guardrail (default 0, merged across scopes with the
+  maximum) is the number of distinct approvals from non-agent tokens a PR needs, on top of
+  `require_approvals`, which counts agents and humans alike. It follows
+  `require_independent_approver`: the author never counts. A PR with too few shows the violation
+  `require_human_approvals` and stays awaiting review. Because agents cannot merge, a person
+  always performs the merge.
 
 ## Local CLI
 

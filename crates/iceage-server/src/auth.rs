@@ -64,6 +64,8 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
                             role: Role::Admin,
                             auth_method: "bootstrap_token".to_string(),
                             token_id: None,
+                            agent: false,
+                            scopes: None,
                         }));
                     }
                 }
@@ -87,6 +89,8 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
                     role,
                     auth_method: "pat".to_string(),
                     token_id: Some(rec.id),
+                    agent: rec.agent,
+                    scopes: rec.scopes,
                 }));
             }
         }
@@ -126,6 +130,8 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
                 role,
                 auth_method: "dev_header".to_string(),
                 token_id: None,
+                agent: false,
+                scopes: None,
             }));
         }
 
@@ -278,6 +284,8 @@ mod approver_tests {
             role: Role::Approver,
             auth_method: method.into(),
             token_id: None,
+            agent: false,
+            scopes: None,
         })
     }
 

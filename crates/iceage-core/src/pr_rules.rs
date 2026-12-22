@@ -28,6 +28,76 @@ pub struct Approval {
     pub approver: String,
     #[serde(default)]
     pub approved_at: Option<String>,
+    /// The approver's token was an agent token.
+    #[serde(default)]
+    pub agent: bool,
+    /// The structured impact assessment given with the approval (required from agents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<Assessment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssessmentFactor {
+    pub name: String,
+    pub finding: String,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+/// Impact assessment attached to an approval: what the approver weighed before approving.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Assessment {
+    pub risk: String,
+    pub summary: String,
+    pub factors: Vec<AssessmentFactor>,
+    #[serde(default)]
+    pub relied_on: Vec<String>,
+}
+
+const MAX_ASSESSMENT_TEXT: usize = 2000;
+const MAX_ASSESSMENT_FACTORS: usize = 20;
+const MAX_ASSESSMENT_RELIED_ON: usize = 20;
+pub const ASSESSMENT_SHAPE: &str = r#"{"assessment": {"risk": "low"|"medium"|"high", "summary": string, "factors": [{"name": string, "finding": string, "evidence": string}], "relied_on": [string]}} with at least one factor"#;
+
+fn clip(s: &str) -> String {
+    s.trim().chars().take(MAX_ASSESSMENT_TEXT).collect()
+}
+
+impl Assessment {
+    /// Check the shape and clip long strings. `risk` is lower-cased.
+    pub fn validated(mut self) -> Result<Self> {
+        self.risk = self.risk.trim().to_ascii_lowercase();
+        if !matches!(self.risk.as_str(), "low" | "medium" | "high") {
+            return Err(IceAgeError::InvalidInput(format!(
+                "assessment.risk must be low, medium or high; expected {ASSESSMENT_SHAPE}"
+            )));
+        }
+        self.summary = clip(&self.summary);
+        if self.summary.is_empty() {
+            return Err(IceAgeError::InvalidInput(format!(
+                "assessment.summary cannot be empty; expected {ASSESSMENT_SHAPE}"
+            )));
+        }
+        if self.factors.is_empty() {
+            return Err(IceAgeError::InvalidInput(format!(
+                "assessment needs at least one factor; expected {ASSESSMENT_SHAPE}"
+            )));
+        }
+        self.factors.truncate(MAX_ASSESSMENT_FACTORS);
+        for f in &mut self.factors {
+            f.name = clip(&f.name);
+            f.finding = clip(&f.finding);
+            f.evidence = clip(&f.evidence);
+            if f.name.is_empty() || f.finding.is_empty() {
+                return Err(IceAgeError::InvalidInput(format!(
+                    "every assessment factor needs a name and a finding; expected {ASSESSMENT_SHAPE}"
+                )));
+            }
+        }
+        self.relied_on.truncate(MAX_ASSESSMENT_RELIED_ON);
+        self.relied_on = self.relied_on.iter().map(|s| clip(s)).collect();
+        Ok(self)
+    }
 }
 
 pub fn parse_approvals(v: &serde_json::Value) -> Vec<Approval> {
@@ -39,12 +109,23 @@ pub fn parse_approvals(v: &serde_json::Value) -> Vec<Approval> {
                     serde_json::Value::String(s) => Some(Approval {
                         approver: s.clone(),
                         approved_at: None,
+                        agent: false,
+                        assessment: None,
                     }),
                     other => serde_json::from_value::<Approval>(other.clone()).ok(),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Names of the approvers whose token was an agent token.
+pub fn agent_approver_names(v: &serde_json::Value) -> Vec<String> {
+    parse_approvals(v)
+        .into_iter()
+        .filter(|a| a.agent)
+        .map(|a| a.approver)
+        .collect()
 }
 
 pub fn approver_names(v: &serde_json::Value) -> Vec<String> {
@@ -132,4 +213,70 @@ pub fn unified_diff(label_a: &str, text_a: &str, label_b: &str, text_b: &str) ->
         j += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod assessment_tests {
+    use super::*;
+
+    fn good() -> Assessment {
+        Assessment {
+            risk: " HIGH ".into(),
+            summary: "drops a column".into(),
+            factors: vec![AssessmentFactor {
+                name: "downstream".into(),
+                finding: "2 tables read it".into(),
+                evidence: "lineage".into(),
+            }],
+            relied_on: vec!["blast radius".into()],
+        }
+    }
+
+    #[test]
+    fn valid_assessment_is_normalised() {
+        assert_eq!(good().validated().unwrap().risk, "high");
+    }
+
+    #[test]
+    fn bad_shapes_are_refused_with_the_expected_shape() {
+        let mut a = good();
+        a.risk = "scary".into();
+        assert!(a
+            .validated()
+            .unwrap_err()
+            .to_string()
+            .contains("low, medium or high"));
+        let mut a = good();
+        a.factors.clear();
+        assert!(a
+            .validated()
+            .unwrap_err()
+            .to_string()
+            .contains("at least one factor"));
+        let mut a = good();
+        a.summary = "  ".into();
+        assert!(a.validated().is_err());
+    }
+
+    #[test]
+    fn long_strings_are_clipped() {
+        let mut a = good();
+        a.summary = "x".repeat(10_000);
+        a.factors[0].evidence = "y".repeat(10_000);
+        let a = a.validated().unwrap();
+        assert_eq!(a.summary.chars().count(), MAX_ASSESSMENT_TEXT);
+        assert_eq!(a.factors[0].evidence.chars().count(), MAX_ASSESSMENT_TEXT);
+    }
+
+    #[test]
+    fn old_approvals_parse_as_human_without_assessment() {
+        let v = serde_json::json!(["bob", {"approver": "carol", "approved_at": "t"},
+            {"approver": "bot", "agent": true, "assessment": good()}]);
+        let all = parse_approvals(&v);
+        assert!(all
+            .iter()
+            .take(2)
+            .all(|a| !a.agent && a.assessment.is_none()));
+        assert_eq!(agent_approver_names(&v), vec!["bot"]);
+    }
 }
