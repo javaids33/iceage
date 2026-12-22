@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The multi-statement SQL guard now ends a `--` comment at `\r` as Spark does, follows nested `/* */` comments, and honours `\"` in double-quoted strings, so a `;` hidden by a lexer mismatch is refused. `sql_assert` gates run through the same guard and are refused when they contain an unquoted `;`.
 - With `--api-url` set, `diff`, `run`, `pr ab`, `pr open --bundle`, `guardrails check` and `hooks test` now exit non-zero with an error. They used to run silently against the local state database and key, bypassing the server's access control.
 
 ## 0.1.2 - 2026-12-21
