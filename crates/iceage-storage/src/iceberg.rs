@@ -276,6 +276,25 @@ impl NoCodeReason {
     }
 }
 
+/// Commit requirement the REST spec uses to assert that a ref does not exist.
+fn absent_ref_requirement(ref_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "assert-ref-snapshot-id",
+        "ref": ref_name,
+        "snapshot-id": serde_json::Value::Null,
+    })
+}
+
+/// Say what a 409 on a create-ref commit means; other errors pass through.
+fn ref_exists_conflict(e: IceAgeError, kind: &str, name: &str, fqn: &str) -> IceAgeError {
+    match e {
+        IceAgeError::Conflict(msg) => IceAgeError::Conflict(format!(
+            "{kind} {name:?} already exists on {fqn} (or was created concurrently); nothing was changed ({msg})"
+        )),
+        other => other,
+    }
+}
+
 /// Percent-encode one URL path segment: everything but the RFC 3986 unreserved characters.
 pub(crate) fn percent_encode_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
@@ -810,7 +829,9 @@ impl IcebergRestClient {
                 ))
             })?;
         let req = CommitTableRequest {
-            requirements: vec![],
+            // `snapshot-id: null` asserts the ref does not exist, so an existing branch or tag
+            // of that name is never re-pointed (and a concurrent create loses with a 409).
+            requirements: vec![absent_ref_requirement(branch)],
             updates: vec![serde_json::json!({
                 "action": "set-snapshot-ref",
                 "ref-name": branch,
@@ -818,7 +839,9 @@ impl IcebergRestClient {
                 "snapshot-id": target_snap,
             })],
         };
-        self.commit_table(&ns, &table, &req).await
+        self.commit_table(&ns, &table, &req)
+            .await
+            .map_err(|e| ref_exists_conflict(e, "branch", branch, fqn))
     }
 
     pub async fn create_tag(
@@ -858,10 +881,12 @@ impl IcebergRestClient {
                 .insert("max-ref-age-ms".to_string(), serde_json::json!(age));
         }
         let req = CommitTableRequest {
-            requirements: vec![],
+            requirements: vec![absent_ref_requirement(tag)],
             updates: vec![update],
         };
-        self.commit_table(&ns, &table, &req).await
+        self.commit_table(&ns, &table, &req)
+            .await
+            .map_err(|e| ref_exists_conflict(e, "tag", tag, fqn))
     }
 
     pub async fn fast_forward_branch(
@@ -1406,14 +1431,23 @@ impl IcebergRestClient {
             &ns,
             &table,
             &CommitTableRequest {
-                requirements: vec![],
+                requirements: vec![serde_json::json!({
+                    "type": "assert-current-schema-id",
+                    "current-schema-id": loaded.metadata.current_schema_id,
+                })],
                 updates: vec![serde_json::json!({
                     "action": "set-current-schema",
                     "schema-id": sid,
                 })],
             },
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            IceAgeError::Conflict(msg) => IceAgeError::Conflict(format!(
+                "the schema of {fqn} changed while syncing it to main; retry ({msg})"
+            )),
+            other => other,
+        })?;
         Ok(())
     }
 }

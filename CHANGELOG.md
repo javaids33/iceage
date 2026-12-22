@@ -9,6 +9,7 @@
 - Reading a position delete file with a NULL `file_path` or `pos`, or a `pos` that does not fit int64, is now an error. Before, such rows were skipped or cast to NULL.
 - Attaching code to a snapshot no longer drops the statistics already on it. Other engines' blobs are copied byte-for-byte, including ones IceAge cannot decode (for example `lz4`). If the existing statistics file cannot be read, attaching fails naming the file and nothing is replaced. A statistics file that no longer exists is skipped with a warning.
 - Tables in a multi-level namespace (`a.b.t`) now reach the catalog as namespace `[a, b]`, with the levels joined by `%1F` in the URL path as the Iceberg REST spec says (or the catalog's advertised `namespace-separator`). Before, IceAge sent the single level `"a.b"`. Reserved characters in a namespace level or table name are percent-encoded.
+- Creating a branch or tag, and syncing the table schema to `main` after a Spark Connect rollback, now send commit requirements. A branch or tag that already exists (or appears concurrently) is no longer re-pointed: the commit fails with a conflict. A schema change committed while the sync runs is no longer reverted.
 
 ## 0.1.2 - 2026-12-21
 

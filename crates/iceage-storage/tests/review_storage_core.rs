@@ -450,7 +450,6 @@ async fn fixes_namespace_level_with_reserved_chars_is_percent_encoded() {
 /// `channels.rs` checks for the ref first, which leaves a window, and `create_tag` has the same
 /// check-then-commit race.
 #[tokio::test]
-#[ignore = "bug: create_branch overwrites an existing branch or tag instead of asserting it is absent"]
 async fn bug_create_branch_overwrites_an_existing_tag() {
     let (rest, mock) = mock_catalog(table(
         json!([]),
@@ -481,6 +480,24 @@ async fn bug_create_branch_overwrites_an_existing_tag() {
     assert!(
         asserts_absent,
         "create_branch re-pointed the existing tag with no requirement: {commit}"
+    );
+}
+
+/// `create_tag` asserts the ref is absent, so a concurrent create loses with a conflict.
+#[tokio::test]
+async fn fixes_create_tag_asserts_absent() {
+    let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
+    rest.create_tag("ns.t", "release_v2", 10, None)
+        .await
+        .unwrap();
+    let commit = posts(&mock).pop().expect("a commit was sent");
+    assert!(
+        commit["requirements"].as_array().unwrap().iter().any(|r| {
+            r["type"] == "assert-ref-snapshot-id"
+                && r["ref"] == "release_v2"
+                && r["snapshot-id"].is_null()
+        }),
+        "no absent-ref requirement: {commit}"
     );
 }
 
@@ -553,7 +570,6 @@ async fn bug_dag_verifies_a_bundle_signed_for_another_table() {
 /// no requirement, so a schema change committed between its load and its commit (a column added
 /// by Spark, say) is silently reverted.
 #[tokio::test]
-#[ignore = "bug: sync_current_schema_to_main does not assert the current schema it replaces"]
 async fn bug_sync_current_schema_to_main_asserts_nothing() {
     let (rest, mock) = mock_catalog(table(
         json!([{"id": 1, "name": "id", "required": false, "type": "long"}]),
