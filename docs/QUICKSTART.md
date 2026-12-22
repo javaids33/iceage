@@ -27,6 +27,10 @@ described in the security notice on the
 > Node and Bash transforms run in `dev_fallback` mode (no container sandbox) unless you mount the
 > Docker socket; IceAge allows that mode only because the compose file sets
 > `ICEAGE_POLYGLOT_SANDBOX=dev_fallback`. See the README's Security Model before exposing anything.
+> From 0.1.3, dev mode also refuses a request whose `Host` is not loopback or an IP address (a guard
+> against DNS rebinding): open `http://127.0.0.1:18095` or `http://localhost:18095`. To reach it
+> through another name (a tunnel, `host.docker.internal`, a proxy), list that name in
+> `ICEAGE_DEV_ALLOWED_HOSTS`, or better, switch to `ICEAGE_AUTH_MODE=enforced` with a token.
 
 > **Note:** Do not pass `--no-deps` when starting or restarting services; letting Compose manage dependencies ensures `minio-init` creates the buckets before `iceberg-rest` and `sail` connect.
 

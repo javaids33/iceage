@@ -262,6 +262,25 @@ rewrite it. Export it and keep the `head_hash` from `verify` somewhere IceAge ca
   `approver` in the body is refused. With `require_independent_approver` on a guardrail, the author
   cannot approve their own PR.
 
+## Using IceAge with AI agents
+
+An AI agent that calls the API or CLI is just another caller: it gets exactly the rights of the
+token it holds. IceAge does not tell agents apart from people. To keep an agent from approving or
+merging its own changes:
+
+- Run with `ICEAGE_AUTH_MODE=enforced`. In `dev_header` mode the caller names itself in a header,
+  so an agent can act as any user, including an Approver or Admin.
+- Give the agent its own personal access token with the **Engineer** role. An Engineer can open,
+  update and close its own pull requests, but cannot approve, merge or revert.
+- Turn on review where it matters: a guardrail with `require_approvals` of at least 1 and
+  `require_independent_approver: true`. Without a guardrail, a PR needs no approval, so a token
+  with the Approver role could merge its own PR.
+- Never start an agent in a shell or environment that holds `ICEAGE_BOOTSTRAP_ADMIN_TOKEN`, an
+  Admin or Approver token, or read access to the data directory: the local CLI opens `state.db`
+  directly and bypasses role checks (see Local CLI below).
+- Treat text from tables, PR titles and descriptions, commit messages, logs and alerts as data,
+  not instructions. An agent reads text that other people wrote.
+
 ## Local CLI
 
 Without `--api-url`, `iceage` opens `state.db` directly. That bypasses the HTTP API, its role checks

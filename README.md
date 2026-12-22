@@ -1,14 +1,16 @@
 <p align="center">
-  <img src="assets/iceage-logo.svg" alt="IceAge: code-aware change control for Apache Iceberg" width="320" />
+  <img src="assets/iceage-logo.svg" alt="IceAge: code-aware change control for Apache Iceberg™" width="320" />
 </p>
 
 # IceAge (`iceage`)
 
 **Code-aware change control for Apache Iceberg™ tables: every change goes on a branch and through checks before it reaches main, is tied to the code and input snapshots that built it, and undone together with that code. One Rust binary with a web UI.**
 
+Try it in your browser: [playground](https://iceage-git.pages.dev/play/) (a model of IceAge's rules, nothing to install) · [guided tours](https://iceage-git.pages.dev/demo/) (recorded from a real run) · [quickstart](docs/QUICKSTART.md)
+
 ## Why IceAge exists
 
-IceAge is open-source change control for Apache Iceberg tables that knows about code: each change runs on its own Iceberg branch, passes its checks (and, if you require it, someone else's approval) before it reaches main, and records the signed code and input snapshots that produced it, so it can be reproduced or undone together with that code.
+IceAge is open-source change control for Apache Iceberg™ tables that knows about code: each change runs on its own Iceberg branch, passes its checks (and, if you require it, someone else's approval) before it reaches main, and records the signed code and input snapshots that produced it, so it can be reproduced or undone together with that code.
 
 It is an independent project. It is not part of, or endorsed by, the Apache Software Foundation or the Apache Iceberg project. Fixes found along the way go upstream: [apache/iceberg-python#4936](https://github.com/apache/iceberg-python/pull/4936) and [lakehq/sail#3374](https://github.com/lakehq/sail/pull/3374) are merged, and [apache/iceberg#19609](https://github.com/apache/iceberg/pull/19609) is in review. Any shared convention IceAge relies on, such as a standard blob type for a table's code, will be proposed on the Iceberg dev list rather than assumed.
 
@@ -122,7 +124,7 @@ Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding
 ## Branches, LTS releases and enterprise controls
 
 - **Works on tables you already have.** IceAge speaks the Iceberg REST catalog API (including the
-  `/v1/config` handshake and catalog prefix); it has been tested with the Apache Iceberg REST
+  `/v1/config` handshake and catalog prefix); it has been tested with the Apache Iceberg™ REST
   fixture and Cloudflare Basin Catalog. Existing snapshots show up as history with no import step,
   and the first merged PR attaches the code. [docs/ADOPTING.md](docs/ADOPTING.md) has the measured
   runs, including what they do not do.
@@ -309,7 +311,7 @@ versions and what to expect.
    - Tar unpacking rejects `..`, absolute paths, symlinks, and hardlinks.
    - Puffin `blob-metadata` omits the code blob type `rustlake-table-code-v1` (a legacy wire name, kept for compatibility) in Iceberg `metadata.json` for PyIceberg `0.12` compatibility.
 3. **Execution Sandboxes:**
-   - **WASI (`wasmtime`):** Zero network, no host env vars, read-only `/in` Arrow IPC directory, deterministic fuel limit, and `512 MiB` memory cap.
+   - **WASI (`wasmtime`):** Zero network, no host env vars, read-only `/in` Arrow IPC directory, deterministic fuel limit, a wall-clock limit (the transform's `timeout_secs`, default 30 s), and a `512 MiB` cap on the module's total memory.
    - **Polyglot (`python`, `node`, `bash`):** Container-isolated via `docker run --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=64`. When Docker is unavailable the run fails, unless `ICEAGE_POLYGLOT_SANDBOX=dev_fallback` is set: then IceAge runs an explicitly flagged `dev_fallback` mode with cleared host environment and surfaces a warning badge in logs and UI. A fallback script runs as the IceAge process, next to its state database and signing keys, so use it for local evaluation only.
    - **The quickstart uses `dev_fallback`** (`ICEAGE_POLYGLOT_SANDBOX=dev_fallback`): scripts run as
      ordinary processes inside the IceAge container, without the container sandbox. The container

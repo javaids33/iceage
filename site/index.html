@@ -4,21 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>IceAge: code-aware change control for Apache Iceberg™</title>
-  <meta name="description" content="IceAge is an open-source server for Apache Iceberg tables. Every change goes on a branch and through checks before it lands, is tied to the code and inputs that built it, and undone together with that code. It runs on the catalog you already have, in one Rust binary.">
+  <meta name="description" content="IceAge is an open-source server for Apache Iceberg™ tables. Every change goes on a branch and through checks before it lands, is tied to the code and inputs that built it, and undone together with that code. It runs on the catalog you already have, in one Rust binary.">
   <meta name="theme-color" content="#0b2545">
   <link rel="canonical" href="https://iceage-git.pages.dev/">
   <meta property="og:site_name" content="IceAge">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://iceage-git.pages.dev/">
   <meta property="og:title" content="IceAge: code-aware change control for Apache Iceberg™">
-  <meta property="og:description" content="Review every change to an Apache Iceberg table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
+  <meta property="og:description" content="Review every change to an Apache Iceberg™ table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
   <meta property="og:image" content="https://iceage-git.pages.dev/assets/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="627">
-  <meta property="og:image:alt" content="IceAge logo: code-aware change control for Apache Iceberg tables.">
+  <meta property="og:image:alt" content="IceAge logo: code-aware change control for Apache Iceberg™ tables.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="IceAge: code-aware change control for Apache Iceberg™">
-  <meta name="twitter:description" content="Review every change to an Apache Iceberg table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
+  <meta name="twitter:description" content="Review every change to an Apache Iceberg™ table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
   <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/og-card.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
@@ -479,7 +479,7 @@
         </div>
       </li>
     </ul>
-    <p class="demo__note">Recorded from a real IceAge v0.1.0 run. Every screen and response in the demo was captured from the running product; nothing is mocked up. To run it yourself: <code>docker compose -f docker-compose.quickstart.yml up -d --build</code>, then <code>docker compose -f docker-compose.quickstart.yml exec iceage iceage demo seed-multibranch</code>. The first build compiles Rust and takes several minutes. <a href="#quickstart">Quickstart</a></p>
+    <p class="demo__note">Recorded from a real IceAge v0.1.0 run, so a few details differ from the current release. Every screen and response in the demo was captured from the running product; nothing is mocked up. The playground is different: it runs a model of IceAge's rules in your browser, not a recording. To run it yourself: <code>docker compose -f docker-compose.quickstart.yml up -d --build</code>, then <code>docker compose -f docker-compose.quickstart.yml exec iceage iceage demo seed-multibranch</code>. The first build compiles Rust and takes several minutes. <a href="#quickstart">Quickstart</a></p>
   </div>
 </section>
 
@@ -645,7 +645,7 @@
         </li>
       </ul>
     </div>
-    <p class="int-note">"Works today" means it is in v0.1 and our test runs exercise it; where a tile names a version, that is the version we tested. Other engines that read Apache Iceberg should be able to read IceAge tables too, but we have not tested them all. <a href="https://github.com/javaids33/iceage/blob/main/docs/ADOPTING.md">How to adopt IceAge next to what you run</a></p>
+    <p class="int-note">"Works today" means it is in v0.1 and our test runs exercise it; where a tile names a version, that is the version we tested. Other engines that read Apache Iceberg™ should be able to read IceAge tables too, but we have not tested them all. <a href="https://github.com/javaids33/iceage/blob/main/docs/ADOPTING.md">How to adopt IceAge next to what you run</a></p>
   </div>
 </section>
 
@@ -776,7 +776,7 @@ VERSION AS OF
   <div class="wrap what">
     <div class="what__text">
       <h2 id="what-title">Iceberg is the format. IceAge is everything around it.</h2>
-      <p>Apache Iceberg gives a table snapshots, branches and tags. That is the storage half of version control. IceAge adds the working half: review, checks, jobs, releases and an audit trail. Your tables stay standard Iceberg in your own bucket.</p>
+      <p>Apache Iceberg™ gives a table snapshots, branches and tags. That is the storage half of version control. IceAge adds the working half: review, checks, jobs, releases and an audit trail. Your tables stay standard Iceberg in your own bucket.</p>
 
       <table class="mapping">
         <caption class="visually-hidden">Software practices and what they are in IceAge</caption>
@@ -814,7 +814,7 @@ VERSION AS OF
           </ul>
         </li>
         <li class="stratum stratum--iceberg">
-          <span class="stratum__name">Apache Iceberg tables</span>
+          <span class="stratum__name">Apache Iceberg™ tables</span>
           <span class="stratum__items">Snapshots, branches, tags, Puffin files</span>
         </li>
         <li class="stratum stratum--storage">
@@ -835,7 +835,7 @@ VERSION AS OF
 
     <div class="compare__scroll" role="region" aria-label="Comparison of IceAge, lakeFS, Project Nessie and Iceberg on its own" tabindex="0">
       <table class="compare__table">
-        <caption class="visually-hidden">IceAge compared with lakeFS, Project Nessie and Apache Iceberg on its own</caption>
+        <caption class="visually-hidden">IceAge compared with lakeFS, Project Nessie and Apache Iceberg™ on its own</caption>
         <thead>
           <tr><th scope="col"></th><th scope="col">IceAge</th><th scope="col">lakeFS</th><th scope="col">Project Nessie</th><th scope="col">Iceberg on its own</th></tr>
         </thead>
@@ -936,11 +936,11 @@ VERSION AS OF 'release_v1_0';</code></pre>
   <section class="feature section" id="runs" aria-labelledby="f-jobs">
     <div class="wrap feature__grid">
       <div class="feature__text">
-        <h2 id="f-jobs">Code that runs anywhere, safely</h2>
+        <h2 id="f-jobs">Code in the language you choose</h2>
         <p>A table's code bundle is one of these kinds, and IceAge runs each one in its own way:</p>
         <dl class="runtimes">
           <div><dt>SQL</dt><dd>Run by a Spark Connect engine; tested with LakeSail 0.8.0.</dd></div>
-          <div><dt>Rust to WebAssembly</dt><dd>Run in a Wasmtime sandbox: capped memory, a fuel limit that stops runaway loops, read-only inputs and no network.</dd></div>
+          <div><dt>Rust to WebAssembly</dt><dd>Run in a Wasmtime sandbox: no network, read-only inputs, a fuel limit, a wall-clock limit, and a cap on the module's total memory.</dd></div>
           <div><dt>Python, Node.js, Bash</dt><dd>Run in a locked-down Docker container (no network, read-only) when you mount the Docker socket. The quickstart leaves that off and runs these scripts directly, without the container sandbox.</dd></div>
         </dl>
         <p class="proof">In the companion <a href="https://github.com/javaids33/lakesail-whitepaper-demo">whitepaper demo</a>, the same transform written in SQL, Rust-WASM, Python, Node.js and Bash ran on five Iceberg branches with 0 row differences (<code>EXCEPT ALL</code>).</p>
