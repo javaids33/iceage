@@ -4,7 +4,7 @@
 
 ### Security
 
-- In `dev_header` mode the API refuses requests whose `Host` is not a loopback name (403 `HOST_REFUSED`), which closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
+- In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
 
 ## 0.1.2 - 2026-12-21
 

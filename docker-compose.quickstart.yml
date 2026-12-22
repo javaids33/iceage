@@ -248,6 +248,8 @@ services:
       # dev_header auth on 0.0.0.0 is refused unless this opt-in is set. It is needed here because
       # the container must listen on 0.0.0.0 for the published port to work; the port is published
       # on 127.0.0.1 only (see `ports`). For shared use, set ICEAGE_AUTH_MODE=enforced and remove it.
+      # Browsers must use 127.0.0.1 or localhost (or an IP), or a name listed in ICEAGE_DEV_ALLOWED_HOSTS;
+      # other Host names get 403 (DNS-rebinding guard).
       ICEAGE_ALLOW_INSECURE_DEV_AUTH: "1"
       ICEAGE_DATA_DIR: "/var/lib/iceage"
       ICEAGE_PLUGINS_DIR: "/app/plugins"

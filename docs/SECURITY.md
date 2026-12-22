@@ -199,12 +199,15 @@ These `GET` routes need only a valid token (any role) and are not audited:
   with the `Host` header) is refused with 403 `CROSS_ORIGIN_REFUSED` and audited as `DENIED`.
   CORS alone does not stop a "simple" cross-site `POST` from being sent, and in `dev_header` mode
   such a request would run as the local admin.
-- In `dev_header` mode on a loopback bind, every request (reads included) whose `Host` is not a
-  loopback name (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, any port) is refused with 403
-  `HOST_REFUSED`. This blocks DNS rebinding, where a page on an attacker's name that resolves to
-  127.0.0.1 sends matching `Origin` and `Host` and would otherwise pass the check above. Hosts of
-  origins listed in `ICEAGE_CORS_ALLOWED_ORIGINS` also pass. Enforced mode, and the
-  `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` non-loopback bind, are unaffected.
+- In `dev_header` mode every request (reads included) is checked for its `Host`, also when
+  `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` exposes the bind (the quickstart container does). Accepted:
+  loopback names (`localhost`, `*.localhost`, `[::1]`, `127.0.0.0/8`), any IP literal, names in
+  `ICEAGE_DEV_ALLOWED_HOSTS` (comma-separated, port ignored) and hosts of origins in
+  `ICEAGE_CORS_ALLOWED_ORIGINS`. Anything else, including a missing `Host`, gets 403
+  `HOST_REFUSED`. This blocks DNS rebinding, where a page on an attacker's DNS name that resolves
+  to 127.0.0.1 sends matching `Origin` and `Host` and would otherwise pass the check above. A
+  rebound page's `Host` is never an IP literal, so LAN access by address keeps working. Enforced
+  mode is unaffected.
 - `ICEAGE_CORS_ALLOWED_ORIGINS` (comma-separated, for example
   `https://iceage.example.com,http://localhost:5173`) allows other origins, for both CORS and this
   check. `*` and `null` are ignored. Behind a proxy that rewrites `Host` or changes the port (for

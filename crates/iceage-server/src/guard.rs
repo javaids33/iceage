@@ -408,62 +408,116 @@ pub fn cors_layer(allowed: &[String]) -> tower_http::cors::CorsLayer {
         ])
 }
 
-/// True when `host` (a `Host` header value, with or without a port) names the loopback
-/// interface: `localhost`, any `*.localhost`, `[::1]`, or an address in 127.0.0.0/8.
-pub fn is_loopback_host(host: &str) -> bool {
+/// Environment variable with a comma-separated list of extra DNS host names (a port is optional
+/// and ignored) that `dev_header` mode accepts in the `Host` header.
+pub const DEV_ALLOWED_HOSTS_ENV: &str = "ICEAGE_DEV_ALLOWED_HOSTS";
+
+/// Splits a `Host` value into a lowercase name without port, brackets or trailing dot.
+fn host_name(host: &str) -> String {
     let host = host.trim();
     let name = if let Some(rest) = host.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((ip, _)) => ip,
-            None => return false,
-        }
+        rest.split_once(']').map_or("", |(ip, _)| ip)
     } else {
         host.rsplit_once(':').map_or(host, |(n, _)| n)
     };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    if name == "localhost" || name.ends_with(".localhost") {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// True when `host` (a `Host` header value, with or without a port) names the loopback
+/// interface: `localhost`, any `*.localhost`, `[::1]`, or an address in 127.0.0.0/8.
+pub fn is_loopback_host(host: &str) -> bool {
+    let name = host_name(host);
+    name == "localhost"
+        || name.ends_with(".localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// True when `host` is an IP literal (IPv4, or IPv6 in brackets). Browsers send the name from the
+/// URL bar, and DNS rebinding needs a DNS name the attacker controls, so a rebound page's `Host`
+/// is never an IP literal. Accepting IP literals therefore costs nothing against rebinding and
+/// keeps LAN access by address (`http://192.168.1.5:18095`) working.
+fn is_ip_literal_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = host_name(host);
+    if host.starts_with('[') {
+        name.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        name.parse::<std::net::Ipv4Addr>().is_ok()
+    }
+}
+
+/// Parses a comma-separated host list (see [`DEV_ALLOWED_HOSTS_ENV`]) into bare lowercase names.
+pub fn parse_dev_allowed_hosts(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(host_name)
+        .filter(|h| !h.is_empty() && h != "*")
+        .collect()
+}
+
+pub fn dev_allowed_hosts_from_env() -> Vec<String> {
+    parse_dev_allowed_hosts(std::env::var(DEV_ALLOWED_HOSTS_ENV).ok().as_deref())
+}
+
+fn dev_host_ok(host: &str, allowed_hosts: &[String], allowed_origins: &[String]) -> bool {
+    if is_loopback_host(host) || is_ip_literal_host(host) {
         return true;
     }
-    name.parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+    let name = host_name(host);
+    if allowed_hosts.contains(&name) {
+        return true;
+    }
+    allowed_origins.iter().any(|o| {
+        o.strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://"))
+            .is_some_and(|a| host_name(a) == name)
+    })
 }
 
 /// Why a request's `Host` is refused in `dev_header` mode, or `None` when it is fine. DNS
 /// rebinding points an attacker's name at 127.0.0.1, so the browser sends matching `Origin` and
-/// `Host` and the cross-origin check passes; only the `Host` value gives it away. A request with
-/// no `Host` (not a browser) passes. Hosts listed (as origins) in [`CORS_ALLOWED_ORIGINS_ENV`]
-/// also pass.
-pub fn dev_host_refusal(headers: &axum::http::HeaderMap, allowed: &[String]) -> Option<String> {
-    let host = headers
-        .get(axum::http::header::HOST)?
-        .to_str()
-        .unwrap_or("")
-        .trim();
-    if is_loopback_host(host) {
-        return None;
-    }
-    let listed = allowed.iter().any(|o| {
-        o.strip_prefix("http://")
-            .or_else(|| o.strip_prefix("https://"))
-            .is_some_and(|a| a.eq_ignore_ascii_case(host))
-    });
-    if listed {
+/// `Host` and the cross-origin check passes; only the `Host` value gives it away. Accepted:
+/// loopback names, IP literals, names in `allowed_hosts` ([`DEV_ALLOWED_HOSTS_ENV`]) and hosts of
+/// `allowed_origins` ([`CORS_ALLOWED_ORIGINS_ENV`]). A request with no `Host` is refused unless
+/// its URI carries an authority (HTTP/2 `:authority`) that passes the same check.
+pub fn dev_host_refusal(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    allowed_hosts: &[String],
+    allowed_origins: &[String],
+) -> Option<String> {
+    let host = match headers.get(axum::http::header::HOST) {
+        Some(h) => h.to_str().unwrap_or("").trim().to_string(),
+        None => uri
+            .authority()
+            .map(|a| a.as_str().to_string())
+            .unwrap_or_default(),
+    };
+    if !host.is_empty() && dev_host_ok(&host, allowed_hosts, allowed_origins) {
         return None;
     }
     Some(format!(
-        "Host {host:?} refused: in dev_header auth mode the API answers only to loopback host          names (localhost, 127.0.0.1, [::1]), which blocks DNS rebinding. Use ICEAGE_AUTH_MODE=enforced          for other host names, or list the origin in {CORS_ALLOWED_ORIGINS_ENV}"
+        "Host {host:?} refused: in dev_header auth mode the API answers only to loopback names \
+         (localhost, 127.0.0.1, [::1]), IP addresses and names listed in {DEV_ALLOWED_HOSTS_ENV}, \
+         which blocks DNS rebinding. Add the name to {DEV_ALLOWED_HOSTS_ENV}, or use \
+         ICEAGE_AUTH_MODE=enforced"
     ))
 }
 
 /// Applies [`dev_host_refusal`] to every request (reads included, since a rebound page can read
-/// the responses) when the server runs in `dev_header` mode on a loopback bind. Enforced mode and
-/// the explicitly network-exposed dev bind (`ICEAGE_ALLOW_INSECURE_DEV_AUTH=1`) are unaffected.
+/// the responses) in `dev_header` mode, whether the bind is loopback or exposed with
+/// `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` (the quickstart container binds 0.0.0.0 behind a
+/// loopback-only published port). Enforced mode is unaffected.
 pub async fn enforce_dev_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if state.auth_config.mode == iceage_core::rbac::AuthMode::DevHeader
-        && !state.auth_config.dev_auth_network_exposed
-    {
-        if let Some(reason) = dev_host_refusal(req.headers(), &allowed_origins_from_env()) {
+    if state.auth_config.mode == iceage_core::rbac::AuthMode::DevHeader {
+        if let Some(reason) = dev_host_refusal(
+            req.headers(),
+            req.uri(),
+            &dev_allowed_hosts_from_env(),
+            &allowed_origins_from_env(),
+        ) {
             return ApiError::new(StatusCode::FORBIDDEN, "HOST_REFUSED", &reason).into_response();
         }
     }
@@ -1656,6 +1710,75 @@ mod router_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), S::FORBIDDEN, "foreign Host read accepted");
+    }
+
+    #[test]
+    fn fixes_dev_host_rules() {
+        let uri: axum::http::Uri = "/api/x".parse().unwrap();
+        let check = |host: Option<&str>, hosts: &[&str]| {
+            let mut h = axum::http::HeaderMap::new();
+            if let Some(host) = host {
+                h.insert("host", host.parse().unwrap());
+            }
+            let hosts: Vec<String> = hosts.iter().map(|s| s.to_string()).collect();
+            dev_host_refusal(&h, &uri, &hosts, &[]).is_none()
+        };
+        assert!(check(Some("192.168.1.5:18095"), &[]));
+        assert!(check(Some("[fe80::1]:18095"), &[]));
+        assert!(check(Some("LocalHost.:18095"), &[]));
+        assert!(!check(Some("rebind.attacker.example:18095"), &[]));
+        assert!(check(Some("iceage.lan:18095"), &["iceage.lan"]));
+        assert!(check(
+            Some("ICEAGE.lan"),
+            &parse_dev_allowed_hosts(Some("Iceage.lan:80, "))
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        ));
+        assert!(!check(None, &[]), "missing Host refused");
+        let with_auth: axum::http::Uri = "http://localhost:18095/api/x".parse().unwrap();
+        let none = axum::http::HeaderMap::new();
+        assert!(dev_host_refusal(&none, &with_auth, &[], &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn fixes_exposed_dev_mode_still_checks_host() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        state.auth_config.dev_auth_network_exposed = true;
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let c = reqwest::Client::new();
+        let evil = format!("rebind.attacker.example:{port}");
+        let r = c
+            .get(format!("{base}/api/healthz"))
+            .header("host", &evil)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), S::FORBIDDEN);
+        let r = c
+            .post(format!("{base}/api/scheduler/pause"))
+            .header("host", &evil)
+            .header("origin", format!("http://{evil}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), S::FORBIDDEN);
+        assert!(!state.scheduler.is_paused());
+        let r = c
+            .get(format!("{base}/api/healthz"))
+            .header("host", "192.168.1.5:18095")
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(r.status(), S::FORBIDDEN, "IP literal host refused");
     }
 
     /// Webhook URLs are returned verbatim by `GET /api/webhooks`, which any token (Viewer) may
