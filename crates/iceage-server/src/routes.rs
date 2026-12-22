@@ -1969,6 +1969,10 @@ struct CanaryInput {
     /// named stay on their current `main`.
     #[serde(default, deserialize_with = "deserialize_pins_flexible")]
     pins: BTreeMap<String, i64>,
+    /// Input snapshots of the control build the head is compared with (same shape as `pins`);
+    /// inputs not named use their current `main`.
+    #[serde(default, deserialize_with = "deserialize_pins_flexible")]
+    base_pins: BTreeMap<String, i64>,
 }
 
 #[derive(Serialize)]
@@ -1983,7 +1987,14 @@ struct CanaryResponseDto {
     /// The build succeeded and every gate passed.
     ok: bool,
     table: String,
+    /// What `schema_diff` and `row_diff` compare the head with: a control build of the same code.
+    baseline: &'static str,
+    /// Input snapshots of the head build.
     pins_used: BTreeMap<String, String>,
+    /// Input snapshots of the control build.
+    control_pins_used: BTreeMap<String, String>,
+    /// Set when the control build failed; then there is no head build and no diff.
+    control_error: Option<String>,
     build_error: Option<String>,
     gate_results: Vec<CanaryGateDto>,
     schema_diff: Vec<SchemaDiffItemDto>,
@@ -1999,7 +2010,8 @@ struct CanaryResponseDto {
 }
 
 /// Builds the table's current code on temporary branch `canary_<id>` against the given input
-/// snapshots, reports what that would change on `main`, and drops the branch. A failed build is
+/// snapshots and, as a control, against `base_pins`, reports what differs between the two, and
+/// drops both branches. A failed build is
 /// a normal answer (`ok: false`, `build_error` set), not an HTTP error.
 async fn canary_table_handler(
     State(state): State<AppState>,
@@ -2009,7 +2021,7 @@ async fn canary_table_handler(
 ) -> ApiResult<Json<CanaryResponseDto>> {
     user.require(Role::Viewer, "table.canary")?;
     validate_identifier(&fqn, true)?;
-    let requested = body.map(|b| b.0.pins).unwrap_or_default();
+    let (requested, base_requested) = body.map(|b| (b.0.pins, b.0.base_pins)).unwrap_or_default();
     let cat = state.catalog_record(&catalog_id)?;
     let rest = state.rest_client(&cat);
     let router = state.router()?;
@@ -2030,7 +2042,7 @@ async fn canary_table_handler(
         workflows: &state.workflows,
         polyglot: state.polyglot.clone(),
     };
-    let c = iceage_cicd::canary::run_canary(&cicd_ctx, &fqn, &requested).await?;
+    let c = iceage_cicd::canary::run_canary(&cicd_ctx, &fqn, &requested, &base_requested).await?;
     let ok = c.ok();
     let row_diff = c.row_diff.map(|r| RowDiffDto {
         base_rows: r.base_rows,
@@ -2044,11 +2056,18 @@ async fn canary_table_handler(
     Ok(Json(CanaryResponseDto {
         ok,
         table: fqn,
+        baseline: c.baseline,
         pins_used: c
             .pins_used
             .iter()
             .map(|(a, id)| (a.clone(), id.to_string()))
             .collect(),
+        control_pins_used: c
+            .control_pins_used
+            .iter()
+            .map(|(a, id)| (a.clone(), id.to_string()))
+            .collect(),
+        control_error: c.control_error.map(|e| redact_secrets(&e)),
         build_error: c.build_error.map(|e| redact_secrets(&e)),
         gate_results: c
             .gate_results
@@ -6196,6 +6215,10 @@ mod tests {
         assert_eq!(c.pins["b"], 42);
         let none: CanaryInput = serde_json::from_str("{}").unwrap();
         assert!(none.pins.is_empty());
+        assert!(none.base_pins.is_empty());
+        let b: CanaryInput =
+            serde_json::from_str(r#"{"base_pins": {"a": "7"}, "pins": {"a": 8}}"#).unwrap();
+        assert_eq!((b.base_pins["a"], b.pins["a"]), (7, 8));
         assert!(serde_json::from_str::<CanaryInput>(r#"{"pins": {"a": "x"}}"#).is_err());
         assert!(serde_json::from_str::<CanaryInput>(r#"{"pins": {"a": 1.5}}"#).is_err());
         assert!(serde_json::from_str::<CanaryInput>(r#"{"pins": {"a": null}}"#).is_err());

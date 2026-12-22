@@ -12,7 +12,7 @@ use iceage_core::bundle::{Bundle, Manifest};
 use iceage_core::guardrails::SchemaDiff;
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::runner::{execute_bundle_on_branch, BuildBranchOptions, ExecContext};
-use iceage_exec::sail::{exact_live_rows, CatalogBridge, DiffPreview};
+use iceage_exec::sail::{CatalogBridge, DiffPreview};
 use iceage_storage::iceberg::find_code;
 
 use crate::guardrails::compute_schema_diff;
@@ -27,7 +27,7 @@ pub struct CanaryGate {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CanaryRowDiff {
-    /// Live rows of the table's current `main`.
+    /// Rows the control build wrote.
     pub base_rows: i64,
     /// Rows the canary build wrote.
     pub head_rows: i64,
@@ -36,11 +36,18 @@ pub struct CanaryRowDiff {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CanaryOutcome {
+    /// What the head is compared with: always `"control"`.
+    pub baseline: &'static str,
+    /// Input snapshots of the head build.
     pub pins_used: BTreeMap<String, i64>,
+    /// Input snapshots of the control build.
+    pub control_pins_used: BTreeMap<String, i64>,
+    /// Why the control build failed. No head build or diff is made then.
+    pub control_error: Option<String>,
     /// Why the build failed (for example a column the code reads is gone).
     pub build_error: Option<String>,
     pub gate_results: Vec<CanaryGate>,
-    /// `main`'s schema against the canary's; `None` when the build failed.
+    /// The control's schema against the head's; `None` when a build failed.
     pub schema_diff: Option<SchemaDiff>,
     pub row_diff: Option<CanaryRowDiff>,
     /// Why the row diff could not be computed.
@@ -53,7 +60,9 @@ pub struct CanaryOutcome {
 impl CanaryOutcome {
     /// The build succeeded and every gate passed.
     pub fn ok(&self) -> bool {
-        self.build_error.is_none() && self.gate_results.iter().all(|g| g.failures.is_empty())
+        self.control_error.is_none()
+            && self.build_error.is_none()
+            && self.gate_results.iter().all(|g| g.failures.is_empty())
     }
 }
 
@@ -85,14 +94,17 @@ pub fn columns_used_by_bundle(
         .collect())
 }
 
-/// Build `fqn`'s current code on a temporary branch `canary_<id>` with `requested` input
-/// snapshots (alias -> snapshot id; other inputs use their current `main`), compare it with the
-/// table's `main`, and drop the branch. A failing build is reported in the outcome; an error is
-/// returned only when the canary cannot be set up (no such table, no code, an unknown alias).
+/// Build `fqn`'s current code twice, each on its own temporary branch: a control on `base_pins`
+/// and a head on `requested` (alias -> snapshot id; inputs left out use their current `main`).
+/// Schema and rows of the head are compared with the control, not with the table's `main`, so
+/// input data that changed since `main` was built does not show up as a difference. Both
+/// branches are dropped. A failing build is reported in the outcome; an error is returned only
+/// when the canary cannot be set up (no such table, no code, an unknown alias).
 pub async fn run_canary(
     ctx: &CicdContext<'_>,
     fqn: &str,
     requested: &BTreeMap<String, i64>,
+    base_requested: &BTreeMap<String, i64>,
 ) -> Result<CanaryOutcome> {
     // One build or merge per table at a time in this server, as for PRs.
     let _table_guard =
@@ -110,12 +122,12 @@ pub async fn run_canary(
     let bundle = Bundle::unpack(&code.payload)?;
     let manifest = bundle.manifest()?;
     let pins_used = with_current_pins(ctx.rest, &manifest, requested).await?;
+    let control_pins_used = with_current_pins(ctx.rest, &manifest, base_requested).await?;
     let (columns_used, columns_used_error) = match columns_used_by_bundle(&bundle, &manifest) {
         Ok(c) => (c, None),
         Err(e) => (BTreeMap::new(), Some(e)),
     };
 
-    let branch = format!("canary_{}", &Uuid::new_v4().simple().to_string()[..8]);
     let exec_ctx = ExecContext {
         catalog_id: ctx.catalog_id,
         rest: ctx.rest,
@@ -124,25 +136,27 @@ pub async fn run_canary(
         keyring: ctx.keyring,
         plugins: ctx.plugins.clone(),
     };
-    let built = execute_bundle_on_branch(
-        &exec_ctx,
-        &code.payload,
-        &signed_only(&code.properties),
-        Some(fqn),
-        &BuildBranchOptions {
+    let signed = signed_only(&code.properties);
+    let build = |prefix: &str, pins: &BTreeMap<String, i64>| {
+        let branch = format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let opts = BuildBranchOptions {
             branch,
             run_id: None,
             require_active_signer: false,
             polyglot: ctx.polyglot.clone(),
             fuel: None,
             fail_on_gate: false,
-            pins_override: Some(pins_used.clone()),
-        },
-    )
-    .await;
+            pins_override: Some(pins.clone()),
+        };
+        let (exec_ctx, payload, signed) = (&exec_ctx, &code.payload, &signed);
+        async move { execute_bundle_on_branch(exec_ctx, payload, signed, Some(fqn), &opts).await }
+    };
 
     let mut out = CanaryOutcome {
+        baseline: "control",
         pins_used,
+        control_pins_used,
+        control_error: None,
         build_error: None,
         gate_results: Vec::new(),
         schema_diff: None,
@@ -151,59 +165,80 @@ pub async fn run_canary(
         columns_used,
         columns_used_error,
     };
-    let res = match built {
-        Ok(res) => res,
-        Err(e) => {
-            out.build_error = Some(e.to_string());
-            return Ok(out);
-        }
-    };
-    out.gate_results = res
-        .outputs
-        .iter()
-        .map(|o| CanaryGate {
-            target: o.target.clone(),
-            failures: o.gate_failures.clone(),
-        })
-        .collect();
     let bridge = ctx.bridge();
-    match res.outputs.iter().find(|o| o.target == fqn) {
-        None => out.build_error = Some(format!("the code did not write {fqn}")),
-        Some(head) => {
-            let head_rows = head.rows as i64;
-            diff_with_main(
-                &mut out,
-                &bridge,
-                fqn,
-                main_snap,
-                head.snapshot_id,
-                head_rows,
-            )
-            .await;
+    // (target, branch) of every branch that exists and must be dropped.
+    let mut created: Vec<(String, String)> = Vec::new();
+
+    let control = build("canary_ctl", &out.control_pins_used).await;
+    match &control {
+        Ok(res) => created.extend(
+            res.outputs
+                .iter()
+                .map(|o| (o.target.clone(), res.branch.clone())),
+        ),
+        Err(e) => out.control_error = Some(e.to_string()),
+    }
+    let control_head = control
+        .as_ref()
+        .ok()
+        .and_then(|r| r.outputs.iter().find(|o| o.target == fqn));
+    if out.control_error.is_none() && control_head.is_none() {
+        out.control_error = Some(format!("the code did not write {fqn} in the control build"));
+    }
+
+    if let (None, Some(control_head)) = (&out.control_error, control_head) {
+        match build("canary", &out.pins_used).await {
+            Err(e) => out.build_error = Some(e.to_string()),
+            Ok(res) => {
+                created.extend(
+                    res.outputs
+                        .iter()
+                        .map(|o| (o.target.clone(), res.branch.clone())),
+                );
+                out.gate_results = res
+                    .outputs
+                    .iter()
+                    .map(|o| CanaryGate {
+                        target: o.target.clone(),
+                        failures: o.gate_failures.clone(),
+                    })
+                    .collect();
+                match res.outputs.iter().find(|o| o.target == fqn) {
+                    None => out.build_error = Some(format!("the code did not write {fqn}")),
+                    Some(head) => {
+                        diff_with_control(
+                            &mut out,
+                            &bridge,
+                            fqn,
+                            (control_head.snapshot_id, control_head.rows as i64),
+                            (head.snapshot_id, head.rows as i64),
+                        )
+                        .await;
+                    }
+                }
+            }
         }
     }
-    // The branch only exists for the comparison.
-    for o in &res.outputs {
-        match bridge.drop_branch(&o.target, &res.branch).await {
+    // The branches only exist for the comparison.
+    for (target, branch) in &created {
+        match bridge.drop_branch(target, branch).await {
             Ok(()) | Err(IceAgeError::NotFound(_)) => {}
             Err(e) => tracing::warn!(
-                "canary branch {} could not be dropped from {}; drop it by hand: {e}",
-                res.branch,
-                o.target
+                "canary branch {branch} could not be dropped from {target}; drop it by hand: {e}"
             ),
         }
     }
     Ok(out)
 }
 
-/// Schema and row diff of the canary's snapshot against `main`'s.
-async fn diff_with_main(
+/// Schema and row diff of the head build against the control build; each is
+/// `(snapshot id, rows written)`.
+async fn diff_with_control(
     out: &mut CanaryOutcome,
     bridge: &CatalogBridge<'_>,
     fqn: &str,
-    main_snap: i64,
-    head_snap: i64,
-    head_rows: i64,
+    control: (i64, i64),
+    head: (i64, i64),
 ) {
     let loaded = match bridge.rest.load_table_fqn(fqn).await {
         Ok(l) => l,
@@ -213,28 +248,20 @@ async fn diff_with_main(
         }
     };
     out.schema_diff = Some(compute_schema_diff(
-        loaded.metadata.snapshot_schema(main_snap),
-        loaded.metadata.snapshot_schema(head_snap),
+        loaded.metadata.snapshot_schema(control.0),
+        loaded.metadata.snapshot_schema(head.0),
     ));
-    let rows = async {
-        let main = loaded
-            .metadata
-            .snapshot_by_id(main_snap)
-            .ok_or_else(|| IceAgeError::NotFound(format!("snapshot {main_snap} of {fqn}")))?;
-        let base_rows =
-            exact_live_rows(bridge.router, bridge.sail, fqn, &loaded.metadata, main).await?;
-        let diff = bridge
-            .diff_snapshots(fqn, head_snap, Some(main_snap), 20)
-            .await?;
-        Ok::<_, IceAgeError>(CanaryRowDiff {
-            base_rows,
-            head_rows,
-            diff,
-        })
-    }
-    .await;
-    match rows {
-        Ok(r) => out.row_diff = Some(r),
+    match bridge
+        .diff_snapshots(fqn, head.0, Some(control.0), 20)
+        .await
+    {
+        Ok(diff) => {
+            out.row_diff = Some(CanaryRowDiff {
+                base_rows: control.1,
+                head_rows: head.1,
+                diff,
+            })
+        }
         Err(e) => out.row_diff_error = Some(e.to_string()),
     }
 }
@@ -269,6 +296,23 @@ mod tests {
             )));
         }
         RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), cols).unwrap()
+    }
+
+    fn batch_scaled(ids: &[i64], factor: i64) -> RecordBatch {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(
+                    ids.iter().map(|i| i * factor).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
     }
 
     /// Copies `id` and `val` of every input row (so it fails when `val` is gone).
@@ -417,15 +461,22 @@ mod tests {
         };
 
         // No pins: current main inputs, so nothing changes.
-        let same = run_canary(&ctx, t, &BTreeMap::new()).await.unwrap();
+        let same = run_canary(&ctx, t, &BTreeMap::new(), &BTreeMap::new())
+            .await
+            .unwrap();
         assert!(same.ok(), "{same:?}");
         assert_eq!(same.pins_used["src"], in1);
         assert_eq!(same.row_diff.as_ref().unwrap().diff.symmetric_diff_count, 0);
 
         // An upstream PR that adds a row: one row differs.
-        let added = run_canary(&ctx, t, &BTreeMap::from([("src".to_string(), up_rows)]))
-            .await
-            .unwrap();
+        let added = run_canary(
+            &ctx,
+            t,
+            &BTreeMap::from([("src".to_string(), up_rows)]),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert!(added.ok(), "{added:?}");
         assert_eq!(added.pins_used["src"], up_rows);
         let rd = added.row_diff.as_ref().unwrap();
@@ -434,18 +485,82 @@ mod tests {
         assert!(!added.schema_diff.as_ref().unwrap().has_any_changes);
 
         // An upstream PR that drops `val`: the downstream build fails, and it says why.
-        let broken = run_canary(&ctx, t, &BTreeMap::from([("src".to_string(), up_drop)]))
-            .await
-            .unwrap();
+        let broken = run_canary(
+            &ctx,
+            t,
+            &BTreeMap::from([("src".to_string(), up_drop)]),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert!(!broken.ok());
         assert!(broken.build_error.is_some(), "{broken:?}");
         assert!(broken.row_diff.is_none());
 
         // An alias the bundle does not have is refused.
-        let err = run_canary(&ctx, t, &BTreeMap::from([("nope".to_string(), 1)]))
-            .await
-            .unwrap_err();
+        let err = run_canary(
+            &ctx,
+            t,
+            &BTreeMap::from([("nope".to_string(), 1)]),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, IceAgeError::InvalidInput(_)), "{err:?}");
+
+        // Values-only upstream change (val * 100, same schema) on a PR branch, and then the
+        // input's main gains a row that the PR does not have.
+        let up_cents = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("up_cents"),
+            &[batch_scaled(&[1, 2, 3], 1000)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let in2 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[batch(&[1, 2, 3, 4], true)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let head = BTreeMap::from([("src".to_string(), up_cents)]);
+        // Against the PR's base: only the changed values differ, nothing is added or reshaped.
+        let ctl = run_canary(&ctx, t, &head, &BTreeMap::from([("src".to_string(), in1)]))
+            .await
+            .unwrap();
+        assert!(ctl.ok(), "{ctl:?}");
+        assert_eq!(ctl.baseline, "control");
+        assert_eq!(ctl.control_pins_used["src"], in1);
+        assert_eq!(ctl.pins_used["src"], up_cents);
+        let rd = ctl.row_diff.as_ref().unwrap();
+        assert_eq!((rd.base_rows, rd.head_rows), (3, 3));
+        assert_eq!(rd.diff.symmetric_diff_count, 6, "3 rows out, 3 rows in");
+        assert!(!ctl.schema_diff.as_ref().unwrap().has_any_changes);
+        // Without base_pins the control is built on the input's new main (4 rows): the row
+        // that main gained shows up as a difference. That is the noise base_pins removes.
+        let noisy = run_canary(&ctx, t, &head, &BTreeMap::new()).await.unwrap();
+        assert_eq!(noisy.control_pins_used["src"], in2);
+        assert_eq!(noisy.row_diff.as_ref().unwrap().base_rows, 4);
+        // A control build that fails is reported as such, with no head build and no diff.
+        let bad_ctl = run_canary(
+            &ctx,
+            t,
+            &head,
+            &BTreeMap::from([("src".to_string(), up_drop)]),
+        )
+        .await
+        .unwrap();
+        assert!(!bad_ctl.ok());
+        assert!(bad_ctl.control_error.is_some(), "{bad_ctl:?}");
+        assert!(bad_ctl.build_error.is_none() && bad_ctl.row_diff.is_none());
+        assert!(bad_ctl.gate_results.is_empty());
 
         // No canary branch is left behind, and main did not move.
         assert_eq!(only_main(&rest).await, ["main"]);
