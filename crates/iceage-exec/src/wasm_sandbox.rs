@@ -239,6 +239,12 @@ fn execute_wasm_inner(
         .map_err(|e| IceAgeError::Execution(format!("WASM module compile failed: {e}")))?;
 
     let in_dir = TempDir::new()?;
+    // Staged inputs are for this process only; `TempDir` uses the umask (usually 0755).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(in_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
     for (alias, raw_batches) in inputs {
         validate_alias(alias)?;
         let normalized: Vec<RecordBatch> = raw_batches

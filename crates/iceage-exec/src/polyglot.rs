@@ -98,6 +98,28 @@ impl PolyglotConfig {
     }
 }
 
+/// Create the per-run staging wrapper, readable only by the IceAge user (0700 on unix).
+/// `tempfile` creates directories with the process umask (usually 0755), so the mode is set
+/// explicitly: the wrapper holds the staged inputs and code, and other local users must not be
+/// able to list or read them.
+fn private_staging_dir(shared: Option<&Path>) -> std::io::Result<tempfile::TempDir> {
+    let dir = match shared {
+        Some(shared) => {
+            std::fs::create_dir_all(shared)?;
+            tempfile::Builder::new()
+                .prefix("iceage_exec_")
+                .tempdir_in(shared)?
+        }
+        None => tempfile::Builder::new().prefix("iceage_exec_").tempdir()?,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 /// Makes a mounted dir and its files readable by a container user that is not the host owner.
 /// Call it on the mounted dirs only, never on the 0700 wrapper from `tempdir`: the Docker daemon
 /// (root) resolves the bind-mount source path, so parents need no access for the container uid and
@@ -219,14 +241,7 @@ pub async fn execute_polyglot(
         .or(manifest.entrypoint.as_deref())
         .ok_or_else(|| IceAgeError::Bundle("exec manifest missing 'entrypoint'".into()))?;
 
-    let temp_root = if let Some(shared) = &config.shared_tmp_dir {
-        std::fs::create_dir_all(shared)?;
-        tempfile::Builder::new()
-            .prefix("iceage_exec_")
-            .tempdir_in(shared)?
-    } else {
-        tempfile::Builder::new().prefix("iceage_exec_").tempdir()?
-    };
+    let temp_root = private_staging_dir(config.shared_tmp_dir.as_deref())?;
 
     let in_dir = temp_root.path().join("in");
     let code_dir = temp_root.path().join("code");
@@ -1404,7 +1419,8 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
     #[test]
     fn fixes_container_staging_wrapper_stays_private() {
         use std::os::unix::fs::PermissionsExt;
-        let wrapper = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let wrapper = private_staging_dir(Some(shared.path())).unwrap();
         let mounted = wrapper.path().join("in");
         std::fs::create_dir_all(&mounted).unwrap();
         std::fs::write(mounted.join("t.jsonl"), b"{}").unwrap();

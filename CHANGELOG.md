@@ -6,6 +6,7 @@ Fixes for the bugs found in the v0.1.2 code review, plus a few found while testi
 
 ### Security
 
+- **Staged inputs and code are no longer readable by other local users.** The per-run staging folder for exec bundles, and the WASM input folder, were created with the process umask (usually 0755), so on a shared host other users could list and read the staged table data and bundle code. Both are now 0700; only the folders mounted into the container are opened up for the container user.
 - **GitOps export no longer writes webhook URL secrets.** A webhook `url` with any path, query, fragment or userinfo (Slack, Teams and Discord keep their secret in the path) is exported as `${ICEAGE_SECRET_WEBHOOK_<NAME>_URL}`; only a bare `scheme://host[:port]` is written as is. Import restores the URL from that variable, and accepts a placeholder in a webhook `url` only as the whole value.
 - **The storage router no longer reads or writes the server's own files for `file://` URIs.** With no
   storage route configured, any `file://` URI, including a table location, manifest path or
