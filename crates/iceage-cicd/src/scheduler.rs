@@ -674,6 +674,10 @@ pub async fn tick_schedules(
                     iceage_storage::iceberg::HOLD_PROPERTY.to_string(),
                     "true".to_string(),
                 );
+                props.insert(
+                    HOLD_REASON_PROPERTY.to_string(),
+                    HOLD_REASON_SCHEMA_CHANGE.to_string(),
+                );
                 match ctx.rest.set_properties(t, props).await {
                     Ok(_) => held.push(t.clone()),
                     Err(e) => report.errors.push(format!("{t}: hold failed: {e}")),
@@ -1990,6 +1994,10 @@ for l in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         let alerts = f.alerts_titled("schema change");
         assert_eq!(alerts.len(), 1, "{alerts:?}");
         assert_eq!(alerts[0].category, "drift");
+        assert_eq!(
+            alerts[0].details_json["dedup_key"],
+            schema_gate_dedup_key("mart.dst")
+        );
         assert!(
             alerts[0].message.contains("added [note"),
             "{}",
