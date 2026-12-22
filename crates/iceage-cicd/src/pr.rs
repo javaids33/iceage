@@ -78,6 +78,23 @@ pub struct PrDiffSummary {
     pub comparison: BTreeMap<String, ComparisonInfo>,
     #[serde(default = "default_true")]
     pub workflows_passed: bool,
+    /// When the PR branch was last built (on open or "Update branch"). Rows stored before this
+    /// field existed have none; see `branch_age_reference`.
+    #[serde(default)]
+    pub branch_built_at: Option<DateTime<Utc>>,
+}
+
+/// The instant the branch-age guardrail measures from: when the branch was last built, or the
+/// PR's creation time for rows stored without a build time. Used by every evaluation of the
+/// guardrail so that open, approve, update and merge agree with `expires_at`.
+fn branch_age_reference(pr: &PullRequestRecord) -> DateTime<Utc> {
+    pr.diff_summary_json
+        .get("branch_built_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .or_else(|| DateTime::parse_from_rfc3339(&pr.created_at).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now)
 }
 
 fn default_true() -> bool {
@@ -744,6 +761,7 @@ async fn build_and_evaluate(
         weakened_checks,
         comparison,
         workflows_passed,
+        branch_built_at: Some(spec.branch_created_at),
     };
 
     Ok(CandidateOutcome {
@@ -963,9 +981,7 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
     if let Ok(mut diff_summary) =
         serde_json::from_value::<PrDiffSummary>(pr.diff_summary_json.clone())
     {
-        let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
+        let created_at = branch_age_reference(&pr);
         let prev_violations = diff_summary
             .guardrails
             .as_ref()
@@ -1386,9 +1402,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         };
 
     // 3. Evaluate every guardrail again at merge time (branch age and approvals included)
-    let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
+    let created_at = branch_age_reference(&pr);
     let report = evaluate_guardrails(
         &ctx.db,
         &GuardrailEvalInput {
@@ -4206,7 +4220,6 @@ mod tests {
     /// `pr.created_at`, which an update never changes. A PR older than `max_branch_age_hours`
     /// (24h by default) can never merge, even right after "Update branch" reported READY.
     #[tokio::test]
-    #[ignore = "bug: branch age is measured from PR creation, so update-branch cannot clear it"]
     async fn bug_branch_age_not_reset_by_update_branch() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -4230,6 +4243,44 @@ mod tests {
             "freshly rebuilt branch refused for age: {:?}",
             res.err().map(|e| e.to_string())
         );
+    }
+
+    /// Rows stored before `branch_built_at` existed fall back to `created_at`; newer rows use the
+    /// build time, so an old PR whose branch was just rebuilt is not "too old".
+    #[test]
+    fn fixes_old_rows_without_build_time_fall_back_to_created_at() {
+        let created = Utc::now() - Duration::hours(30);
+        let built = Utc::now() - Duration::hours(1);
+        let mut pr = PullRequestRecord {
+            id: "pr-age".into(),
+            number: 1,
+            title: "t".into(),
+            description: "".into(),
+            catalog_id: "site-a".into(),
+            author: "alice".into(),
+            status: PR_READY.into(),
+            branch_name: "pr_1".into(),
+            targets_json: serde_json::json!([]),
+            base_snapshots_json: serde_json::json!({}),
+            head_snapshots_json: serde_json::json!({}),
+            bundle_sha256: "abc".into(),
+            git_repo_id: None,
+            git_ref: None,
+            git_commit_sha: None,
+            diff_summary_json: serde_json::json!({}),
+            blast_radius_json: serde_json::json!({}),
+            approvals_json: serde_json::json!([]),
+            expires_at: None,
+            created_at: created.to_rfc3339(),
+            updated_at: created.to_rfc3339(),
+            merged_at: None,
+        };
+        let parse = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        assert_eq!(branch_age_reference(&pr), parse(&created.to_rfc3339()));
+        pr.diff_summary_json = serde_json::json!({ "branch_built_at": built.to_rfc3339() });
+        assert_eq!(branch_age_reference(&pr), parse(&built.to_rfc3339()));
+        pr.diff_summary_json = serde_json::json!({ "branch_built_at": null });
+        assert_eq!(branch_age_reference(&pr), parse(&created.to_rfc3339()));
     }
 
     /// Approval state machine on stored records (no catalog needed): every terminal state

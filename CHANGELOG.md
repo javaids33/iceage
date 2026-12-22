@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **"Update branch" now clears the branch-age guardrail.** Branch age is measured from when the
+  branch was last built (stored as `branch_built_at` in the PR's diff summary), not from when the PR
+  was created, in open, approve, update and merge. Before, a PR older than `max_branch_age_hours`
+  could never merge, even right after an update. Rows stored without a build time fall back to
+  their creation time.
 - **A pull request with failing or running workflows can no longer be merged.** `merge_pr` now
   refuses when the latest run of any `pull_request` workflow failed or has not finished, and names
   the workflows. Before, it only checked that the PR was open and re-evaluated guardrails, so a PR
