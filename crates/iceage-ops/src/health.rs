@@ -9,7 +9,8 @@ use iceage_cicd::guardrails::resolve_guardrail_for_target;
 use iceage_core::bundle::{AfterRule, Bundle, Manifest, SchemaContract};
 use iceage_core::cron;
 use iceage_core::keyring::{verify_signature_raw, KeyStatus, Keyring};
-use iceage_core::Result;
+use iceage_core::security::redact_secrets;
+use iceage_core::{IceAgeError, Result};
 use iceage_exec::sail::{CatalogBridge, SailClient};
 use iceage_storage::db::{AssetHealthRecord, IntegrationRecord, StateDb};
 use iceage_storage::iceberg::{
@@ -34,6 +35,35 @@ pub struct HealthSummary {
     pub critical_count: usize, // score < 40
     pub average_score: f64,
     pub assets: Vec<AssetHealthRecord>,
+    /// `"ok"`, `"partial"` (some namespaces or tables could not be evaluated) or `"unreachable"`
+    /// (the catalog listing failed, so no score exists and none must be shown).
+    #[serde(default = "status_ok")]
+    pub status: String,
+    /// Redacted error message when `status` is `"unreachable"`.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Tables and namespaces that failed to list, load or evaluate. Not scored.
+    #[serde(default)]
+    pub errors: Vec<HealthAssetError>,
+}
+
+fn status_ok() -> String {
+    "ok".to_string()
+}
+
+/// A table or namespace that could not be evaluated in a health run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthAssetError {
+    pub catalog_id: String,
+    pub asset_fqn: String,
+    /// Redacted with `redact_secrets`.
+    pub message: String,
+}
+
+impl HealthSummary {
+    pub fn errored_count(&self) -> usize {
+        self.errors.len()
+    }
 }
 
 pub struct HealthEvalContext<'a> {
@@ -86,6 +116,9 @@ pub fn summarize_health(catalog_id: &str, assets: Vec<AssetHealthRecord>) -> Hea
         critical_count,
         average_score,
         assets,
+        status: status_ok(),
+        error: None,
+        errors: Vec::new(),
     }
 }
 
@@ -95,20 +128,58 @@ pub async fn evaluate_catalog_health(ctx: &HealthEvalContext<'_>) -> Result<Heal
     let now = ctx.now.unwrap_or_else(Utc::now);
     let mut records = Vec::new();
 
-    let nss = ctx.rest.list_namespaces().await.unwrap_or_default();
+    let nss = match ctx.rest.list_namespaces().await {
+        Ok(nss) => nss,
+        Err(e) => return Ok(unreachable_summary(ctx, &e.to_string()).await),
+    };
+    let mut errors: Vec<HealthAssetError> = Vec::new();
+    let mut note_error = |asset_fqn: &str, e: &IceAgeError| {
+        errors.push(HealthAssetError {
+            catalog_id: ctx.catalog_id.to_string(),
+            asset_fqn: asset_fqn.to_string(),
+            message: redact_secrets(&e.to_string()),
+        });
+    };
     for ns_parts in nss {
         let ns = ns_parts.join(".");
-        let tables = ctx.rest.list_tables(&ns).await.unwrap_or_default();
+        let tables = match ctx.rest.list_tables(&ns).await {
+            Ok(t) => t,
+            Err(IceAgeError::NotFound(_)) => {
+                tracing::debug!(catalog = %ctx.catalog_id, %ns, "namespace vanished during health run");
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(catalog = %ctx.catalog_id, %ns, "health: listing tables failed: {}", redact_secrets(&e.to_string()));
+                note_error(&ns, &e);
+                continue;
+            }
+        };
         for ident in tables {
             let fqn = ident.fqn();
-            if let Ok(loaded) = ctx.rest.load_table_fqn(&fqn).await {
-                let rec = evaluate_table_asset(ctx, &fqn, &loaded.metadata, now).await?;
-                ctx.db.insert_asset_health(&rec)?;
-                records.push(rec);
+            let evaluated = match ctx.rest.load_table_fqn(&fqn).await {
+                Ok(loaded) => evaluate_table_asset(ctx, &fqn, &loaded.metadata, now).await,
+                Err(e) => Err(e),
+            };
+            match evaluated {
+                Ok(rec) => {
+                    ctx.db.insert_asset_health(&rec)?;
+                    records.push(rec);
+                }
+                Err(IceAgeError::NotFound(_)) => {
+                    tracing::debug!(catalog = %ctx.catalog_id, %fqn, "table dropped during health run; skipped");
+                }
+                Err(e) => {
+                    tracing::warn!(catalog = %ctx.catalog_id, %fqn, "health: table evaluation failed: {}", redact_secrets(&e.to_string()));
+                    note_error(&fqn, &e);
+                }
             }
         }
 
-        let views = ctx.rest.list_views(&ns).await.unwrap_or_default();
+        // Many REST catalogs do not implement views; a failed view listing is not a catalog fault.
+        let views = ctx.rest.list_views(&ns).await.unwrap_or_else(|e| {
+            tracing::debug!(catalog = %ctx.catalog_id, %ns, "health: listing views failed: {}", redact_secrets(&e.to_string()));
+            Vec::new()
+        });
         for v_ident in views {
             let v_fqn = v_ident.fqn();
             let rec = AssetHealthRecord {
@@ -141,7 +212,39 @@ pub async fn evaluate_catalog_health(ctx: &HealthEvalContext<'_>) -> Result<Heal
         records.push(rec);
     }
 
-    Ok(summarize_health(ctx.catalog_id, records))
+    let mut summary = summarize_health(ctx.catalog_id, records);
+    if !errors.is_empty() {
+        summary.status = "partial".to_string();
+        summary.errors = errors;
+    }
+    Ok(summary)
+}
+
+/// Build the summary for a catalog whose listing failed, and raise one deduped alert for it.
+/// No asset records are written and no score is reported.
+async fn unreachable_summary(ctx: &HealthEvalContext<'_>, raw_error: &str) -> HealthSummary {
+    let error = redact_secrets(raw_error);
+    tracing::warn!(catalog = %ctx.catalog_id, "health: catalog unreachable: {error}");
+    let alert = NewAlert {
+        severity: AlertSeverity::Critical,
+        category: AlertCategory::Integration,
+        catalog_id: Some(ctx.catalog_id.to_string()),
+        asset_fqn: None,
+        title: format!("Catalog {} is unreachable", ctx.catalog_id),
+        message: format!(
+            "Health could not be evaluated because listing the catalog failed: {error}"
+        ),
+        details_json: serde_json::json!({ "error": error }),
+    }
+    .with_dedup_key(format!("health_catalog_unreachable:{}", ctx.catalog_id));
+    if let Err(e) = ctx.alerts.emit_and_deliver_dedup(alert).await {
+        tracing::warn!(catalog = %ctx.catalog_id, "health: failed to emit unreachable alert: {}", redact_secrets(&e.to_string()));
+    }
+    let mut summary = summarize_health(ctx.catalog_id, Vec::new());
+    summary.average_score = 0.0;
+    summary.status = "unreachable".to_string();
+    summary.error = Some(error);
+    summary
 }
 
 async fn evaluate_table_asset(
@@ -572,7 +675,9 @@ async fn evaluate_table_asset(
     }
 
     for alert in alerts_to_emit {
-        let _ = ctx.alerts.emit_and_deliver_dedup(alert).await;
+        if let Err(e) = ctx.alerts.emit_and_deliver_dedup(alert).await {
+            tracing::warn!(catalog = %ctx.catalog_id, "health: failed to emit alert: {}", redact_secrets(&e.to_string()));
+        }
     }
 
     Ok(AssetHealthRecord {
@@ -661,7 +766,9 @@ async fn evaluate_integration_asset(
         .clamp(0.0, 100.0) as i64;
 
     for alert in alerts_to_emit {
-        let _ = ctx.alerts.emit_and_deliver_dedup(alert).await;
+        if let Err(e) = ctx.alerts.emit_and_deliver_dedup(alert).await {
+            tracing::warn!(catalog = %ctx.catalog_id, "health: failed to emit alert: {}", redact_secrets(&e.to_string()));
+        }
     }
 
     Ok(AssetHealthRecord {
@@ -1140,17 +1247,27 @@ mod tests {
                             ("200 OK", serde_json::json!({ "identifiers": [] }))
                         } else if segs.len() == 5 && segs[3] == "tables" {
                             let fqn = format!("{}.{}", segs[2], segs[4]);
-                            match guard.get(&fqn) {
-                                Some(meta) => (
-                                    "200 OK",
-                                    serde_json::json!({
-                                        "metadata-location": format!("{}/metadata/0.json", meta.location),
-                                        "metadata": meta,
-                                        "config": {}
-                                    }),
-                                ),
-                                None => {
-                                    ("404 Not Found", serde_json::json!({"error": "not found"}))
+                            // Test hooks: `*_boom` tables answer 500, `*_ghost` tables 404 (listed, then dropped).
+                            if segs[4].ends_with("_boom") {
+                                (
+                                    "500 Internal Server Error",
+                                    serde_json::json!({"error": "boom password=hunter2"}),
+                                )
+                            } else if segs[4].ends_with("_ghost") {
+                                ("404 Not Found", serde_json::json!({"error": "gone"}))
+                            } else {
+                                match guard.get(&fqn) {
+                                    Some(meta) => (
+                                        "200 OK",
+                                        serde_json::json!({
+                                            "metadata-location": format!("{}/metadata/0.json", meta.location),
+                                            "metadata": meta,
+                                            "config": {}
+                                        }),
+                                    ),
+                                    None => {
+                                        ("404 Not Found", serde_json::json!({"error": "not found"}))
+                                    }
                                 }
                             }
                         } else {
@@ -1825,7 +1942,6 @@ mod tests {
 
     /// An unreachable catalog must not read as a perfectly healthy one.
     #[tokio::test]
-    #[ignore = "bug: catalog listing errors are swallowed; an unreachable catalog scores 100/100"]
     async fn bug_health_unreachable_catalog_reports_healthy() {
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         let alerts = AlertEngine::new(db.clone());
@@ -1837,16 +1953,108 @@ mod tests {
             l.local_addr().unwrap()
         };
         let rest = IcebergRestClient::new(format!("http://{dead}"), "none", serde_json::json!({}));
-        let res =
-            evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, Utc::now()))
-                .await;
-        match res {
-            Err(_) => {}
-            Ok(s) => panic!(
-                "unreachable catalog reported total_assets={} average_score={}",
-                s.total_assets, s.average_score
-            ),
+        let ctx = health_ctx(&db, &rest, &router, &kr, &alerts, Utc::now());
+        let s = evaluate_catalog_health(&ctx).await.unwrap();
+        assert_eq!(s.status, "unreachable");
+        assert!(s.error.as_deref().is_some_and(|e| !e.is_empty()));
+        assert_eq!(s.total_assets, 0);
+        assert!(db
+            .list_latest_asset_health(Some("site-a"))
+            .unwrap()
+            .is_empty());
+        // A second run raises no second alert for the same catalog.
+        evaluate_catalog_health(&ctx).await.unwrap();
+        let open = db.list_alerts(Some("OPEN")).unwrap();
+        let unreachable: Vec<_> = open
+            .iter()
+            .filter(|a| a.title.contains("unreachable"))
+            .collect();
+        assert_eq!(unreachable.len(), 1, "got: {open:?}");
+    }
+
+    async fn two_good_tables_and_one(
+        router: &StorageRouter,
+        priv_hex: &str,
+        now: DateTime<Utc>,
+        extra: &str,
+    ) -> HashMap<String, TableMetadata> {
+        let recent_ms = (now - Duration::minutes(2)).timestamp_millis();
+        let mut tables = HashMap::new();
+        for name in ["mart.a", "mart.b"] {
+            let meta = build_signed_mv_meta(
+                router,
+                name,
+                priv_hex,
+                None,
+                None,
+                &[100],
+                &[recent_ms],
+                None,
+            )
+            .await;
+            tables.insert(name.to_string(), meta);
         }
+        let meta = build_signed_mv_meta(
+            router,
+            extra,
+            priv_hex,
+            None,
+            None,
+            &[100],
+            &[recent_ms],
+            None,
+        )
+        .await;
+        tables.insert(extra.to_string(), meta);
+        tables
+    }
+
+    #[tokio::test]
+    async fn fixes_health_one_bad_table_does_not_abort_run() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://warehouse/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 20, 0).unwrap();
+        let tables = two_good_tables_and_one(&router, &priv_hex, now, "mart.c_boom").await;
+        let rest_url = spawn_health_mock_rest(tables).await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+
+        let s = evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, now))
+            .await
+            .unwrap();
+        assert_eq!(s.status, "partial");
+        assert_eq!(s.total_assets, 2, "the two good tables are evaluated");
+        assert_eq!(s.errored_count(), 1);
+        assert_eq!(s.errors[0].asset_fqn, "mart.c_boom");
+        assert!(
+            !s.errors[0].message.contains("hunter2"),
+            "{:?}",
+            s.errors[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn fixes_health_dropped_table_mid_run_is_skipped() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://warehouse/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 20, 0).unwrap();
+        let tables = two_good_tables_and_one(&router, &priv_hex, now, "mart.c_ghost").await;
+        let rest_url = spawn_health_mock_rest(tables).await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+
+        let s = evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, now))
+            .await
+            .unwrap();
+        assert_eq!(s.status, "ok");
+        assert_eq!(s.total_assets, 2);
+        assert_eq!(s.errored_count(), 0, "a 404 is not counted as an error");
     }
 
     /// Pins the severity contract: a snapshot that claims code but lost its Puffin file is

@@ -2792,6 +2792,17 @@ async fn cmd_health(state: &AppState, cli: &Cli, args: &HealthArgs) -> Result<()
     } else {
         let val = serde_json::to_value(&summary)?;
         print_out(cli.json, &val, || {
+            if summary.status == "unreachable" {
+                println!(
+                    "Catalog {} Health: UNREACHABLE ({})",
+                    summary.catalog_id,
+                    summary.error.as_deref().unwrap_or("listing failed")
+                );
+                return;
+            }
+            for e in &summary.errors {
+                println!("  ERROR {}: {}", e.asset_fqn, e.message);
+            }
             println!(
                 "Catalog {} Health: {:.0}/100 (total={}, healthy={}, warning={}, critical={})",
                 summary.catalog_id,

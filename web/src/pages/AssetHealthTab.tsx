@@ -26,11 +26,22 @@ export const AssetHealthTab: React.FC<AssetHealthTabProps> = ({
     try {
       const updated = await api.evaluateAssetHealth(catalogId);
       await onRefresh(updated);
-      notify(
-        'ok',
-        'Asset Health Evaluated',
-        `Overall score: ${updated.overall_score}/100 across ${updated.total_assets} assets`
-      );
+      if (updated.overall_score === null || updated.status === 'unreachable') {
+        const detail = updated.unreachable_catalogs?.map((c) => `${c.catalog_id}: ${c.error}`).join('; ');
+        notify('error', 'Catalog unreachable', detail || 'Health could not be evaluated');
+      } else if ((updated.errored_count ?? 0) > 0) {
+        notify(
+          'warn',
+          'Asset Health Evaluated with errors',
+          `${updated.errored_count} asset(s) could not be evaluated; score covers ${updated.total_assets} assets`
+        );
+      } else {
+        notify(
+          'ok',
+          'Asset Health Evaluated',
+          `Overall score: ${updated.overall_score}/100 across ${updated.total_assets} assets`
+        );
+      }
     } catch (err) {
       notify('error', 'Evaluation failed', errorMessage(err));
     } finally {
@@ -46,12 +57,22 @@ export const AssetHealthTab: React.FC<AssetHealthTabProps> = ({
 
   return (
     <div className="stack-md" data-testid="asset-health-tab">
+      {healthSummary && (healthSummary.errored_count ?? 0) > 0 && (
+        <div className="pill pill-red" data-testid="asset-health-errors">
+          error: {healthSummary.errored_count} asset(s) could not be evaluated (
+          {healthSummary.errors?.map((e) => e.asset_fqn).join(', ')})
+        </div>
+      )}
       {/* Top Scorecard */}
       <div className="grid-4">
         <div className="stat-card">
           <div className="stat-label">Overall Platform Health</div>
           <div className="stat-value">
-            {healthSummary ? (
+            {healthSummary && healthSummary.overall_score === null ? (
+              <span className="pill pill-red" style={{ fontSize: 18, padding: '4px 12px' }}>
+                unreachable
+              </span>
+            ) : healthSummary && healthSummary.overall_score !== null ? (
               <span className={`pill pill-${scoreColorClass(healthSummary.overall_score)}`} style={{ fontSize: 18, padding: '4px 12px' }}>
                 {healthSummary.overall_score} / 100
               </span>
