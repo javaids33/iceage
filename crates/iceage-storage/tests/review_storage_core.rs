@@ -191,7 +191,6 @@ async fn bug_native_write_turns_values_that_do_not_fit_into_null() {
 /// a native write with a string column of that name is committed with a Parquet string column
 /// carrying the struct's field id: every engine then fails to read the table.
 #[tokio::test]
-#[ignore = "bug: native write stores a string column under a struct column's field id"]
 async fn bug_native_write_writes_a_string_into_a_struct_column() {
     let (rest, mock) = mock_catalog(table(
         json!([
@@ -228,6 +227,45 @@ async fn bug_native_write_writes_a_string_into_a_struct_column() {
                 .all(|t| matches!(t, DataType::Struct(_))),
         "committed a data file whose struct column `payload` holds {payload_types:?}"
     );
+}
+
+/// A table with a list or map column (or a write whose data has one) is refused before anything
+/// is written or committed.
+#[tokio::test]
+async fn fixes_native_write_refuses_list_and_map_columns() {
+    for ty in [
+        json!({"type": "list", "element-id": 3, "element": "long", "element-required": false}),
+        json!({"type": "map", "key-id": 3, "key": "string", "value-id": 4, "value": "long",
+               "value-required": false}),
+    ] {
+        let (rest, mock) = mock_catalog(table(
+            json!([
+                {"id": 1, "name": "id", "required": false, "type": "long"},
+                {"id": 2, "name": "nested", "required": false, "type": ty},
+            ]),
+            json!({}),
+        ))
+        .await;
+        let (router, _) = memory_router();
+        let input = batch(vec![
+            ("id", Arc::new(Int64Array::from(vec![1]))),
+            ("nested", Arc::new(StringArray::from(vec!["[1]"]))),
+        ]);
+        let err = write_arrow_snapshot(&rest, &router, "ns.t", None, &[input], BTreeMap::new())
+            .await
+            .expect_err("nested column must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("nested") && msg.contains("not supported"),
+            "{msg}"
+        );
+        assert!(matches!(
+            err,
+            iceage_core::error::IceAgeError::UnsupportedTable(_)
+        ));
+        assert!(written_data(&router).await.is_empty());
+        assert!(posts(&mock).is_empty(), "nothing may be committed");
+    }
 }
 
 /// `attach_code` reads the snapshot's existing statistics file to keep its other blobs, but turns

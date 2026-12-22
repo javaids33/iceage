@@ -6,7 +6,7 @@ use apache_avro::{
     Codec as AvroCodec, Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter,
 };
 use arrow::array::{new_null_array, Array, ArrayRef, AsArray, RecordBatch};
-use arrow::compute::{cast, cast_with_options};
+use arrow::compute::cast_with_options;
 use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use chrono::Utc;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -1557,8 +1557,11 @@ pub fn arrow_type_to_iceberg_json(dt: &DataType) -> Result<serde_json::Value> {
 
 pub fn iceberg_type_to_arrow(val: &serde_json::Value) -> Result<DataType> {
     let Some(s) = val.as_str() else {
-        // Fallback for nested struct/list/map represented as JSON string preview
-        return Ok(DataType::Utf8);
+        // A struct, list or map has no flat Arrow type here; mapping it to Utf8 would write a
+        // string under the nested column's field id and corrupt the table.
+        return Err(IceAgeError::Iceberg(format!(
+            "nested Iceberg type {val} is not supported by iceberg_type_to_arrow"
+        )));
     };
     let lower = s.trim().to_lowercase();
     let dt = match lower.as_str() {
@@ -1788,6 +1791,51 @@ fn check_native_write_format_v2(metadata: &TableMetadata) -> Result<()> {
              TBLPROPERTIES ('format-version' = '2')), or write it through a Spark Connect engine.",
             metadata.location, metadata.format_version
         )));
+    }
+    Ok(())
+}
+
+/// The native writer cannot write struct, list or map columns yet: it would store a flat value
+/// under the nested column's field id and leave a table no engine can read. Refuses when the
+/// table's current schema or the data to write has one at any depth.
+fn check_native_write_no_nested(
+    fqn: &str,
+    metadata: &TableMetadata,
+    batches: &[RecordBatch],
+) -> Result<()> {
+    let refuse = |col: &str, kind: &str| {
+        IceAgeError::UnsupportedTable(format!(
+            "table {fqn} column {col:?} is a {kind} column; nested types (struct, list, map) are \
+             not supported for native writes yet. Nothing was written. Write this table through \
+             a Spark Connect engine instead."
+        ))
+    };
+    if let Some(schema) = metadata.current_schema() {
+        for f in &schema.fields {
+            if let Some(kind) = f
+                .field_type
+                .get("type")
+                .and_then(|t| t.as_str())
+                .filter(|_| f.field_type.is_object())
+            {
+                return Err(refuse(&f.name, kind));
+            }
+        }
+    }
+    if let Some(b) = batches.first() {
+        for f in b.schema().fields() {
+            let kind = match f.data_type() {
+                DataType::Struct(_) => "struct",
+                DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _)
+                | DataType::ListView(_)
+                | DataType::LargeListView(_) => "list",
+                DataType::Map(_, _) => "map",
+                _ => continue,
+            };
+            return Err(refuse(f.name(), kind));
+        }
     }
     Ok(())
 }
@@ -2112,7 +2160,11 @@ async fn load_position_delete_file(
                     f.file_path
                 ))
             })?;
-            cast(batch.column(idx).as_ref(), dt).map_err(|e| {
+            let strict = arrow::compute::CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            cast_with_options(batch.column(idx).as_ref(), dt, &strict).map_err(|e| {
                 IceAgeError::Iceberg(format!(
                     "position delete file {} column {name:?}: {e}",
                     f.file_path
@@ -2125,7 +2177,11 @@ async fn load_position_delete_file(
         let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
         for i in 0..batch.num_rows() {
             if paths.is_null(i) || positions.is_null(i) {
-                continue;
+                return Err(IceAgeError::Iceberg(format!(
+                    "position delete file {} has a NULL file_path or pos at row {i}; refusing to \
+                     guess which row it deletes",
+                    f.file_path
+                )));
             }
             let (p, pos) = (paths.value(i), positions.value(i));
             match out.get_mut(p) {
@@ -2585,6 +2641,7 @@ pub async fn check_native_write(
     };
     check_native_format_version(&loaded.metadata, "writer")?;
     check_native_write_format_v2(&loaded.metadata)?;
+    check_native_write_no_nested(fqn, &loaded.metadata, batches)?;
     let has_rows = batches.iter().any(|b| b.num_rows() > 0);
     let input_cols: Vec<String> = batches
         .first()
@@ -3934,6 +3991,74 @@ mod tests {
             count_live_rows(&router, &meta, &meta.snapshots[0]).await,
             Err(IceAgeError::UnsupportedTable(_))
         ));
+    }
+
+    async fn put_delete_file(
+        router: &StorageRouter,
+        paths: arrow::array::ArrayRef,
+        pos: arrow::array::ArrayRef,
+    ) -> ManifestFileEntry {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("file_path", paths.data_type().clone(), true),
+            ArrowField::new("pos", pos.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![paths, pos]).unwrap();
+        let mut buf = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let path = "s3://warehouse/t/data/del.parquet";
+        router.put_bytes(path, bytes::Bytes::from(buf)).await.unwrap();
+        ManifestFileEntry {
+            content: 1,
+            file_path: path.into(),
+            file_format: "PARQUET".into(),
+            data_sequence_number: 2,
+            record_count: 1,
+            referenced_data_file: None,
+            file_path_bounds: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fixes_position_delete_reader_rejects_null_positions() {
+        let router = StorageRouter::default()
+            .with_memory_store("s3://warehouse/", Arc::new(InMemory::new()));
+        // NULL pos
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec!["a", "a"])),
+            Arc::new(Int64Array::from(vec![Some(1), None])),
+        )
+        .await;
+        assert!(load_position_delete_file(&router, &f).await.is_err());
+        // NULL file_path
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+            Arc::new(Int64Array::from(vec![1, 2])),
+        )
+        .await;
+        assert!(load_position_delete_file(&router, &f).await.is_err());
+        // a pos that does not fit int64 is an error, not NULL
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec!["a"])),
+            Arc::new(arrow::array::UInt64Array::from(vec![u64::MAX])),
+        )
+        .await;
+        assert!(load_position_delete_file(&router, &f).await.is_err());
+        // valid file still reads
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec!["a", "a"])),
+            Arc::new(Int64Array::from(vec![3, 1])),
+        )
+        .await;
+        assert_eq!(
+            load_position_delete_file(&router, &f).await.unwrap()["a"],
+            vec![1, 3]
+        );
     }
 
     #[test]
