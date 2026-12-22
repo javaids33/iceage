@@ -1838,7 +1838,7 @@ mod router_tests {
         let srv = enforced_server().await;
         let admin = token_for(&srv.state, "ada", Role::Admin);
         let viewer = token_for(&srv.state, "vera", Role::Viewer);
-        let url = "https://hooks.example.invalid/services/T1/B2?token=qs-tok&API_KEY=qs-key&x=1";
+        let url = "https://hooks.example.invalid/services/T1/B2/path-secret?token=qs-tok&API_KEY=qs-key&x=1";
         let (s, created) = srv
             .send(
                 "POST",
@@ -1852,15 +1852,13 @@ mod router_tests {
             .send("GET", "/api/webhooks", &viewer, serde_json::Value::Null)
             .await;
         for text in [created.to_string(), list.to_string()] {
+            for secret in ["qs-tok", "qs-key", "path-secret", "services/T1"] {
+                assert!(!text.contains(secret), "{secret} leaked: {text}");
+            }
             assert!(
-                !text.contains("qs-tok") && !text.contains("qs-key"),
+                text.contains("https://hooks.example.invalid/…#fp="),
                 "{text}"
             );
-            assert!(
-                text.contains("hooks.example.invalid/services/T1/B2"),
-                "{text}"
-            );
-            assert!(text.contains("x=1"), "{text}");
         }
         // Delivery still uses the real stored URL.
         let stored = srv.state.db.list_webhooks().unwrap();
@@ -1883,6 +1881,7 @@ mod router_tests {
         let id = created["id"].as_str().unwrap().to_string();
         let masked = created["url"].as_str().unwrap().to_string();
         assert_ne!(masked, url);
+        assert!(masked.contains("/…#fp="), "{masked}");
         let (s, _) = srv
             .send(
                 "POST",

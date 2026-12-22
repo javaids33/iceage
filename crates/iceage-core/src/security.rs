@@ -166,6 +166,37 @@ pub fn mask_url_secrets(url: &str) -> String {
     format!("{base}?{query}{frag}")
 }
 
+/// First 8 hex chars of the SHA-256 of a webhook URL, used to tell masked webhooks apart.
+pub fn webhook_url_fingerprint(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(url.as_bytes()))[..8].to_string()
+}
+
+/// Mask a webhook URL for API responses. Chat webhooks (Slack, Teams) carry the secret in the
+/// path, so only scheme, host and port stay visible, followed by `/…#fp=<fingerprint>`.
+pub fn mask_webhook_url(url: &str) -> String {
+    let fp = webhook_url_fingerprint(url);
+    let origin = url.split_once("://").map(|(scheme, rest)| {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        format!("{scheme}://{host}")
+    });
+    format!("{}/…#fp={fp}", origin.unwrap_or_else(|| "***".to_string()))
+}
+
+/// True when `submitted` is the masked form of `stored` (exact, or the same fingerprint behind
+/// a `/…#fp=` suffix), so an edit that echoes the masked URL keeps the stored one.
+pub fn is_masked_webhook_form_of(submitted: &str, stored: &str) -> bool {
+    let submitted = submitted.trim();
+    if submitted == mask_webhook_url(stored) {
+        return true;
+    }
+    submitted
+        .rsplit_once("/…#fp=")
+        .is_some_and(|(_, fp)| fp == webhook_url_fingerprint(stored))
+}
+
 fn is_secret_query_key(key: &str) -> bool {
     let norm: String = key
         .to_ascii_lowercase()
@@ -562,6 +593,32 @@ mod tests {
             mask_url_secrets("https://h/p?key=1&flag"),
             "https://h/p?key=***&flag"
         );
+    }
+
+    #[test]
+    fn mask_webhook_url_hides_path_and_credentials() {
+        let url = "https://svc:pw@hooks.slack.com:443/services/T1/B2/XXXX?x=1";
+        let m = mask_webhook_url(url);
+        assert!(m.starts_with("https://hooks.slack.com:443/…#fp="), "{m}");
+        for secret in ["XXXX", "pw", "services", "svc"] {
+            assert!(!m.contains(secret), "{m}");
+        }
+        assert_ne!(
+            m,
+            mask_webhook_url("https://hooks.slack.com:443/services/other")
+        );
+        assert!(is_masked_webhook_form_of(&m, url));
+        assert!(is_masked_webhook_form_of(
+            &format!(
+                "https://other.example/…#fp={}",
+                webhook_url_fingerprint(url)
+            ),
+            url
+        ));
+        assert!(!is_masked_webhook_form_of(
+            "https://hooks.slack.com:443/…#fp=00000000",
+            url
+        ));
     }
 
     #[test]

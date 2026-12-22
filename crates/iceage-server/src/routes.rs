@@ -4619,7 +4619,7 @@ impl From<iceage_storage::db::WebhookRecord> for WebhookDto {
         Self {
             id: w.id,
             name: w.name,
-            url: iceage_core::security::mask_url_secrets(&w.url),
+            url: iceage_core::security::mask_webhook_url(&w.url),
             secret: w
                 .secret
                 .filter(|s| !s.is_empty())
@@ -4658,7 +4658,7 @@ async fn create_webhook(
             .into_iter()
             .find(|w| w.id == id)
     }) {
-        if req.url.trim() == iceage_core::security::mask_url_secrets(&existing.url) {
+        if iceage_core::security::is_masked_webhook_form_of(&req.url, &existing.url) {
             req.url = existing.url.clone();
         }
         if req.secret.as_deref() == Some("***") {
