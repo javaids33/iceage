@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Asset health no longer counts Iceberg tags as stale branches.** Tags such as release markers are long-lived by design. Before, a tag older than the branch age limit lowered the maintenance score and raised a stale-branch alert. Only refs of type `branch` (or with no type) are checked now.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and
