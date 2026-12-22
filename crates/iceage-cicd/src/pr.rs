@@ -200,6 +200,8 @@ struct CandidateSpec<'a> {
     branch_created_at: DateTime<Utc>,
     check_reproduces: bool,
     lineage_override: Option<LineageGraph>,
+    /// Rebuilding an existing PR: once the table locks are held, the stored PR must still be open.
+    require_open_pr: bool,
 }
 
 struct CandidateOutcome {
@@ -382,6 +384,18 @@ async fn build_and_evaluate(
     }
     // One build or merge per table at a time in this server (the scheduler skips a busy table).
     let _table_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await;
+
+    // A merge or close may have finished while this build waited for the lock.
+    if spec.require_open_pr {
+        let stored = load_pr(&ctx.db, spec.pr_id)?;
+        if !is_open_status(&stored.status) {
+            return Err(IceAgeError::Conflict(format!(
+                "PR #{} is {}; it changed while waiting to be rebuilt",
+                stored.number,
+                stored.status.to_ascii_lowercase()
+            )));
+        }
+    }
 
     // 1. main's state per target
     let mut bases: BTreeMap<String, BaseState> = BTreeMap::new();
@@ -795,6 +809,7 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             branch_created_at: now,
             check_reproduces: req.check_reproduces,
             lineage_override: req.lineage_override,
+            require_open_pr: false,
         },
         &mut written,
     )
@@ -920,6 +935,7 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         return Err(IceAgeError::InvalidInput("approver cannot be empty".into()));
     }
     let mut pr = load_pr(db, id_or_num)?;
+    let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
     if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
             "cannot approve PR #{} because it is {}",
@@ -1013,7 +1029,12 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         pr.diff_summary_json = serde_json::to_value(&diff_summary)?;
     }
 
-    db.upsert_pull_request(&pr)?;
+    if !db.update_pull_request_if(&pr, &read_status, &read_updated_at)? {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed while the approval was being recorded; try again",
+            pr.number
+        )));
+    }
     Ok(pr)
 }
 
@@ -1049,6 +1070,7 @@ fn describe_snapshot(id: Option<i64>) -> String {
 /// Approvals are kept: the code under review has not changed.
 pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PrDetails> {
     let mut pr = load_pr(&ctx.db, id_or_num)?;
+    let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
     if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
             "PR #{} is {}; only open PRs can be updated",
@@ -1101,6 +1123,7 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
             branch_created_at: now,
             check_reproduces: prev_summary.map(|s| s.check_reproduces).unwrap_or(false),
             lineage_override: None,
+            require_open_pr: true,
         },
         &mut written,
     )
@@ -1122,7 +1145,17 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
     pr.blast_radius_json = serde_json::to_value(&out.blast_radius)?;
     pr.expires_at = Some((now + Duration::hours(policy.max_branch_age_hours.max(1))).to_rfc3339());
     pr.updated_at = now.to_rfc3339();
-    ctx.db.upsert_pull_request(&pr)?;
+    if !ctx
+        .db
+        .update_pull_request_if(&pr, &read_status, &read_updated_at)?
+    {
+        // The PR changed while this rebuild ran (for example a merge or close finished).
+        drop_failed_candidate_branch(ctx, &pr.branch_name, &written).await;
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed while its branch was being updated; reload it and try again",
+            pr.number
+        )));
+    }
 
     Ok(PrDetails {
         pr,
@@ -1169,9 +1202,13 @@ pub async fn refresh_out_of_date(
         pr.status.clone()
     };
     if new_status != pr.status {
+        let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
         pr.status = new_status;
         pr.updated_at = Utc::now().to_rfc3339();
-        db.upsert_pull_request(&pr)?;
+        if !db.update_pull_request_if(&pr, &read_status, &read_updated_at)? {
+            // Someone else changed the PR (a merge, close or rebuild): theirs wins.
+            return load_pr(db, &pr.id);
+        }
     }
     Ok(pr)
 }
@@ -1182,6 +1219,7 @@ pub async fn close_pr(
     reject: bool,
 ) -> Result<PullRequestRecord> {
     let mut pr = load_pr(&ctx.db, id_or_num)?;
+    let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
     if pr.status == PR_MERGED {
         return Err(IceAgeError::Conflict(format!(
             "PR #{} is already merged; revert the table instead",
@@ -1203,7 +1241,15 @@ pub async fn close_pr(
     pr.status = if reject { PR_REJECTED } else { PR_CLOSED }.to_string();
     pr.expires_at = None;
     pr.updated_at = Utc::now().to_rfc3339();
-    ctx.db.upsert_pull_request(&pr)?;
+    if !ctx
+        .db
+        .update_pull_request_if(&pr, &read_status, &read_updated_at)?
+    {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed while it was being closed; reload it and try again",
+            pr.number
+        )));
+    }
     Ok(pr)
 }
 
@@ -3881,7 +3927,6 @@ mod tests {
     /// refresh writes its stale copy back: the MERGED PR becomes OUT_OF_DATE, `merged_at` is
     /// cleared, and after "Update branch" the same PR merges a second time.
     #[tokio::test]
-    #[ignore = "bug: refresh_out_of_date blind-upserts a stale PR row and reopens a merged PR"]
     async fn bug_pr_read_refresh_reopens_merged_pr() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -3915,7 +3960,6 @@ mod tests {
     /// once the lock is held, so a merge that finishes while it waits is overwritten: the PR is
     /// stored as open again with its approvals.
     #[tokio::test]
-    #[ignore = "bug: update_pr_branch does not re-check PR status after waiting for the table lock"]
     async fn bug_update_branch_overwrites_pr_merged_while_it_waited() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -3961,6 +4005,31 @@ mod tests {
             "update_pr_branch reopened a PR merged while it waited (result ok={})",
             res.is_ok()
         );
+    }
+
+    /// `approve_pr` and `close_pr` read the PR, then write it back whole. If a merge finishes in
+    /// between, they must report a conflict and leave MERGED alone.
+    #[tokio::test]
+    async fn fixes_approve_and_close_do_not_overwrite_merged() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        let stale = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap();
+        // A direct stale write is refused by the compare-and-set.
+        let mut later = stale.clone();
+        later.status = PR_CLOSED.to_string();
+        assert!(!fx
+            .db
+            .update_pull_request_if(&later, &stale.status, &stale.updated_at)
+            .unwrap());
+        // The public entry points see MERGED and refuse.
+        assert!(approve_pr(&fx.db, &opened.pr.id, "bob").is_err());
+        assert!(close_pr(&fx.ctx(), &opened.pr.id, false).await.is_err());
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert_eq!(stored.status, PR_MERGED);
+        assert!(stored.merged_at.is_some());
     }
 
     /// A `pull_request` workflow failed, so the PR is CHECKS_FAILING, yet `merge_pr` only checks

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Pull request writes no longer overwrite newer state.** Approving, closing, refreshing (the
+  `OUT_OF_DATE` check on `GET /api/prs`) and updating a PR branch now write only if the PR is still
+  as they read it. A read could turn a just-merged PR back into `OUT_OF_DATE`, after which it could
+  merge a second time. A stale writer now gets a conflict error, or the stored PR, instead.
+  Updating a branch also re-checks that the PR is still open once it holds the table lock.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and
