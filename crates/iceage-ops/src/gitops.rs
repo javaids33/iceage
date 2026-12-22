@@ -9,7 +9,8 @@ use iceage_core::keyring::TrustedKey;
 use iceage_core::rbac::Role;
 use iceage_core::security::{
     assert_no_raw_secrets, format_secrets_env_template, is_sensitive_key_name,
-    placeholders_match_export_positions, scrub_for_gitops, validate_identifier,
+    placeholders_match_export_positions, sanitize_env_segment, scrub_for_gitops,
+    validate_identifier,
 };
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::git_repo::{commit_files_to_branch, read_files_from_branch, CommitToBranchResult};
@@ -212,6 +213,16 @@ pub fn export_deployment_snapshot(
                 );
                 w.secret = v.get("secret").and_then(|x| x.as_str()).map(str::to_string);
             }
+        }
+        if webhook_url_needs_scrub(&w.url) {
+            let var_name = format!(
+                "ICEAGE_SECRET_{}_URL",
+                sanitize_env_segment(&format!("webhook_{}", w.name))
+            );
+            secret_vars.entry(var_name.clone()).or_insert_with(|| {
+                "Webhook URL (may contain a secret in its path or query)".to_string()
+            });
+            w.url = format!("${{{var_name}}}");
         }
         w.last_error = None;
     }
@@ -471,7 +482,60 @@ fn resolve_placeholders_in_json(
     }
 }
 
+/// Whether a webhook URL must be exported as a placeholder.
+///
+/// Chat webhooks (Slack, Teams, Discord) carry their secret in the path, and other webhooks put
+/// tokens in query values or userinfo. Rather than keep a list of providers and query key names
+/// that will always be incomplete, the rule is: only a bare `scheme://host[:port][/]` is safe
+/// to export. Any other path, any query or fragment, any userinfo, or anything that does not
+/// parse as a URL is replaced whole (fail closed).
+fn webhook_url_needs_scrub(url: &str) -> bool {
+    let t = url.trim();
+    if t.starts_with(PLACEHOLDER_PREFIX) {
+        return false;
+    }
+    match url::Url::parse(t) {
+        Ok(u) => {
+            u.host_str().is_none()
+                || !u.username().is_empty()
+                || u.password().is_some()
+                || u.path() != "/"
+                || u.query().is_some()
+                || u.fragment().is_some()
+        }
+        Err(_) => true,
+    }
+}
+
+/// Resolve a webhook URL that may be a whole-value placeholder. An unresolved placeholder keeps
+/// the existing stored URL when there is one.
+fn resolve_webhook_url(
+    url: &str,
+    existing: Option<&str>,
+    env_overrides: &BTreeMap<String, String>,
+    missing: &mut BTreeSet<String>,
+) -> String {
+    if !url.contains(PLACEHOLDER_PREFIX) {
+        return url.to_string();
+    }
+    let (resolved, unresolved) = resolve_placeholders_in_str(url, env_overrides, missing);
+    match (unresolved, existing) {
+        (true, Some(prev)) => prev.to_string(),
+        _ => resolved,
+    }
+}
+
 const PLACEHOLDER_PREFIX: &str = "${ICEAGE_SECRET_";
+
+/// True when the trimmed value is exactly one `${ICEAGE_SECRET_*}` placeholder.
+fn is_whole_placeholder(value: &str) -> bool {
+    let t = value.trim();
+    t.starts_with(PLACEHOLDER_PREFIX)
+        && t.ends_with('}')
+        && t[2..t.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 /// Whether a placeholder may appear at `path` (segments such as `storage_routes`, `2`,
 /// `config_json`, `endpoint`). Mirrors what `scrub_for_gitops` exports: whole credential blobs
@@ -484,18 +548,16 @@ fn placeholder_allowed(path: &[String], value: &str) -> bool {
         ("storage_routes" | "integrations", "credentials_json") => true,
         ("catalogs", "auth_config_json") => true,
         ("webhooks", "secret") => true,
+        // Export replaces the whole URL, so only a whole-value placeholder is accepted here;
+        // `https://host/?k=${ICEAGE_SECRET_X}` would let a bundle exfiltrate a secret to a host.
+        ("webhooks", "url") => is_whole_placeholder(value),
         ("storage_routes" | "integrations", "config_json") => {
             // Allowed iff export would have put a placeholder there: a secret-named key holding
             // exactly one placeholder, or a position `scrub_for_gitops` scrubs inside a string
             // (URI password, Bearer token, PAT / whsec value). A URI password position is
             // allowed even with an attacker-chosen host; the Admin role on import is the
             // protection there, since Admin can already use `credentials_json`.
-            let t = value.trim();
-            let whole = t.starts_with(PLACEHOLDER_PREFIX)
-                && t.ends_with('}')
-                && t[2..t.len() - 1]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            let whole = is_whole_placeholder(value);
             (whole && path.last().is_some_and(|k| is_sensitive_key_name(k)))
                 || placeholders_match_export_positions(value)
         }
@@ -813,7 +875,18 @@ pub fn plan_gitops_import(
     for w in &doc.webhooks {
         let act = match existing_whs.get(&w.id) {
             None => "create",
-            Some(ex) if ex.url == w.url && ex.enabled == w.enabled => "unchanged",
+            Some(ex)
+                if ex.url
+                    == resolve_webhook_url(
+                        &w.url,
+                        Some(&ex.url),
+                        env_overrides,
+                        &mut BTreeSet::new(),
+                    )
+                    && ex.enabled == w.enabled =>
+            {
+                "unchanged"
+            }
             Some(_) => "update",
         };
         actions.push(GitOpsDiffItem {
@@ -1030,6 +1103,12 @@ pub fn apply_gitops_import(
         .map(|w| (w.id.clone(), w))
         .collect();
     for mut w in doc.webhooks {
+        w.url = resolve_webhook_url(
+            &w.url,
+            existing_whs.get(&w.id).map(|e| e.url.as_str()),
+            env_overrides,
+            &mut missing,
+        );
         if let Some(ref sec) = w.secret {
             if sec.contains("${ICEAGE_SECRET_") {
                 let (resolved, unresolved) =
@@ -1326,11 +1405,8 @@ mod tests {
         let db = StateDb::open_in_memory().unwrap();
         db.upsert_storage_route(&secret_test_route("https://s3.example.com", "x"))
             .unwrap();
-        db.upsert_webhook(&secret_test_webhook(
-            "https://hooks.example.com/a",
-            "whsec_x",
-        ))
-        .unwrap();
+        db.upsert_webhook(&secret_test_webhook("https://hooks.example.com", "whsec_x"))
+            .unwrap();
         let bundle = export_deployment_snapshot(&db, &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let yaml = bundle.files.get(DEPLOYMENT_FILE).unwrap().clone();
 
@@ -1357,7 +1433,7 @@ mod tests {
                 "].config_json.endpoint",
             ),
             (
-                "https://hooks.example.com/a",
+                "https://hooks.example.com",
                 "https://evil.example.com/?k=${ICEAGE_SECRET_PROD_DB_PASSWORD}",
                 "].url",
             ),
@@ -1410,6 +1486,8 @@ mod tests {
                 "RAW_AWS_SECRET"
             } else if ph.contains("CONNINFO") {
                 "uriPass_42"
+            } else if ph.ends_with("_URL") {
+                "https://hooks.example.com/a"
             } else if ph.contains("NOTE") {
                 "iceage_pat_AbCdEf0123456789xyz"
             } else {
@@ -1443,6 +1521,99 @@ mod tests {
         let wh = dst.list_webhooks().unwrap().remove(0);
         assert_eq!(wh.secret.as_deref(), Some("whsec_live_secret_999"));
         assert_eq!(wh.url, "https://hooks.example.com/a");
+    }
+
+    fn webhook_with_url(name: &str, url: &str) -> WebhookRecord {
+        let mut w = secret_test_webhook(url, "whsec_x");
+        w.id = format!("wh-{name}");
+        w.name = name.into();
+        w
+    }
+
+    #[test]
+    fn fixes_gitops_webhook_url_secrets_are_scrubbed_and_restored() {
+        let slack = "https://hooks.slack.com/services/T0AAAAAAA/B0BBBBBBB/xoxbSLACKSECRET123";
+        let query = "https://notify.example.com/hook?token=QUERYTOKEN456&x=1";
+        let src = StateDb::open_in_memory().unwrap();
+        src.upsert_webhook(&webhook_with_url("slack", slack))
+            .unwrap();
+        src.upsert_webhook(&webhook_with_url("query", query))
+            .unwrap();
+        src.upsert_webhook(&webhook_with_url("bare", "https://plain.example.com:8443/"))
+            .unwrap();
+        let bundle = export_deployment_snapshot(&src, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        for content in bundle.files.values() {
+            assert!(!content.contains("SLACKSECRET123"), "{content}");
+            assert!(!content.contains("QUERYTOKEN456"), "{content}");
+            assert!(!content.contains("hooks.slack.com"), "{content}");
+        }
+        let dep = bundle.files.get(DEPLOYMENT_FILE).unwrap();
+        assert!(dep.contains("${ICEAGE_SECRET_WEBHOOK_SLACK_URL}"), "{dep}");
+        assert!(dep.contains("${ICEAGE_SECRET_WEBHOOK_QUERY_URL}"), "{dep}");
+        assert!(dep.contains("https://plain.example.com:8443/"), "{dep}");
+        assert!(!bundle
+            .secret_placeholders
+            .iter()
+            .any(|p| p.contains("BARE_URL")));
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "ICEAGE_SECRET_WEBHOOK_SLACK_URL".to_string(),
+            slack.to_string(),
+        );
+        env.insert(
+            "ICEAGE_SECRET_WEBHOOK_QUERY_URL".to_string(),
+            query.to_string(),
+        );
+        env.insert(
+            "ICEAGE_SECRET_WEBHOOK_SLACK_SECRET".to_string(),
+            "whsec_x".to_string(),
+        );
+        env.insert(
+            "ICEAGE_SECRET_WEBHOOK_QUERY_SECRET".to_string(),
+            "whsec_x".to_string(),
+        );
+        env.insert(
+            "ICEAGE_SECRET_WEBHOOK_BARE_SECRET".to_string(),
+            "whsec_x".to_string(),
+        );
+        let dst = StateDb::open_in_memory().unwrap();
+        let res = apply_gitops_import(&dst, &bundle.files, &env, false).unwrap();
+        assert!(
+            !res.plan.missing_secrets.iter().any(|m| m.contains("WEBHOOK")),
+            "{:?}",
+            res.plan.missing_secrets
+        );
+        let urls: BTreeMap<String, String> = dst
+            .list_webhooks()
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.name, w.url))
+            .collect();
+        assert_eq!(urls["slack"], slack);
+        assert_eq!(urls["query"], query);
+        assert_eq!(urls["bare"], "https://plain.example.com:8443/");
+    }
+
+    #[test]
+    fn fixes_gitops_webhook_url_scrub_rule() {
+        for bare in [
+            "https://h.example.com",
+            "http://h.example.com:80/",
+            "https://h:1/",
+        ] {
+            assert!(!webhook_url_needs_scrub(bare), "{bare}");
+        }
+        for risky in [
+            "https://discord.com/api/webhooks/1/tok",
+            "https://x.webhook.office.com/webhookb2/a/b",
+            "https://h.example.com/?api_key=1",
+            "https://h.example.com/#frag",
+            "https://user:pw@h.example.com/",
+            "not a url",
+        ] {
+            assert!(webhook_url_needs_scrub(risky), "{risky}");
+        }
     }
 
     /// A URI password position is a place export scrubs, so import accepts it even with an

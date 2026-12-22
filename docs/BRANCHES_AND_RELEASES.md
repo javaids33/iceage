@@ -282,13 +282,19 @@ deploy/prod
 Secrets are never written. Each one becomes a placeholder such as
 `ICEAGE_SECRET_ROUTE_ROUTE_WAREHOUSE_SECRET_ACCESS_KEY`. Private signing keys stay on the machine.
 
+A webhook `url` is exported as a placeholder (`ICEAGE_SECRET_WEBHOOK_<NAME>_URL`) unless it is a
+bare `scheme://host[:port][/]`. Slack, Teams and Discord webhooks keep their secret in the path,
+and others put a token in the query or the userinfo, so any path, query, fragment or userinfo
+gets the whole URL replaced.
+
 On import, `${ICEAGE_SECRET_*}` placeholders are resolved from the server's environment only in
 secret fields: `credentials_json`, `auth_config_json`, a webhook `secret`, and secret-named keys
 (`password`, `token`, `secret_access_key` and so on) in `config_json`. In `config_json` a
 placeholder is also accepted where export would have put one inside a string: a connection-URI
 password (`postgres://user:${...}@host`), a `Bearer` token, or a whole value that was a personal
-access token or `whsec_` secret. A placeholder anywhere else, such as a route `endpoint` path or
-query, a host name or a webhook `url`, fails the plan and the import with the field path, and
+access token or `whsec_` secret. A webhook `url` accepts a placeholder only as the entire value.
+A placeholder anywhere else, such as a route `endpoint` path or query, a host name or part of a
+webhook `url`, fails the plan and the import with the field path, and
 nothing is written.
 
 Limit: a URI password position is accepted whatever the host, so a bundle can still write

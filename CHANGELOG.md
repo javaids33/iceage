@@ -41,6 +41,7 @@
 - A plugin gate now passes only when the plugin returns `status: "passed"`. A missing or unknown status, a malformed result or checks list, or any failed check now fails the gate with the reason in the plugin logs. Before, a missing status counted as passed.
 ### Security
 
+- **GitOps export no longer writes webhook URL secrets.** A webhook `url` with any path, query, fragment or userinfo (Slack, Teams and Discord keep their secret in the path) is exported as `${ICEAGE_SECRET_WEBHOOK_<NAME>_URL}`; only a bare `scheme://host[:port]` is written as is. Import restores the URL from that variable, and accepts a placeholder in a webhook `url` only as the whole value.
 - **The storage router no longer reads or writes the server's own files for `file://` URIs.** With no
   storage route configured, any `file://` URI, including a table location, manifest path or
   statistics path taken from catalog metadata, resolved to the server's filesystem rooted at `/`.
