@@ -207,10 +207,32 @@ async fn run_cli(cli: Cli) -> Result<()> {
         if run_remote(&api, &cli).await? {
             return Ok(());
         }
+        bail!(
+            "`iceage {}` is not supported with --api-url; run it on the server or unset --api-url",
+            remote_unsupported_label(&cli.command)
+        );
     }
 
     let state = AppState::init(data_dir, cli.state_db.clone())?;
     run_local(&state, &cli).await
+}
+
+/// Command name shown when a command has no remote implementation under `--api-url`.
+fn remote_unsupported_label(command: &Commands) -> &'static str {
+    match command {
+        Commands::Diff(_) => "diff",
+        Commands::Run(_) => "run",
+        Commands::Pr { action } => match action {
+            PrCommands::Ab(_) => "pr ab",
+            _ => "pr open --bundle",
+        },
+        Commands::Guardrails { action } => match action {
+            GuardrailCommands::Check { .. } => "guardrails check",
+            _ => "guardrails",
+        },
+        Commands::Hooks { .. } => "hooks test",
+        _ => "this command",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

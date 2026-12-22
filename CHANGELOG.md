@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- With `--api-url` set, `diff`, `run`, `pr ab`, `pr open --bundle`, `guardrails check` and `hooks test` now exit non-zero with an error. They used to run silently against the local state database and key, bypassing the server's access control.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

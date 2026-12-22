@@ -49,7 +49,6 @@ fn dead_url() -> String {
 /// `run_cli` then runs the command against the LOCAL state DB and catalogs without a word,
 /// although the user pointed the CLI at a server.
 #[test]
-#[ignore = "bug: --api-url silently falls back to local execution for unsupported commands"]
 fn bug_api_url_silently_falls_back_to_local_execution() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = tmp.path().join(".iceage").join("state.db");
@@ -71,6 +70,40 @@ fn bug_api_url_silently_falls_back_to_local_execution() {
         !db_path.exists(),
         "a local state DB was created although --api-url was given; stderr={stderr}"
     );
+}
+
+#[test]
+fn fixes_api_url_unsupported_commands_error_nonzero() {
+    let cases: &[&[&str]] = &[
+        &["diff", "a.b.c", "--base", "main", "--head", "dev"],
+        &["run", "a.b.c"],
+        &["pr", "ab", "--bundles", "d1,d2"],
+        &["pr", "open", "--bundle", "somedir"],
+        &["guardrails", "check", "pr-1"],
+        &["hooks", "test", "hook-1"],
+    ];
+    for case in cases {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join(".iceage").join("state.db");
+        let mut args = vec![
+            "--api-url".to_string(),
+            dead_url(),
+            "--state-db".to_string(),
+            db_path.to_str().unwrap().to_string(),
+        ];
+        args.extend(case.iter().map(|a| a.to_string()));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_iceage"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{case:?} succeeded");
+        assert!(
+            stderr.contains("not supported with --api-url"),
+            "{case:?}: stderr={stderr}"
+        );
+        assert!(!db_path.exists(), "{case:?} created a local state DB");
+    }
 }
 
 #[test]
