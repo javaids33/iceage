@@ -8,6 +8,11 @@
   in WASI `poll_oneoff` could hang the build forever. Runs now stop at the transform timeout
   (`timeout_secs`, default 30 s) with an error naming the bundle and the limit, and `poll_oneoff`
   returns `ENOSYS` to guests.
+- **WASM memory and table caps now apply to the whole module.** The 512 MiB and 100,000-element
+  caps were checked per memory and per table, so a multi-memory module could commit several times
+  the cap. Growth is now summed across the store and refused with an error naming the cap, and
+  multi-memory is turned off. WASI plugins in `iceage-ops` now share the same limiter, plus a
+  wall-clock limit (the plugin timeout) and the `poll_oneoff` denial; before, they had only fuel.
 
 ## 0.1.2 - 2026-12-21
 

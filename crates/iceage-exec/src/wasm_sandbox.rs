@@ -27,29 +27,101 @@ pub const DEFAULT_WASM_TIMEOUT_SECS: u64 = 30;
 /// WASI errno `ENOSYS`, returned for the denied `poll_oneoff` call.
 const WASI_ENOSYS: i32 = 52;
 
-struct WasmResourceLimiter {
+/// Caps guest memory and table growth across the whole store, not per memory: a module with
+/// several memories (multi-memory) would otherwise reach the cap once per memory.
+pub struct WasmResourceLimiter {
     max_memory_bytes: usize,
     max_table_elements: usize,
+    total_memory_bytes: usize,
+    total_table_elements: usize,
+}
+
+impl WasmResourceLimiter {
+    pub fn new(max_memory_bytes: usize, max_table_elements: usize) -> Self {
+        Self {
+            max_memory_bytes,
+            max_table_elements,
+            total_memory_bytes: 0,
+            total_table_elements: 0,
+        }
+    }
+}
+
+impl Default for WasmResourceLimiter {
+    fn default() -> Self {
+        Self::new(MEMORY_LIMIT_BYTES, TABLE_ELEMENTS_LIMIT)
+    }
 }
 
 impl ResourceLimiter for WasmResourceLimiter {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= self.max_memory_bytes)
+        // A single request over the cap is an ordinary failed `memory.grow` (returns -1).
+        if desired > self.max_memory_bytes {
+            return Ok(false);
+        }
+        let total = self
+            .total_memory_bytes
+            .saturating_add(desired.saturating_sub(current));
+        if total > self.max_memory_bytes {
+            return Err(wasmtime::Error::msg(format!(
+                "WASM total memory across all linear memories would be {total} bytes, over the {} MiB cap",
+                self.max_memory_bytes / (1024 * 1024)
+            )));
+        }
+        self.total_memory_bytes = total;
+        Ok(true)
     }
 
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= self.max_table_elements)
+        if desired > self.max_table_elements {
+            return Ok(false);
+        }
+        let total = self
+            .total_table_elements
+            .saturating_add(desired.saturating_sub(current));
+        if total > self.max_table_elements {
+            return Err(wasmtime::Error::msg(format!(
+                "WASM total table elements across all tables would be {total}, over the {} element cap",
+                self.max_table_elements
+            )));
+        }
+        self.total_table_elements = total;
+        Ok(true)
     }
+}
+
+/// Replace WASI `poll_oneoff` with one that returns `ENOSYS`. A clock sleep inside it runs on the
+/// host, uses no fuel and is not interrupted by epochs, so a guest could hold the thread forever.
+pub fn deny_poll_oneoff<T: 'static>(linker: &mut Linker<T>) -> wasmtime::Result<()> {
+    linker.allow_shadowing(true);
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "poll_oneoff",
+        |_caller: Caller<'_, T>, _a: i32, _b: i32, _c: i32, _d: i32| WASI_ENOSYS,
+    )?;
+    Ok(())
+}
+
+/// Advance the engine epoch once `timeout` passes. Dropping the returned sender cancels it.
+pub fn spawn_epoch_ticker(engine: &Engine, timeout: Duration) -> std::sync::mpsc::Sender<()> {
+    let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
+    let ticker_engine = engine.clone();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(timeout) {
+            ticker_engine.increment_epoch();
+        }
+    });
+    stop
 }
 
 struct WasmStoreState {
@@ -157,6 +229,9 @@ fn execute_wasm_inner(
     let mut config = Config::new();
     config.consume_fuel(true);
     config.epoch_interruption(true);
+    // Transforms use one linear memory; refusing the multi-memory proposal removes the case where
+    // the cap would have to hold across several. The summed limiter still applies.
+    config.wasm_multi_memory(false);
     let engine = Engine::new(&config)
         .map_err(|e| IceAgeError::Execution(format!("wasmtime engine init failed: {e}")))?;
 
@@ -201,10 +276,7 @@ fn execute_wasm_inner(
 
     let state = WasmStoreState {
         wasi,
-        limiter: WasmResourceLimiter {
-            max_memory_bytes: MEMORY_LIMIT_BYTES,
-            max_table_elements: TABLE_ELEMENTS_LIMIT,
-        },
+        limiter: WasmResourceLimiter::new(MEMORY_LIMIT_BYTES, TABLE_ELEMENTS_LIMIT),
     };
     let mut store = Store::new(&engine, state);
     store
@@ -217,15 +289,7 @@ fn execute_wasm_inner(
     let mut linker: Linker<WasmStoreState> = Linker::new(&engine);
     add_to_linker_sync(&mut linker, |s: &mut WasmStoreState| &mut s.wasi)
         .map_err(|e| IceAgeError::Execution(format!("WASI linker setup failed: {e}")))?;
-    // A clock sleep inside poll_oneoff runs on the host, uses no fuel and is not interrupted by
-    // epochs, so a guest could hold the thread indefinitely. Deny it instead.
-    linker.allow_shadowing(true);
-    linker
-        .func_wrap(
-            "wasi_snapshot_preview1",
-            "poll_oneoff",
-            |_caller: Caller<'_, WasmStoreState>, _a: i32, _b: i32, _c: i32, _d: i32| WASI_ENOSYS,
-        )
+    deny_poll_oneoff(&mut linker)
         .map_err(|e| IceAgeError::Execution(format!("WASI poll_oneoff override failed: {e}")))?;
 
     let instance = linker
@@ -237,13 +301,7 @@ fn execute_wasm_inner(
         .map_err(|e| IceAgeError::Execution(format!("WASM missing _start export: {e}")))?;
 
     // Ticker: advance the epoch when the deadline passes; dropping `_stop` cancels it.
-    let (_stop, stop_rx) = std::sync::mpsc::channel::<()>();
-    let ticker_engine = engine.clone();
-    std::thread::spawn(move || {
-        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(timeout) {
-            ticker_engine.increment_epoch();
-        }
-    });
+    let _stop = spawn_epoch_ticker(&engine, timeout);
 
     let call_res = start.call(&mut store, ());
     drop(store);
@@ -462,7 +520,6 @@ mod tests {
     /// The limiter checks each memory against 512 MiB on its own; with multi-memory a module
     /// declares several and commits more than the cap in total (3 x 256 MiB here).
     #[test]
-    #[ignore = "bug: WASM memory cap is per linear memory; multi-memory modules exceed 512 MiB total"]
     fn bug_wasm_multi_memory_exceeds_total_memory_cap() {
         let wat = br#"(module
             (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
@@ -481,6 +538,50 @@ mod tests {
             !err.contains("exited with code 42"),
             "module committed 768 MiB under a 512 MiB cap: {err}"
         );
+    }
+
+    /// With multi-memory enabled on the engine, the limiter itself must refuse the second memory.
+    #[test]
+    fn fixes_wasm_memories_capped_in_total_by_limiter() {
+        let mut config = Config::new();
+        config.wasm_multi_memory(true);
+        let engine = Engine::new(&config).unwrap();
+        let module = Module::new(
+            &engine,
+            r#"(module (memory 4096) (memory 4096) (memory 4096))"#,
+        )
+        .unwrap();
+        let mut store = Store::new(&engine, WasmResourceLimiter::default());
+        store.limiter(|l| l);
+        let err = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("512 MiB cap"), "got: {err:?}");
+    }
+
+    #[test]
+    fn fixes_wasm_tables_capped_in_total() {
+        let mut limiter = WasmResourceLimiter::default();
+        assert!(limiter.table_growing(0, 60_000, None).unwrap());
+        let err = limiter.table_growing(0, 60_000, None).unwrap_err();
+        assert!(err.to_string().contains("100000 element cap"), "got: {err}");
+        // Growing within what is already counted still works.
+        assert!(limiter.table_growing(60_000, 100_000, None).unwrap());
+
+        let mut config = Config::new();
+        config.wasm_multi_memory(true);
+        let engine = Engine::new(&config).unwrap();
+        let module = Module::new(
+            &engine,
+            r#"(module (table 60000 funcref) (table 60000 funcref))"#,
+        )
+        .unwrap();
+        let mut store = Store::new(&engine, WasmResourceLimiter::default());
+        store.limiter(|l| l);
+        let err = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("element cap"), "got: {err:?}");
     }
 
     /// Fuel counts instructions, not time: a WASI `poll_oneoff` clock sleep uses no fuel, so a
