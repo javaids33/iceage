@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- With `--api-url`, the CLI now percent-encodes catalog, table, PR, channel, consumer and other ids and query values in request URLs. An id containing `/`, `?`, `#`, `%` or a space used to produce a wrong request.
 - `read_count_24h` on channel consumers is now a rolling 24-hour count, kept in hourly buckets (new table `channel_consumer_read_buckets`, created on open for existing databases). It used to only grow, so it showed lifetime reads. After upgrade, existing consumers show 0 until new reads arrive; `read_count_total` is unchanged.
 - The multi-statement SQL guard now ends a `--` comment at `\r` as Spark does, follows nested `/* */` comments, and honours `\"` in double-quoted strings, so a `;` hidden by a lexer mismatch is refused. `sql_assert` gates run through the same guard and are refused when they contain an unquoted `;`.
 - With `--api-url` set, `diff`, `run`, `pr ab`, `pr open --bundle`, `guardrails check` and `hooks test` now exit non-zero with an error. They used to run silently against the local state database and key, bypassing the server's access control.
