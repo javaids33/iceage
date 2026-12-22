@@ -1545,6 +1545,18 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     pr.merged_at = Some(now_str);
     ctx.db.upsert_pull_request(&pr)?;
 
+    // A target whose scheduled build was failing is rebuilt on the next scheduler tick
+    // (reason `forced_after_fix_merge`, no backoff), so the fix is proven and its alert resolved.
+    // A table the scheduler's schema gate held is released: this reviewed PR published the schema.
+    let released = crate::scheduler::release_schema_gate_holds(ctx, &targets, pr.number).await;
+    if !released.is_empty() {
+        tracing::info!(pr = pr.number, targets = ?released, "released schema-change holds");
+    }
+    let rerun = crate::scheduler::mark_rerun_after_fix_merge(ctx, &targets);
+    if !rerun.is_empty() {
+        tracing::info!(pr = pr.number, targets = ?rerun, "marked for rebuild after fix merge");
+    }
+
     // Experimental: LTS channels with auto_backport follow main (ICEAGE_AUTO_BACKPORT=1 only).
     if crate::channels::auto_backport_enabled() {
         for r in crate::channels::ChannelEngine::new(ctx.db.clone())
@@ -4290,6 +4302,139 @@ mod tests {
             .is_empty());
         let merged = merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap();
         assert_eq!(merged.status, PR_MERGED);
+    }
+
+    /// Merging a fix for a target whose scheduled build is failing marks it for an immediate
+    /// rebuild; merging into a healthy table marks nothing.
+    #[tokio::test]
+    async fn merge_marks_a_failing_target_for_rerun_after_fix() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let targets = vec![REVIEW_T.to_string()];
+        let opened = fx.open().await;
+        crate::scheduler::record_build_failure(
+            &ctx,
+            &crate::job_state::build_job(ctx.catalog_id, REVIEW_T),
+            &targets,
+            "schedule_due",
+            "boom",
+        );
+        assert!(!crate::scheduler::fix_merge_marked(&ctx, &targets));
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert!(crate::scheduler::fix_merge_marked(&ctx, &targets));
+    }
+
+    #[tokio::test]
+    async fn merge_into_a_healthy_target_marks_no_rerun() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let opened = fx.open().await;
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert!(!crate::scheduler::fix_merge_marked(
+            &ctx,
+            &[REVIEW_T.to_string()]
+        ));
+    }
+
+    /// A hold set by the scheduler's schema gate is lifted when a reviewed PR merges into the
+    /// table: hold and reason are removed, the drift alert is resolved, and the scheduler builds
+    /// the table again.
+    #[tokio::test]
+    async fn merge_releases_a_schema_gate_hold_and_resolves_its_alert() {
+        use crate::alerts::{AlertCategory, AlertSeverity, NewAlert};
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let opened = fx.open().await;
+        fx.rest
+            .set_properties(
+                REVIEW_T,
+                BTreeMap::from([
+                    (HOLD_PROPERTY.to_string(), "true".to_string()),
+                    (
+                        crate::scheduler::HOLD_REASON_PROPERTY.to_string(),
+                        crate::scheduler::HOLD_REASON_SCHEMA_CHANGE.to_string(),
+                    ),
+                ]),
+            )
+            .await
+            .unwrap();
+        fx.alerts
+            .emit(
+                NewAlert {
+                    severity: AlertSeverity::Warning,
+                    category: AlertCategory::Drift,
+                    catalog_id: Some(ctx.catalog_id.to_string()),
+                    asset_fqn: Some(REVIEW_T.to_string()),
+                    title: "Scheduled rebuild blocked: schema change".into(),
+                    message: "x".into(),
+                    details_json: serde_json::json!({}),
+                }
+                .with_dedup_key(crate::scheduler::schema_gate_dedup_key(REVIEW_T)),
+            )
+            .unwrap();
+
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        let meta = fx.rest.load_table_fqn(REVIEW_T).await.unwrap().metadata;
+        assert!(!meta.is_held());
+        assert!(!meta
+            .properties
+            .contains_key(crate::scheduler::HOLD_REASON_PROPERTY));
+        assert!(fx.alerts.list_alerts(Some("OPEN")).unwrap().is_empty());
+        assert_eq!(fx.alerts.list_alerts(Some("RESOLVED")).unwrap().len(), 1);
+
+        // The test bundle has no schedule of its own, so force the tick; the point is that the
+        // table is no longer skipped as held.
+        let r = crate::scheduler::tick_schedules(&ctx, Some(&["mart".to_string()]), true, None)
+            .await
+            .unwrap();
+        assert!(r.skipped_held.is_empty(), "{r:?}");
+        assert_eq!(r.triggered_bundles.len() + r.unchanged.len(), 1, "{r:?}");
+    }
+
+    /// Holds that are not the schema gate's (post-merge check, revert, manual) survive a merge.
+    #[tokio::test]
+    async fn merge_keeps_holds_that_are_not_schema_gate_holds() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let opened = fx.open().await;
+        fx.rest
+            .set_properties(
+                REVIEW_T,
+                BTreeMap::from([(HOLD_PROPERTY.to_string(), "true".to_string())]),
+            )
+            .await
+            .unwrap();
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        let meta = fx.rest.load_table_fqn(REVIEW_T).await.unwrap().metadata;
+        assert!(meta.is_held(), "a plain hold is not released by a merge");
     }
 
     /// The branch-age guardrail says "rebase/recheck required", and `update_pr_branch` rebuilds
