@@ -1189,6 +1189,14 @@ impl IcebergRestClient {
     /// a write to another branch can record it as its snapshot's `schema-id` without touching the
     /// current schema that `main`'s readers and concurrent writers see.
     ///
+    /// Field ids are reused by column name only from the current schema and from schemas with a
+    /// higher `schema-id`, which are schemas added for writes on other branches that have not
+    /// become current (reusing them keeps ids stable when the same branch is rebuilt). A column
+    /// found only in older schemas was dropped; writing it again adds a new column with a new id
+    /// and never reuses the old one, so files written before the drop do not show their old
+    /// values again. Iceberg spec, "Schema Evolution": added columns get a new id, and ids are
+    /// never reused.
+    ///
     /// The commit asserts the last assigned field id (when it adds a schema) and the current
     /// schema id (when it changes the current schema), so a concurrent schema change makes it
     /// fail instead of being overwritten.
@@ -1228,14 +1236,21 @@ impl IcebergRestClient {
                     .all(|f| wanted_set.contains(f.name.as_str()))
         };
 
-        // Prefer the current schema, then the newest schema with the same column names.
+        // Which schemas may lend field ids or be reused as they are: the current schema and the
+        // ones added after it (see the doc comment of this function). A column that only older
+        // schemas have was dropped, so it must come back with a new id.
+        let current_id = meta.current_schema_id;
+        let reusable = |s: &&IcebergSchema| s.schema_id >= current_id;
+
+        // Prefer the current schema, then the newest later schema with the same column names.
         let existing_id = if input_schema.fields().is_empty()
             || meta.current_schema().map(same_names).unwrap_or(false)
         {
-            Some(meta.current_schema_id)
+            Some(current_id)
         } else {
             meta.schemas
                 .iter()
+                .filter(reusable)
                 .filter(|s| same_names(s))
                 .map(|s| s.schema_id)
                 .max()
@@ -1247,9 +1262,10 @@ impl IcebergRestClient {
         let target_schema_id = match existing_id {
             Some(id) => id,
             None => {
-                // Reuse field id/type/required by name, newest schema first.
+                // Reuse field id/type/required by name from the reusable schemas, newest last.
                 let mut by_name: BTreeMap<&str, &IcebergField> = BTreeMap::new();
-                let mut ordered: Vec<&IcebergSchema> = meta.schemas.iter().collect();
+                let mut ordered: Vec<&IcebergSchema> =
+                    meta.schemas.iter().filter(reusable).collect();
                 ordered.sort_by_key(|s| s.schema_id);
                 for s in ordered {
                     for f in &s.fields {

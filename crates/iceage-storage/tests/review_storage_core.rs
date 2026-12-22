@@ -723,6 +723,109 @@ async fn native_write_to_a_new_branch_asserts_the_ref_is_absent() {
         .all(|u| u["action"] != "set-current-schema"));
 }
 
+fn col(id: i64, name: &str, ty: &str) -> Value {
+    json!({"id": id, "name": name, "required": false, "type": ty})
+}
+
+fn schema_json(id: i64, fields: Vec<Value>) -> Value {
+    json!({"type": "struct", "schema-id": id, "fields": fields})
+}
+
+fn a_and_c_batch() -> RecordBatch {
+    batch(vec![
+        ("a", Arc::new(Int64Array::from(vec![1]))),
+        ("c", Arc::new(StringArray::from(vec!["x"]))),
+    ])
+}
+
+/// Schema 0 had `a` and `c` (id 2); schema 1, the current one, dropped `c`. Writing `c` again adds
+/// a new column with a new id (spec, "Schema Evolution": ids are never reused), so files written
+/// before the drop do not show their old `c` values again.
+#[tokio::test]
+async fn fixes_readded_column_gets_a_new_field_id() {
+    let (rest, mock) = mock_catalog(table(
+        json!([col(1, "a", "long")]),
+        json!({
+            "last-column-id": 2,
+            "current-schema-id": 1,
+            "schemas": [
+                schema_json(0, vec![col(1, "a", "long"), col(2, "c", "string")]),
+                schema_json(1, vec![col(1, "a", "long")]),
+            ],
+        }),
+    ))
+    .await;
+    // The mock replies with the table as it was, so only the request is checked.
+    let _ = rest
+        .align_arrow_to_schema("ns.t", &[a_and_c_batch()], true)
+        .await;
+    let commit = posts(&mock).pop().expect("a schema commit was sent");
+    let add = commit["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["action"] == "add-schema")
+        .expect("add-schema");
+    let fields = add["schema"]["fields"].as_array().unwrap();
+    assert_eq!(fields[0]["id"], 1, "`a` keeps its id");
+    let c_id = fields[1]["id"].as_i64().unwrap();
+    assert!(c_id > 2, "`c` got id {c_id}, the id of the dropped column");
+    assert_eq!(add["last-column-id"], c_id);
+    assert_eq!(add["schema"]["schema-id"], 2);
+    assert!(commit["requirements"].as_array().unwrap().iter().any(|r| {
+        r["type"] == "assert-last-assigned-field-id" && r["last-assigned-field-id"] == 2
+    }));
+}
+
+/// A schema added for a non-main branch (id above the current one) is reused when the same output
+/// is written again: no third schema, same field ids.
+#[tokio::test]
+async fn fixes_branch_schema_is_reused_on_a_second_write() {
+    let (rest, mock) = mock_catalog(table(
+        json!([col(1, "a", "long")]),
+        json!({
+            "last-column-id": 3,
+            "current-schema-id": 1,
+            "schemas": [
+                schema_json(0, vec![col(1, "a", "long"), col(2, "c", "string")]),
+                schema_json(1, vec![col(1, "a", "long")]),
+                schema_json(2, vec![col(1, "a", "long"), col(3, "c", "string")]),
+            ],
+        }),
+    ))
+    .await;
+    let w = rest
+        .align_arrow_to_schema("ns.t", &[a_and_c_batch()], false)
+        .await
+        .unwrap();
+    assert_eq!(w.schema_id, 2);
+    assert!(posts(&mock).is_empty(), "no schema was added");
+}
+
+/// An output with the current schema's columns keeps the current schema.
+#[tokio::test]
+async fn fixes_unchanged_output_keeps_the_current_schema() {
+    let (rest, mock) = mock_catalog(table(
+        json!([col(1, "a", "long")]),
+        json!({
+            "last-column-id": 2,
+            "current-schema-id": 1,
+            "schemas": [
+                schema_json(0, vec![col(1, "a", "long"), col(2, "c", "string")]),
+                schema_json(1, vec![col(1, "a", "long")]),
+            ],
+        }),
+    ))
+    .await;
+    let input = batch(vec![("a", Arc::new(Int64Array::from(vec![1])))]);
+    let w = rest
+        .align_arrow_to_schema("ns.t", &[input], true)
+        .await
+        .unwrap();
+    assert_eq!(w.schema_id, 1);
+    assert!(posts(&mock).is_empty(), "no schema was added");
+}
+
 /// Manifest list round trip at the extremes of the i64 fields.
 #[test]
 fn manifest_list_round_trips_extreme_values() {

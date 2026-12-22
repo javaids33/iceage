@@ -183,15 +183,29 @@ fn format_iceberg_type(v: &serde_json::Value) -> String {
     }
 }
 
+/// Parse `decimal(P, S)` (spaces allowed anywhere) into `(P, S)`.
+fn parse_decimal(t: &str) -> Option<(u32, u32)> {
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = compact.strip_prefix("decimal(")?.strip_suffix(')')?;
+    let (p, s) = inner.split_once(',')?;
+    Some((p.parse().ok()?, s.parse().ok()?))
+}
+
+/// Whether changing a column from `from_t` to `to_t` is a valid type promotion in Iceberg format
+/// v2 (spec, "Schema Evolution"): `int` to `long`, `float` to `double`, and `decimal(P, S)` to
+/// `decimal(P', S)` with `P' > P` (same scale). Anything else is breaking.
+///
+/// `date` to `timestamp` / `timestamp_ns` is a valid promotion only in format v3. IceAge's
+/// native reader and writer are v2-only, so it counts as breaking here; it may be allowed when
+/// v3 is supported. `timestamp` to `timestamptz` is never a promotion.
 fn is_widening_type_change(from_t: &str, to_t: &str) -> bool {
-    matches!(
-        (from_t, to_t),
-        ("int", "long")
-            | ("float", "double")
-            | ("date", "timestamp")
-            | ("date", "timestamptz")
-            | ("timestamp", "timestamptz")
-    )
+    if matches!((from_t, to_t), ("int", "long") | ("float", "double")) {
+        return true;
+    }
+    match (parse_decimal(from_t), parse_decimal(to_t)) {
+        (Some((p, s)), Some((p2, s2))) => s == s2 && p2 > p,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -856,4 +870,50 @@ pub fn infer_signer_state_from_report(
         }
     }
     (true, Some(KeyStatus::Active), None)
+}
+
+#[cfg(test)]
+mod type_change_tests {
+    use super::*;
+
+    #[test]
+    fn allows_the_v2_promotions() {
+        for (a, b) in [
+            ("int", "long"),
+            ("float", "double"),
+            ("decimal(10,2)", "decimal(12,2)"),
+            ("decimal(10, 2)", "decimal(12,2)"),
+            ("decimal( 9 , 0 )", "decimal(38, 0)"),
+        ] {
+            assert!(is_widening_type_change(a, b), "{a} -> {b}");
+        }
+    }
+
+    #[test]
+    fn refuses_everything_else() {
+        for (a, b) in [
+            ("long", "int"),
+            ("double", "float"),
+            ("int", "double"),
+            ("date", "timestamp"),
+            ("date", "timestamptz"),
+            ("date", "timestamp_ns"),
+            ("timestamp", "timestamptz"),
+            ("timestamptz", "timestamp"),
+            ("decimal(12,2)", "decimal(10,2)"),
+            ("decimal(10,2)", "decimal(10,2)"),
+            ("decimal(10,2)", "decimal(12,3)"),
+            ("decimal(10,2)", "long"),
+            ("int", "decimal(10,0)"),
+            ("decimal(x,2)", "decimal(12,2)"),
+        ] {
+            assert!(!is_widening_type_change(a, b), "{a} -> {b}");
+        }
+    }
+
+    #[test]
+    fn parses_decimal_with_spaces() {
+        assert_eq!(parse_decimal("decimal(10, 2)"), Some((10, 2)));
+        assert_eq!(parse_decimal("decimal(10,2"), None);
+    }
 }
