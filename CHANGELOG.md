@@ -10,6 +10,21 @@
 - Attaching code to a snapshot no longer drops the statistics already on it. Other engines' blobs are copied byte-for-byte, including ones IceAge cannot decode (for example `lz4`). If the existing statistics file cannot be read, attaching fails naming the file and nothing is replaced. A statistics file that no longer exists is skipped with a warning.
 - Tables in a multi-level namespace (`a.b.t`) now reach the catalog as namespace `[a, b]`, with the levels joined by `%1F` in the URL path as the Iceberg REST spec says (or the catalog's advertised `namespace-separator`). Before, IceAge sent the single level `"a.b"`. Reserved characters in a namespace level or table name are percent-encoded.
 - Creating a branch or tag, and syncing the table schema to `main` after a Spark Connect rollback, now send commit requirements. A branch or tag that already exists (or appears concurrently) is no longer re-pointed: the commit fails with a conflict. A schema change committed while the sync runs is no longer reverted.
+- **"Update branch" now clears the branch-age guardrail.** Branch age is measured from when the
+  branch was last built (stored as `branch_built_at` in the PR's diff summary), not from when the PR
+  was created, in open, approve, update and merge. Before, a PR older than `max_branch_age_hours`
+  could never merge, even right after an update. Rows stored without a build time fall back to
+  their creation time.
+- **A pull request with failing or running workflows can no longer be merged.** `merge_pr` now
+  refuses when the latest run of any `pull_request` workflow failed or has not finished, and names
+  the workflows. Before, it only checked that the PR was open and re-evaluated guardrails, so a PR
+  shown as `CHECKS_FAILING` could still merge. PRs with no `pull_request` workflows merge as before.
+  There is no override for this.
+- **Pull request writes no longer overwrite newer state.** Approving, closing, refreshing (the
+  `OUT_OF_DATE` check on `GET /api/prs`) and updating a PR branch now write only if the PR is still
+  as they read it. A read could turn a just-merged PR back into `OUT_OF_DATE`, after which it could
+  merge a second time. A stale writer now gets a conflict error, or the stored PR, instead.
+  Updating a branch also re-checks that the PR is still open once it holds the table lock. Closing or rejecting a PR that is already closed, rejected or merged is refused.
 
 ## 0.1.2 - 2026-12-21
 

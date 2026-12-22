@@ -1520,6 +1520,48 @@ jobs:
         Ok(())
     }
 
+    /// Compare-and-set update of a PR row: writes the mutable fields only if the stored row still
+    /// has `expected_status` and `expected_updated_at` (what the caller read). Returns whether it
+    /// applied; `false` means another writer changed or removed the row first.
+    pub fn update_pull_request_if(
+        &self,
+        pr: &PullRequestRecord,
+        expected_status: &str,
+        expected_updated_at: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE pull_requests SET
+                    title=?1, description=?2, status=?3, branch_name=?4, targets_json=?5,
+                    base_snapshots_json=?6, head_snapshots_json=?7, bundle_sha256=?8,
+                    diff_summary_json=?9, blast_radius_json=?10, approvals_json=?11,
+                    expires_at=?12, updated_at=?13, merged_at=?14
+                 WHERE id=?15 AND status=?16 AND updated_at=?17",
+                params![
+                    pr.title,
+                    pr.description,
+                    pr.status,
+                    pr.branch_name,
+                    pr.targets_json.to_string(),
+                    pr.base_snapshots_json.to_string(),
+                    pr.head_snapshots_json.to_string(),
+                    pr.bundle_sha256,
+                    pr.diff_summary_json.to_string(),
+                    pr.blast_radius_json.to_string(),
+                    pr.approvals_json.to_string(),
+                    pr.expires_at,
+                    pr.updated_at,
+                    pr.merged_at,
+                    pr.id,
+                    expected_status,
+                    expected_updated_at
+                ],
+            )
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
     pub fn list_pull_requests(&self) -> Result<Vec<PullRequestRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn

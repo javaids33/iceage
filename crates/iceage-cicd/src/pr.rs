@@ -78,6 +78,23 @@ pub struct PrDiffSummary {
     pub comparison: BTreeMap<String, ComparisonInfo>,
     #[serde(default = "default_true")]
     pub workflows_passed: bool,
+    /// When the PR branch was last built (on open or "Update branch"). Rows stored before this
+    /// field existed have none; see `branch_age_reference`.
+    #[serde(default)]
+    pub branch_built_at: Option<DateTime<Utc>>,
+}
+
+/// The instant the branch-age guardrail measures from: when the branch was last built, or the
+/// PR's creation time for rows stored without a build time. Used by every evaluation of the
+/// guardrail so that open, approve, update and merge agree with `expires_at`.
+fn branch_age_reference(pr: &PullRequestRecord) -> DateTime<Utc> {
+    pr.diff_summary_json
+        .get("branch_built_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .or_else(|| DateTime::parse_from_rfc3339(&pr.created_at).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now)
 }
 
 fn default_true() -> bool {
@@ -200,6 +217,8 @@ struct CandidateSpec<'a> {
     branch_created_at: DateTime<Utc>,
     check_reproduces: bool,
     lineage_override: Option<LineageGraph>,
+    /// Rebuilding an existing PR: once the table locks are held, the stored PR must still be open.
+    require_open_pr: bool,
 }
 
 struct CandidateOutcome {
@@ -382,6 +401,18 @@ async fn build_and_evaluate(
     }
     // One build or merge per table at a time in this server (the scheduler skips a busy table).
     let _table_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &targets).await;
+
+    // A merge or close may have finished while this build waited for the lock.
+    if spec.require_open_pr {
+        let stored = load_pr(&ctx.db, spec.pr_id)?;
+        if !is_open_status(&stored.status) {
+            return Err(IceAgeError::Conflict(format!(
+                "PR #{} is {}; it changed while waiting to be rebuilt",
+                stored.number,
+                stored.status.to_ascii_lowercase()
+            )));
+        }
+    }
 
     // 1. main's state per target
     let mut bases: BTreeMap<String, BaseState> = BTreeMap::new();
@@ -730,6 +761,7 @@ async fn build_and_evaluate(
         weakened_checks,
         comparison,
         workflows_passed,
+        branch_built_at: Some(spec.branch_created_at),
     };
 
     Ok(CandidateOutcome {
@@ -795,6 +827,7 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             branch_created_at: now,
             check_reproduces: req.check_reproduces,
             lineage_override: req.lineage_override,
+            require_open_pr: false,
         },
         &mut written,
     )
@@ -920,6 +953,7 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         return Err(IceAgeError::InvalidInput("approver cannot be empty".into()));
     }
     let mut pr = load_pr(db, id_or_num)?;
+    let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
     if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
             "cannot approve PR #{} because it is {}",
@@ -947,9 +981,7 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
     if let Ok(mut diff_summary) =
         serde_json::from_value::<PrDiffSummary>(pr.diff_summary_json.clone())
     {
-        let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
+        let created_at = branch_age_reference(&pr);
         let prev_violations = diff_summary
             .guardrails
             .as_ref()
@@ -1013,7 +1045,12 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         pr.diff_summary_json = serde_json::to_value(&diff_summary)?;
     }
 
-    db.upsert_pull_request(&pr)?;
+    if !db.update_pull_request_if(&pr, &read_status, &read_updated_at)? {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed while the approval was being recorded; try again",
+            pr.number
+        )));
+    }
     Ok(pr)
 }
 
@@ -1049,6 +1086,7 @@ fn describe_snapshot(id: Option<i64>) -> String {
 /// Approvals are kept: the code under review has not changed.
 pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PrDetails> {
     let mut pr = load_pr(&ctx.db, id_or_num)?;
+    let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
     if !is_open_status(&pr.status) {
         return Err(IceAgeError::Conflict(format!(
             "PR #{} is {}; only open PRs can be updated",
@@ -1101,6 +1139,7 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
             branch_created_at: now,
             check_reproduces: prev_summary.map(|s| s.check_reproduces).unwrap_or(false),
             lineage_override: None,
+            require_open_pr: true,
         },
         &mut written,
     )
@@ -1122,7 +1161,17 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
     pr.blast_radius_json = serde_json::to_value(&out.blast_radius)?;
     pr.expires_at = Some((now + Duration::hours(policy.max_branch_age_hours.max(1))).to_rfc3339());
     pr.updated_at = now.to_rfc3339();
-    ctx.db.upsert_pull_request(&pr)?;
+    if !ctx
+        .db
+        .update_pull_request_if(&pr, &read_status, &read_updated_at)?
+    {
+        // The PR changed while this rebuild ran (for example a merge or close finished).
+        drop_failed_candidate_branch(ctx, &pr.branch_name, &written).await;
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed while its branch was being updated; reload it and try again",
+            pr.number
+        )));
+    }
 
     Ok(PrDetails {
         pr,
@@ -1169,9 +1218,13 @@ pub async fn refresh_out_of_date(
         pr.status.clone()
     };
     if new_status != pr.status {
+        let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
         pr.status = new_status;
         pr.updated_at = Utc::now().to_rfc3339();
-        db.upsert_pull_request(&pr)?;
+        if !db.update_pull_request_if(&pr, &read_status, &read_updated_at)? {
+            // Someone else changed the PR (a merge, close or rebuild): theirs wins.
+            return load_pr(db, &pr.id);
+        }
     }
     Ok(pr)
 }
@@ -1182,10 +1235,18 @@ pub async fn close_pr(
     reject: bool,
 ) -> Result<PullRequestRecord> {
     let mut pr = load_pr(&ctx.db, id_or_num)?;
+    let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
     if pr.status == PR_MERGED {
         return Err(IceAgeError::Conflict(format!(
             "PR #{} is already merged; revert the table instead",
             pr.number
+        )));
+    }
+    if !is_open_status(&pr.status) {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} is already {}",
+            pr.number,
+            pr.status.to_ascii_lowercase()
         )));
     }
 
@@ -1203,8 +1264,68 @@ pub async fn close_pr(
     pr.status = if reject { PR_REJECTED } else { PR_CLOSED }.to_string();
     pr.expires_at = None;
     pr.updated_at = Utc::now().to_rfc3339();
-    ctx.db.upsert_pull_request(&pr)?;
+    if !ctx
+        .db
+        .update_pull_request_if(&pr, &read_status, &read_updated_at)?
+    {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} changed while it was being closed; reload it and try again",
+            pr.number
+        )));
+    }
     Ok(pr)
+}
+
+/// Refuse a merge unless every `pull_request` workflow passed on the PR's current build.
+/// The latest run of each workflow counts (a rebuild starts new runs). No workflows, no check.
+fn check_pr_workflows(
+    ctx: &CicdContext<'_>,
+    pr: &PullRequestRecord,
+    summary: &PrDiffSummary,
+) -> Result<()> {
+    let mut latest: BTreeMap<String, iceage_storage::db::WorkflowRunRecord> = BTreeMap::new();
+    // Runs come newest first; keep the first one seen per workflow.
+    for r in ctx.db.list_workflow_runs(Some(&pr.id))? {
+        if r.trigger_type == "pull_request" {
+            latest.entry(r.workflow_id.clone()).or_insert(r);
+        }
+    }
+    let name_of = |r: &iceage_storage::db::WorkflowRunRecord| {
+        r.summary_json
+            .get("workflow_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&r.workflow_id)
+            .to_string()
+    };
+    let running: Vec<String> = latest
+        .values()
+        .filter(|r| r.status != "PASSED" && r.status != "FAILED")
+        .map(name_of)
+        .collect();
+    if !running.is_empty() {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} cannot be merged: workflows still running: {}. Wait for them to finish.",
+            pr.number,
+            running.join(", ")
+        )));
+    }
+    let failed: Vec<String> = latest
+        .values()
+        .filter(|r| r.status == "FAILED")
+        .map(name_of)
+        .collect();
+    if !failed.is_empty() || !summary.workflows_passed {
+        let names = if failed.is_empty() {
+            "see the PR's workflow runs".to_string()
+        } else {
+            failed.join(", ")
+        };
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} cannot be merged: pull_request workflows failed: {names}. Fix the problem and update the branch.",
+            pr.number
+        )));
+    }
+    Ok(())
 }
 
 pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequestRecord> {
@@ -1243,6 +1364,10 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     let approvals = approver_names(&pr.approvals_json);
     let diff_summary: PrDiffSummary = serde_json::from_value(pr.diff_summary_json.clone())?;
 
+    // 0. `pull_request` workflows must have passed for the current build. This is the same
+    //    result that makes a PR CHECKS_FAILING, so the status and the merge cannot disagree.
+    check_pr_workflows(ctx, &pr, &diff_summary)?;
+
     // 1. main must not have moved since the branch was built.
     let stale = stale_targets(ctx.rest, &pr).await?;
     if let Some((target, expected, current)) = stale.first() {
@@ -1277,9 +1402,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         };
 
     // 3. Evaluate every guardrail again at merge time (branch age and approvals included)
-    let created_at = DateTime::parse_from_rfc3339(&pr.created_at)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
+    let created_at = branch_age_reference(&pr);
     let report = evaluate_guardrails(
         &ctx.db,
         &GuardrailEvalInput {
@@ -3881,7 +4004,6 @@ mod tests {
     /// refresh writes its stale copy back: the MERGED PR becomes OUT_OF_DATE, `merged_at` is
     /// cleared, and after "Update branch" the same PR merges a second time.
     #[tokio::test]
-    #[ignore = "bug: refresh_out_of_date blind-upserts a stale PR row and reopens a merged PR"]
     async fn bug_pr_read_refresh_reopens_merged_pr() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -3915,7 +4037,6 @@ mod tests {
     /// once the lock is held, so a merge that finishes while it waits is overwritten: the PR is
     /// stored as open again with its approvals.
     #[tokio::test]
-    #[ignore = "bug: update_pr_branch does not re-check PR status after waiting for the table lock"]
     async fn bug_update_branch_overwrites_pr_merged_while_it_waited() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -3963,11 +4084,48 @@ mod tests {
         );
     }
 
+    /// `approve_pr` and `close_pr` read the PR, then write it back whole. If a merge finishes in
+    /// between, they must report a conflict and leave MERGED alone.
+    #[tokio::test]
+    async fn fixes_approve_and_close_do_not_overwrite_merged() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        let stale = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap();
+        // A direct stale write is refused by the compare-and-set.
+        let mut later = stale.clone();
+        later.status = PR_CLOSED.to_string();
+        assert!(!fx
+            .db
+            .update_pull_request_if(&later, &stale.status, &stale.updated_at)
+            .unwrap());
+        // The public entry points see MERGED and refuse.
+        assert!(approve_pr(&fx.db, &opened.pr.id, "bob").is_err());
+        assert!(close_pr(&fx.ctx(), &opened.pr.id, false).await.is_err());
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert_eq!(stored.status, PR_MERGED);
+        assert!(stored.merged_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn fixes_close_refuses_already_closed_pr() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        close_pr(&fx.ctx(), &opened.pr.id, false).await.unwrap();
+        assert!(close_pr(&fx.ctx(), &opened.pr.id, false).await.is_err());
+        assert!(close_pr(&fx.ctx(), &opened.pr.id, true).await.is_err());
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert_eq!(stored.status, PR_CLOSED);
+    }
+
     /// A `pull_request` workflow failed, so the PR is CHECKS_FAILING, yet `merge_pr` only checks
     /// that the status is "open" and re-evaluates guardrails (which do not include workflow
     /// results). The failing CI run does not block the merge.
     #[tokio::test]
-    #[ignore = "bug: merge_pr ignores failed pull_request workflows (workflows_passed)"]
     async fn bug_merge_ignores_failed_pr_workflow() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -3996,12 +4154,72 @@ mod tests {
         );
     }
 
+    /// A `pull_request` workflow run that has not finished blocks the merge, with its own message.
+    #[tokio::test]
+    async fn fixes_merge_blocks_on_running_workflow() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        let wf = fx
+            .workflows
+            .upsert_workflow_yaml(
+                "name: slow-ci\non:\n  pull_request: {}\njobs:\n  ci:\n    steps: []\n",
+                None,
+                true,
+            )
+            .unwrap();
+        fx.db
+            .upsert_workflow_run(&iceage_storage::db::WorkflowRunRecord {
+                id: "run-slow".into(),
+                workflow_id: wf.id.clone(),
+                trigger_type: "pull_request".into(),
+                trigger_ref: Some(opened.pr.branch_name.clone()),
+                pr_id: Some(opened.pr.id.clone()),
+                status: "RUNNING".into(),
+                started_at: Utc::now().to_rfc3339(),
+                finished_at: None,
+                summary_json: serde_json::json!({ "workflow_name": "slow-ci" }),
+            })
+            .unwrap();
+        let err = merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("still running") && msg.contains("slow-ci"),
+            "{msg}"
+        );
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert!(is_open_status(&stored.status));
+    }
+
+    /// With no `pull_request` workflows configured, merging works as before.
+    #[tokio::test]
+    async fn fixes_merge_without_workflows_still_works() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        // The state DB seeds a default workflow; turn every workflow off.
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let opened = fx.open().await;
+        assert!(fx
+            .db
+            .list_workflow_runs(Some(&opened.pr.id))
+            .unwrap()
+            .is_empty());
+        let merged = merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap();
+        assert_eq!(merged.status, PR_MERGED);
+    }
+
     /// The branch-age guardrail says "rebase/recheck required", and `update_pr_branch` rebuilds
     /// the branch and extends `expires_at`, but `merge_pr` (and `approve_pr`) measure the age from
     /// `pr.created_at`, which an update never changes. A PR older than `max_branch_age_hours`
     /// (24h by default) can never merge, even right after "Update branch" reported READY.
     #[tokio::test]
-    #[ignore = "bug: branch age is measured from PR creation, so update-branch cannot clear it"]
     async fn bug_branch_age_not_reset_by_update_branch() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -4025,6 +4243,44 @@ mod tests {
             "freshly rebuilt branch refused for age: {:?}",
             res.err().map(|e| e.to_string())
         );
+    }
+
+    /// Rows stored before `branch_built_at` existed fall back to `created_at`; newer rows use the
+    /// build time, so an old PR whose branch was just rebuilt is not "too old".
+    #[test]
+    fn fixes_old_rows_without_build_time_fall_back_to_created_at() {
+        let created = Utc::now() - Duration::hours(30);
+        let built = Utc::now() - Duration::hours(1);
+        let mut pr = PullRequestRecord {
+            id: "pr-age".into(),
+            number: 1,
+            title: "t".into(),
+            description: "".into(),
+            catalog_id: "site-a".into(),
+            author: "alice".into(),
+            status: PR_READY.into(),
+            branch_name: "pr_1".into(),
+            targets_json: serde_json::json!([]),
+            base_snapshots_json: serde_json::json!({}),
+            head_snapshots_json: serde_json::json!({}),
+            bundle_sha256: "abc".into(),
+            git_repo_id: None,
+            git_ref: None,
+            git_commit_sha: None,
+            diff_summary_json: serde_json::json!({}),
+            blast_radius_json: serde_json::json!({}),
+            approvals_json: serde_json::json!([]),
+            expires_at: None,
+            created_at: created.to_rfc3339(),
+            updated_at: created.to_rfc3339(),
+            merged_at: None,
+        };
+        let parse = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        assert_eq!(branch_age_reference(&pr), parse(&created.to_rfc3339()));
+        pr.diff_summary_json = serde_json::json!({ "branch_built_at": built.to_rfc3339() });
+        assert_eq!(branch_age_reference(&pr), parse(&built.to_rfc3339()));
+        pr.diff_summary_json = serde_json::json!({ "branch_built_at": null });
+        assert_eq!(branch_age_reference(&pr), parse(&created.to_rfc3339()));
     }
 
     /// Approval state machine on stored records (no catalog needed): every terminal state
