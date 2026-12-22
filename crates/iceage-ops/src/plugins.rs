@@ -654,12 +654,30 @@ fn parse_jsonrpc_action_response(plugin_id: &str, raw: &str) -> Result<PluginAct
         ))
     })?;
 
-    let status = result_val
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("passed")
-        .to_string();
-    let logs: Vec<String> = result_val
+    // Gates fail closed: only an explicit `"passed"` passes. The contract is `"passed"` or
+    // `"failed"` (plugins/dbt-iceage/README.md: "set `status: \"failed\"` whenever any critical
+    // check has `ok: false`"). Anything else is reported as `"failed"` with a reason in `logs`.
+    let mut problems: Vec<String> = Vec::new();
+    let mut status = match result_val.get("status") {
+        Some(serde_json::Value::String(s)) if s == "passed" || s == "failed" => s.clone(),
+        Some(serde_json::Value::String(s)) => {
+            problems.push(format!(
+                "plugin '{plugin_id}' returned unknown result.status {s:?} (expected \"passed\" or \"failed\")"
+            ));
+            "failed".to_string()
+        }
+        Some(_) => {
+            problems.push(format!(
+                "plugin '{plugin_id}' returned a non-string result.status"
+            ));
+            "failed".to_string()
+        }
+        None => {
+            problems.push(format!("plugin '{plugin_id}' result is missing 'status'"));
+            "failed".to_string()
+        }
+    };
+    let mut logs: Vec<String> = result_val
         .get("logs")
         .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
         .unwrap_or_default()
@@ -672,16 +690,33 @@ fn parse_jsonrpc_action_response(plugin_id: &str, raw: &str) -> Result<PluginAct
             .cloned()
             .unwrap_or_else(|| serde_json::json!({})),
     );
-    let checks: Vec<PluginCheckResult> = result_val
-        .get("checks")
-        .and_then(|v| serde_json::from_value::<Vec<PluginCheckResult>>(v.clone()).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mut c| {
-            c.detail = redact_secrets(&c.detail);
-            c
-        })
-        .collect();
+    let checks: Vec<PluginCheckResult> = match result_val.get("checks") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(v) => match serde_json::from_value::<Vec<PluginCheckResult>>(v.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                problems.push(format!(
+                    "plugin '{plugin_id}' returned malformed checks ({e})"
+                ));
+                Vec::new()
+            }
+        },
+    }
+    .into_iter()
+    .map(|mut c| {
+        c.detail = redact_secrets(&c.detail);
+        c
+    })
+    .collect();
+    if checks.iter().any(|c| !c.ok) && status != "failed" {
+        problems.push(format!(
+            "plugin '{plugin_id}' reported status \"passed\" but has failed checks"
+        ));
+    }
+    if !problems.is_empty() {
+        status = "failed".to_string();
+        logs.extend(problems.iter().map(|p| redact_secrets(p)));
+    }
 
     Ok(PluginActionResponse {
         status,
@@ -1268,7 +1303,6 @@ print(json.dumps(resp))
     /// A gate plugin that reports failing checks but omits `status` must not pass the gate:
     /// `evaluate_all_gates` only fails a plugin gate when `status != "passed"`.
     #[test]
-    #[ignore = "bug: missing JSON-RPC result.status defaults to \"passed\" even when checks failed"]
     fn bug_plugin_failed_checks_without_status_pass_gate() {
         let raw = r#"{"jsonrpc":"2.0","id":"1","result":{"checks":[{"name":"row_count","ok":false,"detail":"0 rows"}]}}"#;
         let resp = parse_jsonrpc_action_response("p", raw).unwrap();
@@ -1277,5 +1311,29 @@ print(json.dumps(resp))
             resp.status, "passed",
             "failed checks reported as a passing gate"
         );
+    }
+
+    #[test]
+    fn fixes_plugin_gate_unknown_status_fails() {
+        let cases = [
+            r#"{"jsonrpc":"2.0","id":"1","result":{"status":"ok","checks":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","result":{"status":"PASSED"}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","result":{"status":true}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","result":"passed"}"#,
+            r#"{"jsonrpc":"2.0","id":"1","result":{"status":"passed","checks":"nope"}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","result":{"status":"passed","checks":[{"name":"a","ok":false,"detail":"x"}]}}"#,
+        ];
+        for raw in cases {
+            let resp = parse_jsonrpc_action_response("p", raw).unwrap();
+            assert_eq!(resp.status, "failed", "raw={raw}");
+            assert!(!resp.logs.is_empty(), "reason missing for raw={raw}");
+        }
+        let ok = parse_jsonrpc_action_response(
+            "p",
+            r#"{"jsonrpc":"2.0","id":"1","result":{"status":"passed","checks":[{"name":"a","ok":true,"detail":""}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.status, "passed");
     }
 }
