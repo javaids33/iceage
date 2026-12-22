@@ -329,6 +329,10 @@ wasm-bindgen --target web --remove-name-section --remove-producers-section \
 cd web && npm run build:play
 ```
 
+On Windows under Git Bash, pass the three remap prefixes as Windows paths (for example
+`$(cygpath -w "$(pwd)")` and `$(cygpath -w "$HOME/.cargo")`): rustc records `C:\...` paths, so
+Unix-style prefixes match nothing and the `.wasm` keeps your home directory. Run the grep check.
+
 Step 2 needs `wasm-bindgen-cli` at the same version as the `wasm-bindgen` crate in `Cargo.lock`
 (0.2.130): `cargo install wasm-bindgen-cli --version 0.2.130 --locked`. Then commit `site/play/`.
 
