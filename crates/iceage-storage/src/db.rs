@@ -869,6 +869,13 @@ impl StateDb {
                 UNIQUE(channel_id, consumer_name)
             );
 
+            CREATE TABLE IF NOT EXISTS channel_consumer_read_buckets (
+                consumer_id TEXT NOT NULL,
+                hour INTEGER NOT NULL,
+                reads INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (consumer_id, hour)
+            );
+
             CREATE TABLE IF NOT EXISTS channel_read_events (
                 id TEXT PRIMARY KEY,
                 channel_id TEXT NOT NULL,
@@ -3029,19 +3036,33 @@ jobs:
         &self,
         channel_id: &str,
     ) -> Result<Vec<ReleaseChannelConsumerRecord>> {
+        self.list_channel_consumers_at(channel_id, chrono::Utc::now().timestamp())
+    }
+
+    /// Lists consumers with `read_count_24h` summed from hourly buckets in the 24 hours up to
+    /// `now_ts` (unix seconds). The window is hour-granular: it covers the current hour and the
+    /// 23 before it.
+    pub fn list_channel_consumers_at(
+        &self,
+        channel_id: &str,
+        now_ts: i64,
+    ) -> Result<Vec<ReleaseChannelConsumerRecord>> {
+        let min_hour = now_ts.div_euclid(3600) - 23;
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
                 "SELECT id, channel_id, consumer_name, consumer_kind, owner, contact_channel,
-                        migration_status, read_count_total, read_count_24h, first_seen_at,
-                        last_seen_at, migrated_at, metadata_json
-                 FROM release_channel_consumers
+                        migration_status, read_count_total,
+                        COALESCE((SELECT SUM(b.reads) FROM channel_consumer_read_buckets b
+                                  WHERE b.consumer_id = c.id AND b.hour >= ?2), 0),
+                        first_seen_at, last_seen_at, migrated_at, metadata_json
+                 FROM release_channel_consumers c
                  WHERE channel_id = ?1
                  ORDER BY read_count_total DESC, consumer_name ASC",
             )
             .map_err(map_sql)?;
         let rows = stmt
-            .query_map(params![channel_id], map_consumer_row)
+            .query_map(params![channel_id, min_hour], map_consumer_row)
             .map_err(map_sql)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(map_sql)
@@ -3059,6 +3080,18 @@ jobs:
     }
 
     pub fn upsert_channel_consumer(&self, c: &ReleaseChannelConsumerRecord) -> Result<()> {
+        self.upsert_channel_consumer_at(c, chrono::Utc::now().timestamp())
+    }
+
+    /// Upserts a consumer. `c.read_count_24h` is the desired rolling 24h count: the difference to
+    /// the stored buckets is booked into the bucket for `now_ts`, and buckets older than 24h are
+    /// pruned.
+    pub fn upsert_channel_consumer_at(
+        &self,
+        c: &ReleaseChannelConsumerRecord,
+        now_ts: i64,
+    ) -> Result<()> {
+        let hour = now_ts.div_euclid(3600);
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO release_channel_consumers (
@@ -3093,6 +3126,31 @@ jobs:
             ],
         )
         .map_err(map_sql)?;
+        conn.execute(
+            "DELETE FROM channel_consumer_read_buckets WHERE hour < ?1",
+            params![hour - 23],
+        )
+        .map_err(map_sql)?;
+        let current: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(reads), 0) FROM channel_consumer_read_buckets
+                 WHERE consumer_id = (SELECT id FROM release_channel_consumers
+                                      WHERE channel_id = ?1 AND consumer_name = ?2)",
+                params![c.channel_id, c.consumer_name],
+                |r| r.get(0),
+            )
+            .map_err(map_sql)?;
+        let delta = c.read_count_24h - current;
+        if delta != 0 {
+            conn.execute(
+                "INSERT INTO channel_consumer_read_buckets (consumer_id, hour, reads)
+                 SELECT id, ?3, ?4 FROM release_channel_consumers
+                 WHERE channel_id = ?1 AND consumer_name = ?2
+                 ON CONFLICT(consumer_id, hour) DO UPDATE SET reads = reads + excluded.reads",
+                params![c.channel_id, c.consumer_name, hour, delta],
+            )
+            .map_err(map_sql)?;
+        }
         Ok(())
     }
 
@@ -3245,6 +3303,86 @@ fn map_consumer_row(r: &rusqlite::Row) -> rusqlite::Result<ReleaseChannelConsume
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn consumer(reads_total: i64, reads_24h: i64) -> ReleaseChannelConsumerRecord {
+        ReleaseChannelConsumerRecord {
+            id: StateDb::new_id(),
+            channel_id: "ch1".into(),
+            consumer_name: "dash".into(),
+            consumer_kind: "bi_dashboard".into(),
+            owner: "analytics".into(),
+            contact_channel: None,
+            migration_status: "ON_LTS".into(),
+            read_count_total: reads_total,
+            read_count_24h: reads_24h,
+            first_seen_at: "2026-01-01T00:00:00Z".into(),
+            last_seen_at: "2026-01-01T00:00:00Z".into(),
+            migrated_at: None,
+            metadata_json: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn fixes_read_count_24h_drops_old_reads() {
+        let db = StateDb::open_in_memory().unwrap();
+        let t0 = 1_800_000_000_i64;
+        db.upsert_channel_consumer_at(&consumer(5, 5), t0).unwrap();
+        // 2h later two more reads: 24h count is 7.
+        let mut c = db
+            .list_channel_consumers_at("ch1", t0 + 7200)
+            .unwrap()
+            .remove(0);
+        assert_eq!(c.read_count_24h, 5);
+        c.read_count_total += 2;
+        c.read_count_24h += 2;
+        db.upsert_channel_consumer_at(&c, t0 + 7200).unwrap();
+        let c = db
+            .list_channel_consumers_at("ch1", t0 + 7200)
+            .unwrap()
+            .remove(0);
+        assert_eq!((c.read_count_total, c.read_count_24h), (7, 7));
+        // 25h after the first reads only the later two are inside the window.
+        let c = db
+            .list_channel_consumers_at("ch1", t0 + 25 * 3600)
+            .unwrap()
+            .remove(0);
+        assert_eq!((c.read_count_total, c.read_count_24h), (7, 2));
+        // 30h after, nothing is left; the lifetime total is unchanged.
+        let c = db
+            .list_channel_consumers_at("ch1", t0 + 30 * 3600)
+            .unwrap()
+            .remove(0);
+        assert_eq!((c.read_count_total, c.read_count_24h), (7, 0));
+    }
+
+    #[test]
+    fn read_count_buckets_table_is_added_to_a_pre_existing_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            // Old schema: consumers table with a lifetime-style read_count_24h, no buckets table.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE release_channel_consumers (
+                    id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, consumer_name TEXT NOT NULL,
+                    consumer_kind TEXT NOT NULL DEFAULT 'bi_dashboard',
+                    owner TEXT NOT NULL DEFAULT 'analytics', contact_channel TEXT,
+                    migration_status TEXT NOT NULL DEFAULT 'ON_LTS',
+                    read_count_total INTEGER NOT NULL DEFAULT 0,
+                    read_count_24h INTEGER NOT NULL DEFAULT 0,
+                    first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, migrated_at TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}', UNIQUE(channel_id, consumer_name));
+                 INSERT INTO release_channel_consumers (id, channel_id, consumer_name,
+                    read_count_total, read_count_24h, first_seen_at, last_seen_at)
+                 VALUES ('c1', 'ch1', 'dash', 500, 500, 'x', 'x');",
+            )
+            .unwrap();
+        }
+        let db = StateDb::open(&path).unwrap();
+        let c = db.list_channel_consumers("ch1").unwrap().remove(0);
+        // The old lifetime-style figure is not a 24h count; the total is kept.
+        assert_eq!((c.read_count_total, c.read_count_24h), (500, 0));
+    }
 
     #[test]
     fn seeds_defaults_idempotently_and_creates_all_19_tables() {
