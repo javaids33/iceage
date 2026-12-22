@@ -1153,9 +1153,9 @@ impl Playground {
     }
 
     /// Code status of one snapshot, as the native DAG reconstruction classifies it.
-    pub fn snapshot_code_status(&self, snap: &Snapshot) -> &'static str {
+    pub fn snapshot_code_status(&self, fqn: &str, snap: &Snapshot) -> &'static str {
         match &snap.code {
-            Some(c) => self.code_status(c),
+            Some(c) => self.code_status(fqn, c),
             None if snap.summary.contains_key(SUMMARY_SHA) => "STRIPPED_STATS",
             None if snap.operation == "replace" => "COMPACTION_INHERITED",
             None => "UNMANAGED_WRITE",
@@ -1171,14 +1171,14 @@ impl Playground {
                     Some(c) => {
                         let m = bundle_from_files(&c.files).and_then(|b| b.manifest()).ok();
                         (
-                            self.code_status(c),
+                            self.code_status(&t.fqn, c),
                             m.as_ref().map(|m| m.kind.clone()),
                             m.as_ref().map(|m| m.version.clone()),
                             true,
                         )
                     }
                     None => {
-                        let st = self.snapshot_code_status(s);
+                        let st = self.snapshot_code_status(&t.fqn, s);
                         (
                             st,
                             None,
@@ -1359,7 +1359,7 @@ impl Playground {
                         "schema_id": snap.map(|s| s.schema_id),
                         "max_ref_age_ms": r.max_ref_age_ms,
                         "code_version": code_version,
-                        "code_status": snap.map(|s| self.snapshot_code_status(s)).unwrap_or("NONE"),
+                        "code_status": snap.map(|s| self.snapshot_code_status(fqn, s)).unwrap_or("NONE"),
                         "row_count": snap.and_then(|s| s.summary.get("total-records")).and_then(|v| v.parse::<i64>().ok()),
                         "channel_tier": tier,
                         "role": role,
@@ -1392,7 +1392,7 @@ impl Playground {
                     "ref_types": at.iter().map(|(n, r)| (n.to_string(), r.ref_type.clone())).collect::<BTreeMap<_, _>>(),
                     "schema_id": s.schema_id,
                     "has_puffin_stats": s.code.is_some(),
-                    "code_status": self.snapshot_code_status(s),
+                    "code_status": self.snapshot_code_status(fqn, s),
                     "signer": s.code.as_ref().and_then(|c| c.properties.get("signer").cloned()),
                     "bundle_sha256": s.code.as_ref().and_then(|c| c.properties.get("sha256").cloned()).or_else(|| s.summary.get(SUMMARY_SHA).cloned()),
                     "git_provenance": manifest.as_ref().and_then(|m| m.git.clone()),
@@ -1407,7 +1407,9 @@ impl Playground {
 
         let main = t.main_snapshot();
         let attached = main.and_then(|m| self.find_code(fqn, m.snapshot_id));
-        let main_status = main.map(|s| self.snapshot_code_status(s)).unwrap_or("NONE");
+        let main_status = main
+            .map(|s| self.snapshot_code_status(fqn, s))
+            .unwrap_or("NONE");
         let (mut active_manifest, mut active_source, mut active_files, mut active_signer, mut git) =
             (None, None, BTreeMap::new(), None, None);
         let mut active_code_status = main_status;
@@ -1505,7 +1507,7 @@ impl Playground {
                 let status = self.state.tables.get(&n.id).and_then(|t| {
                     t.main_snapshot()
                         .and_then(|s| self.find_code(&t.fqn, s.snapshot_id))
-                        .map(|(_, c)| self.code_status(c))
+                        .map(|(_, c)| self.code_status(&t.fqn, c))
                 });
                 if let Some(st) = status {
                     v["code_status"] = json!(st);
