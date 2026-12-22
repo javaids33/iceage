@@ -25,6 +25,10 @@
   as they read it. A read could turn a just-merged PR back into `OUT_OF_DATE`, after which it could
   merge a second time. A stale writer now gets a conflict error, or the stored PR, instead.
   Updating a branch also re-checks that the PR is still open once it holds the table lock. Closing or rejecting a PR that is already closed, rejected or merged is refused.
+- Container-isolated exec bundles now run as an unprivileged user (`--user 65534:65534` by default, configurable with `ICEAGE_CONTAINER_USER`) instead of the image's default root user. `HOME` is `/tmp`, and on unix the mounted input and code directories (not their private parent) are made world-readable so the unprivileged uid can read them.
+- The JSONL output protocol no longer wraps out-of-range int32 values or turns bad boolean, date and timestamp values into 0, false or 1970-01-01. Such values now fail the run with an error naming the column, row and value.
+- Exec bundle output is now read as the child runs. A bundle that writes more than 64 MiB to stdout is killed at once and fails with an output-limit error, instead of being buffered in host memory until the timeout. Stderr is capped at 1 MiB and the rest is discarded without failing the run.
+- A container run that is cancelled (client disconnect, aborted task, server shutdown) now removes its container instead of leaving it running. Containers carry `iceage.managed` and `iceage.deadline` labels, and the server removes labelled containers past their deadline at start-up and, at most once a minute, before a container run.
 
 ## 0.1.2 - 2026-12-21
 

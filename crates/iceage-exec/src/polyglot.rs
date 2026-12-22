@@ -12,6 +12,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use iceage_core::bundle::Bundle;
@@ -23,6 +24,8 @@ use crate::wasm_sandbox::normalize_large_strings;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Stderr kept for logs; anything beyond this is read and discarded.
+const MAX_STDERR_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,7 +54,12 @@ pub struct PolyglotConfig {
     pub allow_dev_fallback: bool,
     pub force_dev_fallback: bool,
     pub timeout_secs: u64,
+    /// `uid:gid` the container runs as. Defaults to 65534:65534 (nobody:nogroup), never root.
+    pub container_user: String,
 }
+
+/// Unprivileged default for `--user`.
+pub const DEFAULT_CONTAINER_USER: &str = "65534:65534";
 
 impl Default for PolyglotConfig {
     fn default() -> Self {
@@ -82,8 +90,37 @@ impl PolyglotConfig {
             allow_dev_fallback: allow_dev_fallback_arg || force_dev,
             force_dev_fallback: force_dev,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            container_user: std::env::var("ICEAGE_CONTAINER_USER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CONTAINER_USER.to_string()),
         }
     }
+}
+
+/// Makes a mounted dir and its files readable by a container user that is not the host owner.
+/// Call it on the mounted dirs only, never on the 0700 wrapper from `tempdir`: the Docker daemon
+/// (root) resolves the bind-mount source path, so parents need no access for the container uid and
+/// other local users cannot reach the staged data. Mounts are read-only, so world-read is enough. No-op off unix: Docker
+/// Desktop bind mounts on Windows/macOS are permissive.
+#[cfg(unix)]
+fn make_world_readable(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(root)?;
+    if meta.is_dir() {
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))?;
+        for entry in std::fs::read_dir(root)? {
+            make_world_readable(&entry?.path())?;
+        }
+    } else {
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o644))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_world_readable(_root: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +259,9 @@ pub async fn execute_polyglot(
     };
 
     let (sandbox_mode, warning, stdout, stderr) = if use_container {
+        // Only the mounted dirs are opened up; `temp_root` stays private (0700).
+        make_world_readable(&in_dir)?;
+        make_world_readable(&code_dir)?;
         let (out, err) = run_in_container(runtime, entry_name, &in_dir, &code_dir, config).await?;
         (SandboxMode::ContainerIsolated, None, out, err)
     } else {
@@ -230,7 +270,7 @@ pub async fn execute_polyglot(
                 "Docker sandbox is unavailable and allow_dev_fallback is false (set ICEAGE_POLYGLOT_SANDBOX=dev_fallback or enable dev fallback explicitly)".into(),
             ));
         }
-        let warn = "Unisolated dev fallback — enable Docker socket for --network=none --read-only --cap-drop=ALL".to_string();
+        let warn = "Unisolated dev fallback — enable Docker socket for --network=none --read-only --user <uid:gid> --cap-drop=ALL --security-opt=no-new-privileges".to_string();
         tracing::warn!(runtime = runtime, "{warn}");
         let (out, err) = run_dev_fallback(
             runtime,
@@ -284,6 +324,18 @@ async fn run_in_container(
         crate::child_procs::EXEC_DIR_PREFIX,
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
+    // Orphans left by a crash are removed by the label sweep once past this deadline.
+    let deadline_label = format!(
+        "iceage.deadline={}",
+        unix_now().saturating_add(
+            config
+                .timeout_secs
+                .saturating_add(ORPHAN_DEADLINE_MARGIN_SECS)
+        )
+    );
+    sweep_orphan_containers_if_due(&config.docker_command).await;
+    // Removes the container if this future is dropped before the run finishes.
+    let mut guard = ContainerGuard::new(&config.docker_command, &container_name);
     let mut cmd = Command::new(&config.docker_command);
     cmd.args([
         "run",
@@ -292,8 +344,14 @@ async fn run_in_container(
         &container_name,
         "--label",
         "iceage.exec=1",
+        "--label",
+        "iceage.managed=1",
+        "--label",
+        &deadline_label,
         "--network=none",
         "--read-only",
+        "--user",
+        &config.container_user,
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--memory=512m",
@@ -307,6 +365,10 @@ async fn run_in_container(
         &code_mount,
         "-e",
         "IN_DIR=/in",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
         "-w",
         "/code",
         image,
@@ -317,16 +379,156 @@ async fn run_in_container(
 
     let res = run_child_with_timeout(cmd, config.timeout_secs, runtime).await;
     if let Err(IceAgeError::TransformFailed(msg)) = &res {
-        if msg.contains("timed out") {
-            let _ = Command::new(&config.docker_command)
-                .args(["rm", "-f", &container_name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        if msg.contains("timed out") || msg.contains("output limit") {
+            guard.remove_now().await;
         }
     }
+    // `--rm` removed the container on a normal exit; nothing is left to clean up.
+    guard.disarm();
     res
+}
+
+/// Seconds added to the run timeout before the sweep may treat a container as orphaned.
+const ORPHAN_DEADLINE_MARGIN_SECS: u64 = 120;
+/// The sweep runs at most this often when triggered by container runs.
+const SWEEP_MIN_INTERVAL_SECS: u64 = 60;
+static LAST_SWEEP_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Owns a container name and force-removes the container on drop unless disarmed, so a cancelled
+/// run (client disconnect, aborted task, shutdown) does not leave it running.
+struct ContainerGuard {
+    docker_command: String,
+    name: String,
+    armed: bool,
+}
+
+impl ContainerGuard {
+    fn new(docker_command: &str, name: &str) -> Self {
+        Self {
+            docker_command: docker_command.to_string(),
+            name: name.to_string(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Removes the container now (timeout and output-limit paths) and disarms the guard.
+    async fn remove_now(&mut self) {
+        self.armed = false;
+        let _ = Command::new(&self.docker_command)
+            .args(["rm", "-f", &self.name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Never block the async runtime: a plain thread runs and reaps the removal.
+        let docker = self.docker_command.clone();
+        let name = self.name.clone();
+        let _ = std::thread::Builder::new()
+            .name("iceage-container-rm".into())
+            .spawn(move || {
+                let _ = std::process::Command::new(docker)
+                    .args(["rm", "-f", &name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+    }
+}
+
+/// Parses `docker ps -a --format '{{.ID}} {{.Labels}}'` output and returns the ids of containers
+/// whose `iceage.deadline` label is before `now`. Lines without a parseable deadline are kept.
+fn expired_container_ids(ps_output: &str, now: u64) -> Vec<String> {
+    ps_output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            let id = parts.next().filter(|i| !i.is_empty())?;
+            let labels = parts.next()?;
+            let deadline = labels
+                .split(',')
+                .find_map(|kv| kv.trim().strip_prefix("iceage.deadline="))?
+                .parse::<u64>()
+                .ok()?;
+            (deadline < now).then(|| id.to_string())
+        })
+        .collect()
+}
+
+/// Force-removes IceAge containers (label `iceage.managed=1`) that are past their deadline.
+/// Returns how many were removed. Failures, including a missing Docker, are logged and ignored.
+pub async fn sweep_orphan_containers(docker_command: &str) -> usize {
+    LAST_SWEEP_SECS.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
+    let listed = Command::new(docker_command)
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "label=iceage.managed=1",
+            "--format",
+            "{{.ID}} {{.Labels}}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+    let out = match listed {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            tracing::debug!(status = ?o.status, "orphan container sweep: docker ps failed");
+            return 0;
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "orphan container sweep skipped");
+            return 0;
+        }
+    };
+    let ids = expired_container_ids(&String::from_utf8_lossy(&out.stdout), unix_now());
+    let mut removed = 0;
+    for id in ids {
+        let ok = Command::new(docker_command)
+            .args(["rm", "-f", &id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            removed += 1;
+        } else {
+            tracing::warn!(container = %id, "orphan container sweep: removal failed");
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "removed orphaned exec containers");
+    }
+    removed
+}
+
+async fn sweep_orphan_containers_if_due(docker_command: &str) {
+    let last = LAST_SWEEP_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    if unix_now().saturating_sub(last) >= SWEEP_MIN_INTERVAL_SECS {
+        sweep_orphan_containers(docker_command).await;
+    }
 }
 
 async fn run_dev_fallback(
@@ -384,36 +586,101 @@ async fn run_dev_fallback(
     run_child_with_timeout(cmd, timeout_secs, runtime).await
 }
 
+/// Reads stdout into memory, failing as soon as more than `MAX_OUTPUT_BYTES` have arrived.
+async fn read_stdout_capped<R: AsyncRead + Unpin>(mut r: R, runtime: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = r
+            .read(&mut chunk)
+            .await
+            .map_err(|e| IceAgeError::Execution(format!("{runtime} stdout read failed: {e}")))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        if buf.len() + n > MAX_OUTPUT_BYTES {
+            return Err(IceAgeError::TransformFailed(format!(
+                "{runtime} stdout exceeds the output limit of {MAX_OUTPUT_BYTES} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Keeps the first `MAX_STDERR_BYTES` of stderr and discards the rest, still draining the pipe
+/// so the child never blocks on it.
+async fn read_stderr_capped<R: AsyncRead + Unpin>(mut r: R, runtime: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = r
+            .read(&mut chunk)
+            .await
+            .map_err(|e| IceAgeError::Execution(format!("{runtime} stderr read failed: {e}")))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        let room = MAX_STDERR_BYTES.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..n.min(room)]);
+    }
+}
+
 async fn run_child_with_timeout(
     mut cmd: Command,
     timeout_secs: u64,
     runtime: &str,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     cmd.kill_on_drop(true);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| IceAgeError::Execution(format!("failed to spawn {runtime} process: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| IceAgeError::Execution(format!("{runtime} stdout was not piped")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| IceAgeError::Execution(format!("{runtime} stderr was not piped")))?;
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .map_err(|_| {
-            IceAgeError::TransformFailed(format!("{runtime} timed out after {timeout_secs}s"))
-        })?
-        .map_err(|e| IceAgeError::Execution(format!("{runtime} wait failed: {e}")))?;
+    // Both pipes drain concurrently; exceeding the stdout cap short-circuits the join.
+    let run = async {
+        let (out, err) = tokio::try_join!(
+            read_stdout_capped(stdout, runtime),
+            read_stderr_capped(stderr, runtime)
+        )?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| IceAgeError::Execution(format!("{runtime} wait failed: {e}")))?;
+        Ok::<_, IceAgeError>((out, err, status))
+    };
+    let res = match tokio::time::timeout(Duration::from_secs(timeout_secs), run).await {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(IceAgeError::TransformFailed(format!(
+                "{runtime} timed out after {timeout_secs}s"
+            )));
+        }
+    };
+    let (stdout, stderr, status) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            // Output cap exceeded (or a read failed): stop the child now.
+            let _ = child.kill().await;
+            return Err(e);
+        }
+    };
 
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        let tail = tail_redacted(&output.stderr, 500);
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        let tail = tail_redacted(&stderr, 500);
         return Err(IceAgeError::TransformFailed(format!(
             "{runtime} exit code {code}: {tail}"
         )));
     }
-    if output.stdout.len() > MAX_OUTPUT_BYTES {
-        return Err(IceAgeError::TransformFailed(format!(
-            "{runtime} stdout exceeds {MAX_OUTPUT_BYTES} byte cap"
-        )));
-    }
-    Ok((output.stdout, output.stderr))
+    Ok((stdout, stderr))
 }
 
 fn tail_redacted(bytes: &[u8], max_chars: usize) -> String {
@@ -677,111 +944,70 @@ fn build_batch_from_json_rows(
             }
             DataType::Int64 => {
                 let mut b = Int64Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_i64_val(v)?),
+                        Some(v) => b.append_value(with_ctx(parse_i64_val_raw(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Int32 => {
                 let mut b = Int32Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_i64_val(v)? as i32),
+                        Some(v) => b.append_value(with_ctx(parse_i32_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Float64 => {
                 let mut b = Float64Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_f64_val(v)?),
+                        Some(v) => b.append_value(with_ctx(parse_f64_val_raw(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Float32 => {
                 let mut b = Float32Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_f64_val(v)? as f32),
+                        Some(v) => b.append_value(with_ctx(parse_f32_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Boolean => {
                 let mut b = BooleanBuilder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(serde_json::Value::Bool(v)) => b.append_value(*v),
-                        Some(serde_json::Value::String(s)) => {
-                            let lower = s.to_lowercase();
-                            b.append_value(matches!(lower.as_str(), "true" | "1" | "yes"));
-                        }
-                        Some(serde_json::Value::Number(n)) => {
-                            b.append_value(n.as_i64().unwrap_or(0) != 0);
-                        }
-                        Some(other) => {
-                            return Err(IceAgeError::TransformFailed(format!(
-                                "cannot parse boolean from {other:?}"
-                            )))
-                        }
+                        Some(v) => b.append_value(with_ctx(parse_bool_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Date32 => {
                 let mut b = Date32Builder::new();
-                let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(serde_json::Value::Number(n)) => {
-                            b.append_value(n.as_i64().unwrap_or(0) as i32)
-                        }
-                        Some(serde_json::Value::String(s)) => {
-                            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| {
-                                IceAgeError::TransformFailed(format!("invalid date {s:?}: {e}"))
-                            })?;
-                            b.append_value((d - epoch).num_days() as i32);
-                        }
-                        Some(other) => {
-                            return Err(IceAgeError::TransformFailed(format!(
-                                "invalid date value {other:?}"
-                            )))
-                        }
+                        Some(v) => b.append_value(with_ctx(parse_date_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Timestamp(_, _) => {
                 let mut b = TimestampMicrosecondBuilder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(serde_json::Value::Number(n)) => {
-                            b.append_value(n.as_i64().unwrap_or(0))
-                        }
-                        Some(serde_json::Value::String(s)) => {
-                            let dt = DateTime::parse_from_rfc3339(s).map_err(|e| {
-                                IceAgeError::TransformFailed(format!(
-                                    "invalid timestamp {s:?}: {e}"
-                                ))
-                            })?;
-                            b.append_value(dt.timestamp_micros());
-                        }
-                        Some(other) => {
-                            return Err(IceAgeError::TransformFailed(format!(
-                                "invalid timestamp value {other:?}"
-                            )))
-                        }
+                        Some(v) => b.append_value(with_ctx(parse_timestamp_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
@@ -813,33 +1039,104 @@ fn build_batch_from_json_rows(
         .map_err(|e| IceAgeError::TransformFailed(format!("output batch build failed: {e}")))
 }
 
-fn parse_i64_val(v: &serde_json::Value) -> Result<i64> {
+/// Attach column, 1-based row number and the (truncated) offending value to a conversion error.
+fn with_ctx<T>(
+    r: std::result::Result<T, String>,
+    col: &str,
+    row: usize,
+    v: &serde_json::Value,
+) -> Result<T> {
+    r.map_err(|msg| {
+        let mut shown = v.to_string();
+        if shown.chars().count() > 64 {
+            shown = shown.chars().take(64).collect::<String>() + "...";
+        }
+        IceAgeError::TransformFailed(format!(
+            "column {col:?} row {}: {msg} (value {shown})",
+            row + 1
+        ))
+    })
+}
+
+fn parse_i32_val(v: &serde_json::Value) -> std::result::Result<i32, String> {
+    let n = parse_i64_val_raw(v)?;
+    i32::try_from(n).map_err(|_| format!("{n} is out of range for int32"))
+}
+
+fn parse_f32_val(v: &serde_json::Value) -> std::result::Result<f32, String> {
+    let n = parse_f64_val_raw(v)?;
+    let f = n as f32;
+    if n.is_finite() && f.is_infinite() {
+        return Err(format!("{n} is out of range for float32"));
+    }
+    Ok(f)
+}
+
+fn parse_bool_val(v: &serde_json::Value) -> std::result::Result<bool, String> {
     match v {
+        serde_json::Value::Bool(b) => Ok(*b),
+        serde_json::Value::String(s) => match s.to_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err("cannot parse boolean from string".to_string()),
+        },
         serde_json::Value::Number(n) => n
             .as_i64()
-            .ok_or_else(|| IceAgeError::TransformFailed(format!("invalid int64 {n}"))),
-        serde_json::Value::String(s) => s
-            .trim()
-            .parse::<i64>()
-            .map_err(|e| IceAgeError::TransformFailed(format!("invalid int64 {s:?}: {e}"))),
-        other => Err(IceAgeError::TransformFailed(format!(
-            "expected int64, got {other:?}"
-        ))),
+            .map(|i| i != 0)
+            .ok_or_else(|| "cannot parse boolean from non-integer number".to_string()),
+        _ => Err("cannot parse boolean".to_string()),
     }
 }
 
-fn parse_f64_val(v: &serde_json::Value) -> Result<f64> {
+fn parse_date_val(v: &serde_json::Value) -> std::result::Result<i32, String> {
+    match v {
+        serde_json::Value::Number(n) => {
+            let d = n
+                .as_i64()
+                .ok_or_else(|| "date day count must be an integer".to_string())?;
+            i32::try_from(d).map_err(|_| format!("{d} is out of range for date"))
+        }
+        serde_json::Value::String(s) => {
+            let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|e| format!("invalid date: {e}"))?;
+            i32::try_from((d - epoch).num_days()).map_err(|_| "date out of range".to_string())
+        }
+        _ => Err("invalid date value".to_string()),
+    }
+}
+
+fn parse_timestamp_val(v: &serde_json::Value) -> std::result::Result<i64, String> {
     match v {
         serde_json::Value::Number(n) => n
-            .as_f64()
-            .ok_or_else(|| IceAgeError::TransformFailed(format!("invalid float64 {n}"))),
+            .as_i64()
+            .ok_or_else(|| "timestamp micros must be an integer".to_string()),
+        serde_json::Value::String(s) => DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.timestamp_micros())
+            .map_err(|e| format!("invalid timestamp: {e}")),
+        _ => Err("invalid timestamp value".to_string()),
+    }
+}
+
+fn parse_i64_val_raw(v: &serde_json::Value) -> std::result::Result<i64, String> {
+    match v {
+        serde_json::Value::Number(n) => n.as_i64().ok_or_else(|| format!("invalid int64 {n}")),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|e| format!("invalid int64: {e}")),
+        _ => Err("expected integer".to_string()),
+    }
+}
+
+fn parse_f64_val_raw(v: &serde_json::Value) -> std::result::Result<f64, String> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| format!("invalid float64 {n}")),
         serde_json::Value::String(s) => s
             .trim()
             .parse::<f64>()
-            .map_err(|e| IceAgeError::TransformFailed(format!("invalid float64 {s:?}: {e}"))),
-        other => Err(IceAgeError::TransformFailed(format!(
-            "expected float64, got {other:?}"
-        ))),
+            .map_err(|e| format!("invalid float64: {e}")),
+        _ => Err("expected number".to_string()),
     }
 }
 
@@ -1008,7 +1305,7 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             std::fs::write(
                 &p,
                 format!(
-                    "@echo off\r\nif \"%1\"==\"info\" exit /b 0\r\nif \"%1\"==\"rm\" exit /b 0\r\necho %*>>\"{}\"\r\necho {{\"a\":1}}\r\n",
+                    "@echo off\r\nif \"%1\"==\"info\" exit /b 0\r\nif \"%1\"==\"rm\" exit /b 0\r\nif \"%1\"==\"ps\" exit /b 0\r\necho %*>>\"{}\"\r\necho {{\"a\":1}}\r\n",
                     log.display()
                 ),
             )
@@ -1022,7 +1319,7 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             std::fs::write(
                 &p,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" = info ] && exit 0\n[ \"$1\" = rm ] && exit 0\necho \"$@\" >> '{}'\necho '{{\"a\":1}}'\n",
+                    "#!/bin/sh\n[ \"$1\" = info ] && exit 0\n[ \"$1\" = rm ] && exit 0\n[ \"$1\" = ps ] && exit 0\necho \"$@\" >> '{}'\necho '{{\"a\":1}}'\n",
                     log.display()
                 ),
             )
@@ -1063,6 +1360,9 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             "--label iceage.exec=1",
             "--network=none",
             "--read-only",
+            "--user 65534:65534",
+            "-e HOME=/tmp",
+            "-e PYTHONDONTWRITEBYTECODE=1",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--memory=512m",
@@ -1082,8 +1382,8 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
         }
         assert_eq!(
             argv.matches(" -e ").count(),
-            1,
-            "only IN_DIR may be passed: {argv}"
+            3,
+            "only IN_DIR, HOME and PYTHONDONTWRITEBYTECODE may be passed: {argv}"
         );
         assert!(!argv.contains("--privileged") && !argv.contains("docker.sock"));
     }
@@ -1091,7 +1391,6 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
     /// Without `--user`, the bundle runs as the image's default user: root (uid 0) for the
     /// default python/node/debian images.
     #[tokio::test]
-    #[ignore = "bug: container sandbox runs bundle code as root (no --user flag)"]
     async fn bug_container_runs_as_root_without_user_flag() {
         let argv = container_argv().await;
         assert!(
@@ -1100,11 +1399,71 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
         );
     }
 
+    /// The private wrapper stays 0700; only the mounted dirs and their files are opened up.
+    #[cfg(unix)]
+    #[test]
+    fn fixes_container_staging_wrapper_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = tempfile::tempdir().unwrap();
+        let mounted = wrapper.path().join("in");
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::write(mounted.join("t.jsonl"), b"{}").unwrap();
+        make_world_readable(&mounted).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(wrapper.path()), 0o700);
+        assert_eq!(mode(&mounted), 0o755);
+        assert_eq!(mode(&mounted.join("t.jsonl")), 0o644);
+    }
+
+    /// `container_user` reaches `--user`, and the default is never root.
+    #[tokio::test]
+    async fn fixes_container_user_is_configurable() {
+        assert_eq!(DEFAULT_CONTAINER_USER, "65534:65534");
+        let tmp = tempfile::tempdir().unwrap();
+        let (prog, log) = fake_docker(tmp.path());
+        let bundle = exec_bundle("python", "run.py", b"print(1)", r#"{"a":"int64"}"#);
+        let cfg = PolyglotConfig {
+            docker_command: prog.to_string_lossy().into_owned(),
+            container_user: "1234:5678".into(),
+            ..PolyglotConfig::default()
+        };
+        execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap();
+        let argv = std::fs::read_to_string(&log).unwrap().replace('"', "");
+        assert!(argv.contains("--user 1234:5678"), "argv: {argv}");
+    }
+
+    /// Real Docker: the bundle runs as a non-root uid and its normal output still arrives.
+    #[tokio::test]
+    async fn fixes_container_bundle_runs_as_non_root_and_can_write_output() {
+        let cfg = PolyglotConfig::default();
+        if !docker_available_with(&cfg.docker_command).await {
+            return;
+        }
+        let code = b"import os, json\nprint(json.dumps({'uid': os.getuid()}))\n";
+        let bundle = exec_bundle("python", "run.py", code, r#"{"uid":"int64"}"#);
+        let cfg = PolyglotConfig {
+            allow_dev_fallback: false,
+            force_dev_fallback: false,
+            ..cfg
+        };
+        let res = execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(res.sandbox_mode, SandboxMode::ContainerIsolated);
+        let col = res.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("int64 column");
+        assert_ne!(col.value(0), 0, "bundle ran as root");
+    }
+
     /// The 64 MiB cap is checked only after the child exits and all output is in memory, so a
     /// child can stream unbounded stdout (and stderr, which has no cap) into the host process
     /// until the timeout fires.
     #[tokio::test]
-    #[ignore = "bug: MAX_OUTPUT_BYTES is enforced after buffering everything; stdout/stderr unbounded"]
     async fn bug_output_cap_not_enforced_while_child_runs() {
         if find_host_binary(&["python", "python3"]).is_none() {
             return;
@@ -1129,11 +1488,105 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
         );
     }
 
+    /// Stderr beyond the cap is dropped, and a chatty stderr does not fail a successful run.
+    #[tokio::test]
+    async fn fixes_stderr_is_capped_without_failing_the_run() {
+        if find_host_binary(&["python", "python3"]).is_none() {
+            return;
+        }
+        let code =
+            b"import sys\nsys.stderr.write('e' * (3 * 1024 * 1024))\nprint('{\"a\": \"ok\"}')\n";
+        let bundle = exec_bundle("python", "run.py", code, r#"{"a":"string"}"#);
+        let cfg = PolyglotConfig {
+            allow_dev_fallback: true,
+            force_dev_fallback: true,
+            timeout_secs: 30,
+            ..PolyglotConfig::default()
+        };
+        let res = execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(res.batches[0].num_rows(), 1);
+        assert!(res.stderr_tail.len() <= MAX_STDERR_BYTES);
+
+        // The helper keeps only the first MAX_STDERR_BYTES and still drains the whole pipe.
+        let data = vec![b'e'; 3 * 1024 * 1024];
+        let kept = read_stderr_capped(&data[..], "python").await.unwrap();
+        assert_eq!(kept.len(), MAX_STDERR_BYTES);
+    }
+
+    /// Dropping an in-flight container run runs `docker rm -f <name>` for its container.
+    #[tokio::test]
+    async fn fixes_container_guard_removes_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("rm.log");
+        #[cfg(windows)]
+        let prog = {
+            let p = tmp.path().join("rec_docker.cmd");
+            std::fs::write(
+                &p,
+                format!("@echo off\r\necho %*>>\"{}\"\r\n", log.display()),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("rec_docker.sh");
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let docker = prog.to_string_lossy().into_owned();
+        let fut = async {
+            let _guard = ContainerGuard::new(&docker, "iceage-exec-test123");
+            std::future::pending::<()>().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;
+        let mut seen = String::new();
+        for _ in 0..50 {
+            seen = std::fs::read_to_string(&log).unwrap_or_default();
+            if seen.contains("rm") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            seen.replace('"', "").contains("rm -f iceage-exec-test123"),
+            "expected rm -f after drop, got {seen:?}"
+        );
+
+        // A disarmed guard removes nothing.
+        let log2 = std::fs::read_to_string(&log).unwrap();
+        let mut g = ContainerGuard::new(&docker, "iceage-exec-other");
+        g.disarm();
+        drop(g);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), log2);
+    }
+
+    #[test]
+    fn fixes_sweep_parses_and_filters_by_deadline() {
+        let out = "aaa111 iceage.exec=1,iceage.managed=1,iceage.deadline=1000\n\
+                   bbb222 iceage.managed=1,iceage.deadline=5000,iceage.exec=1\n\
+                   ccc333 iceage.managed=1\n\
+                   ddd444 iceage.managed=1,iceage.deadline=notanumber\n\
+                   eee555 iceage.deadline=999\n\
+                   \n";
+        assert_eq!(expired_container_ids(out, 2000), vec!["aaa111", "eee555"]);
+        assert!(expired_container_ids(out, 500).is_empty());
+        assert!(expired_container_ids("", 2000).is_empty());
+    }
+
     /// A run whose future is dropped (client disconnect, cancelled task) kills only the
     /// `docker run` client; the container has no timeout of its own and keeps running.
     /// Needs Docker and the python:3.12-slim image. Cleans up the containers it finds.
     #[tokio::test]
-    #[ignore = "bug: dropping an in-flight container run orphans the container (no in-container timeout, no label sweep)"]
     async fn bug_cancelled_container_run_leaves_container_running() {
         if !docker_available().await {
             return;
@@ -1185,7 +1638,6 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
 
     /// int32 columns take `i64 as i32`: 3_000_000_000 is written as -1_294_967_296.
     #[test]
-    #[ignore = "bug: JSONL int32 coercion truncates out-of-range values silently"]
     fn bug_jsonl_int32_overflow_wraps_silently() {
         let mut spec = BTreeMap::new();
         spec.insert("n".to_string(), "int32".to_string());
@@ -1208,7 +1660,6 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
     /// Values that do not fit the declared type become plausible-looking data instead of an
     /// error: a float epoch becomes 1970-01-01, "maybe"/0.5 become false.
     #[test]
-    #[ignore = "bug: JSONL timestamp/date/bool coercions map bad values to 0/false silently"]
     fn bug_jsonl_lossy_coercions_are_silent() {
         let cases: [(&str, &str, &[u8]); 4] = [
             ("ts", "timestamp", b"{\"ts\":1.7e15}\n"),

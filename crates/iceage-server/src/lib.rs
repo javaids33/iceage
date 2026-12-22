@@ -45,6 +45,8 @@ pub async fn serve(
         stale_exec_dirs_removed = removed,
         "transform process hygiene"
     );
+    // Remove exec containers a previous run left behind (labelled, past their deadline).
+    iceage_exec::polyglot::sweep_orphan_containers(&state.polyglot.docker_command).await;
     if dev_auth_exposed {
         warn_insecure_dev_auth(&addr);
     }
