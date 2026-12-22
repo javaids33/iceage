@@ -1785,7 +1785,6 @@ mod router_tests {
     /// call. The DTO masks `secret`, and integrations mask URL credentials, but a webhook URL's
     /// userinfo password is shown in clear.
     #[tokio::test]
-    #[ignore = "bug: GET /api/webhooks shows URL credentials to viewers"]
     async fn bug_webhook_url_credentials_visible_to_viewer() {
         let srv = enforced_server().await;
         let admin = token_for(&srv.state, "ada", Role::Admin);
@@ -1818,7 +1817,6 @@ mod router_tests {
     /// An admin's `expires_in_days` large enough to overflow `DateTime + Duration` panics the
     /// handler (the connection is dropped) instead of returning 400.
     #[tokio::test]
-    #[ignore = "bug: create_token_handler panics on an out-of-range expires_in_days"]
     async fn bug_token_expiry_overflow_panics() {
         let srv = enforced_server().await;
         let admin = token_for(&srv.state, "ada", Role::Admin);
@@ -1832,6 +1830,102 @@ mod router_tests {
         match resp {
             Ok(r) => assert_eq!(r.status(), S::BAD_REQUEST),
             Err(e) => panic!("handler panicked and dropped the connection: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fixes_webhook_query_secrets_masked() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        let url = "https://hooks.example.invalid/services/T1/B2/path-secret?token=qs-tok&API_KEY=qs-key&x=1";
+        let (s, created) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({"name": "ops", "url": url}),
+            )
+            .await;
+        assert_eq!(s, S::OK);
+        let (_, list) = srv
+            .send("GET", "/api/webhooks", &viewer, serde_json::Value::Null)
+            .await;
+        for text in [created.to_string(), list.to_string()] {
+            for secret in ["qs-tok", "qs-key", "path-secret", "services/T1"] {
+                assert!(!text.contains(secret), "{secret} leaked: {text}");
+            }
+            assert!(
+                text.contains("https://hooks.example.invalid/…#fp="),
+                "{text}"
+            );
+        }
+        // Delivery still uses the real stored URL.
+        let stored = srv.state.db.list_webhooks().unwrap();
+        assert_eq!(stored[0].url, url);
+    }
+
+    #[tokio::test]
+    async fn fixes_webhook_update_keeps_url_when_mask_submitted() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let url = "https://svc:hunter2@hooks.example.invalid/n?token=abc";
+        let (_, created) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({"name": "ops", "url": url, "secret": "hmac-secret"}),
+            )
+            .await;
+        let id = created["id"].as_str().unwrap().to_string();
+        let masked = created["url"].as_str().unwrap().to_string();
+        assert_ne!(masked, url);
+        assert!(masked.contains("/…#fp="), "{masked}");
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({"id": id, "name": "renamed", "url": masked, "secret": "***"}),
+            )
+            .await;
+        assert_eq!(s, S::OK);
+        let stored = &srv.state.db.list_webhooks().unwrap()[0];
+        assert_eq!(stored.name, "renamed");
+        assert_eq!(stored.url, url, "mask must not overwrite the stored URL");
+        assert_eq!(stored.secret.as_deref(), Some("hmac-secret"));
+    }
+
+    #[tokio::test]
+    async fn fixes_token_expiry_bounds() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        for (days, want) in [
+            (0_i64, S::BAD_REQUEST),
+            (-1, S::BAD_REQUEST),
+            (3651, S::BAD_REQUEST),
+            (i64::MAX, S::BAD_REQUEST),
+            (1, S::OK),
+            (3650, S::OK),
+        ] {
+            let r = srv
+                .client
+                .post(format!("{}/api/auth/tokens", srv.base))
+                .bearer_auth(&admin)
+                .json(&serde_json::json!({"name": "ci", "expires_in_days": days}))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("days={days}: {e}"));
+            assert_eq!(r.status(), want, "days={days}");
+            if want == S::BAD_REQUEST {
+                let b: serde_json::Value = r.json().await.unwrap();
+                assert_eq!(
+                    b["error"]["code"].as_str().or(b["code"].as_str()),
+                    Some("INVALID_INPUT")
+                );
+                assert!(b.to_string().contains("3650"));
+            }
         }
     }
 

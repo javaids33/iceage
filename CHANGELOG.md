@@ -59,10 +59,12 @@
   when its manifest targets a different table. They now report `TARGET_MISMATCH` (a warning in the
   UI), and the DAG no longer previews the bundle's first output when none targets the table.
 - The Postgres and MySQL integration builders now quote and percent-encode the user, password, host and database they put in a connection string. A password containing a space, quote, backslash, `@`, `#`, `/`, `:`, `?` or `%` no longer breaks the connection or changes the host or parameters it points to.
+- `POST /api/auth/tokens` returns 400 `INVALID_INPUT` when `expires_in_days` is outside 1 to 3650, instead of panicking on an overflowing value.
 - An Engineer can now close or reject only the pull requests they opened; closing someone else's PR returns 403 `FORBIDDEN`. Approvers and Admins can still close or reject any PR.
 
 ### Security
 
+- `/api/webhooks` responses show a webhook URL only as scheme, host and port plus `/…#fp=<8 hex>`, a fingerprint of the stored URL, for every role. Slack and Teams webhooks keep their secret in the path, so the path, query and any userinfo are hidden. The stored URL is unchanged, and submitting the masked URL back on edit keeps the stored one.
 - In `dev_header` mode the API refuses requests whose `Host` is not a loopback name, an IP address, or listed in the new `ICEAGE_DEV_ALLOWED_HOSTS` (403 `HOST_REFUSED`), also with `ICEAGE_ALLOW_INSECURE_DEV_AUTH=1` as in the quickstart container. This closes a DNS-rebinding path that passed the same-origin check and ran writes as the local admin.
 - **One health alert per asset, however the score moves.** The "Asset health degraded" alert used to carry the score in its title, and open alerts were matched by title, so every score change opened another alert and sent another webhook. It is now matched by asset (`health_degraded:<asset>`), with the score in the details. A repeat at the same severity updates the open alert quietly. A rise in severity (warning to critical) updates it and sends one new notification.
 - **Asset health no longer counts Iceberg tags as stale branches.** Tags such as release markers are long-lived by design. Before, a tag older than the branch age limit lowered the maintenance score and raised a stale-branch alert. Only refs of type `branch` (or with no type) are checked now.

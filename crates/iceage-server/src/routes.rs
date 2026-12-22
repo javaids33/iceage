@@ -4630,7 +4630,7 @@ impl From<iceage_storage::db::WebhookRecord> for WebhookDto {
         Self {
             id: w.id,
             name: w.name,
-            url: w.url,
+            url: iceage_core::security::mask_webhook_url(&w.url),
             secret: w
                 .secret
                 .filter(|s| !s.is_empty())
@@ -4659,6 +4659,23 @@ async fn create_webhook(
     State(state): State<AppState>,
     Json(req): Json<UpsertWebhookRequest>,
 ) -> ApiResult<Json<WebhookDto>> {
+    let mut req = req;
+    // An edit form that echoes back the masked URL/secret must not overwrite the stored values.
+    if let Some(existing) = req.id.as_deref().and_then(|id| {
+        state
+            .alerts
+            .list_webhooks()
+            .ok()?
+            .into_iter()
+            .find(|w| w.id == id)
+    }) {
+        if iceage_core::security::is_masked_webhook_form_of(&req.url, &existing.url) {
+            req.url = existing.url.clone();
+        }
+        if req.secret.as_deref() == Some("***") {
+            req.secret = existing.secret.clone();
+        }
+    }
     let wh = state.alerts.upsert_webhook(req)?;
     Ok(Json(WebhookDto::from(wh)))
 }
@@ -4907,6 +4924,9 @@ struct CreateTokenInput {
     expires_in_days: Option<i64>,
 }
 
+/// Longest token lifetime accepted by `POST /api/auth/tokens` (10 years).
+const MAX_TOKEN_EXPIRY_DAYS: i64 = 3650;
+
 async fn create_token_handler(
     State(state): State<AppState>,
     user: AuthenticatedUser,
@@ -4924,10 +4944,22 @@ async fn create_token_handler(
         .unwrap_or_else(|| input.name.trim().to_string());
     let (raw_token, token_hash) = generate_pat();
     let now = Utc::now();
-    let expires_at = input
-        .expires_in_days
-        .filter(|d| *d > 0)
-        .map(|d| (now + chrono::Duration::days(d)).to_rfc3339());
+    let expires_at = match input.expires_in_days {
+        None => None,
+        Some(d) => {
+            let when = (1..=MAX_TOKEN_EXPIRY_DAYS)
+                .contains(&d)
+                .then(|| chrono::Duration::try_days(d))
+                .flatten()
+                .and_then(|dur| now.checked_add_signed(dur))
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "expires_in_days must be between 1 and {MAX_TOKEN_EXPIRY_DAYS}"
+                    ))
+                })?;
+            Some(when.to_rfc3339())
+        }
+    };
     let rec = ApiTokenRecord {
         id: iceage_storage::db::StateDb::new_id(),
         name: input.name.trim().to_string(),
