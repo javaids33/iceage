@@ -154,7 +154,6 @@ fn batch(cols: Vec<(&str, ArrayRef)>) -> RecordBatch {
 /// NULLs, with no error. (The reader refuses the same situation: see
 /// `a_value_that_does_not_fit_the_schema_type_is_an_error_not_null`.)
 #[tokio::test]
-#[ignore = "bug: native write silently stores NULL for values that do not fit the table's column type"]
 async fn bug_native_write_turns_values_that_do_not_fit_into_null() {
     let (rest, mock) = mock_catalog(table(
         json!([
@@ -192,7 +191,6 @@ async fn bug_native_write_turns_values_that_do_not_fit_into_null() {
 /// a native write with a string column of that name is committed with a Parquet string column
 /// carrying the struct's field id: every engine then fails to read the table.
 #[tokio::test]
-#[ignore = "bug: native write stores a string column under a struct column's field id"]
 async fn bug_native_write_writes_a_string_into_a_struct_column() {
     let (rest, mock) = mock_catalog(table(
         json!([
@@ -231,12 +229,50 @@ async fn bug_native_write_writes_a_string_into_a_struct_column() {
     );
 }
 
+/// A table with a list or map column (or a write whose data has one) is refused before anything
+/// is written or committed.
+#[tokio::test]
+async fn fixes_native_write_refuses_list_and_map_columns() {
+    for ty in [
+        json!({"type": "list", "element-id": 3, "element": "long", "element-required": false}),
+        json!({"type": "map", "key-id": 3, "key": "string", "value-id": 4, "value": "long",
+               "value-required": false}),
+    ] {
+        let (rest, mock) = mock_catalog(table(
+            json!([
+                {"id": 1, "name": "id", "required": false, "type": "long"},
+                {"id": 2, "name": "nested", "required": false, "type": ty},
+            ]),
+            json!({}),
+        ))
+        .await;
+        let (router, _) = memory_router();
+        let input = batch(vec![
+            ("id", Arc::new(Int64Array::from(vec![1]))),
+            ("nested", Arc::new(StringArray::from(vec!["[1]"]))),
+        ]);
+        let err = write_arrow_snapshot(&rest, &router, "ns.t", None, &[input], BTreeMap::new())
+            .await
+            .expect_err("nested column must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("nested") && msg.contains("not supported"),
+            "{msg}"
+        );
+        assert!(matches!(
+            err,
+            iceage_core::error::IceAgeError::UnsupportedTable(_)
+        ));
+        assert!(written_data(&router).await.is_empty());
+        assert!(posts(&mock).is_empty(), "nothing may be committed");
+    }
+}
+
 /// `attach_code` reads the snapshot's existing statistics file to keep its other blobs, but turns
 /// any read error into "no blobs" (`unwrap_or_default`). A spec-valid Puffin file IceAge cannot
 /// decode (here an `lz4` blob; a transient storage error does the same) is then replaced by a
 /// file holding only the code blob, and the other engine's statistics are gone from the table.
 #[tokio::test]
-#[ignore = "bug: attach_code drops the snapshot's existing statistics when it cannot read them"]
 async fn bug_attach_code_drops_statistics_it_cannot_read() {
     let (router, _) = memory_router();
     // A Puffin file with one theta sketch blob compressed with lz4 (valid per the Puffin spec).
@@ -286,30 +322,94 @@ async fn bug_attach_code_drops_statistics_it_cannot_read() {
         BTreeMap::new(),
     )
     .await;
-    if res.is_err() {
-        return; // refusing to replace statistics it cannot read is the fix
-    }
+    // Must take the "keep the blob" branch: the lz4 blob is copied through unchanged.
+    res.expect("attach_code keeps blobs it cannot decode");
     let set_stats = posts(&mock)
         .into_iter()
         .find(|b| b["updates"][0]["action"] == "set-statistics")
         .expect("attach_code committed statistics");
-    let new_path = set_stats["updates"][0]["statistics"]["statistics-path"]
-        .as_str()
+    let stats = &set_stats["updates"][0]["statistics"];
+    let new_path = stats["statistics-path"].as_str().unwrap().to_string();
+    let raw = puffin::read_raw(&router.get_bytes(&new_path).await.unwrap()).unwrap();
+    let theta = raw
+        .iter()
+        .find(|b| b.blob_type == "apache-datasketches-theta-v1")
+        .unwrap_or_else(|| panic!("the theta sketch was dropped"));
+    assert_eq!(theta.stored, blob_bytes, "blob bytes must be identical");
+    assert_eq!(theta.codec.as_deref(), Some("lz4"));
+    assert_eq!(theta.fields, vec![1]);
+    assert_eq!((theta.snapshot_id, theta.sequence_number), (10, 1));
+    assert!(raw.iter().any(|b| b.blob_type == RUSTLAKE_TABLE_CODE_V1));
+    // The code blob stays out of table-metadata `blob-metadata`; the other blob is listed.
+    let listed: Vec<&str> = stats["blob-metadata"]
+        .as_array()
         .unwrap()
-        .to_string();
-    let blobs = puffin::read(&router.get_bytes(&new_path).await.unwrap()).unwrap();
-    let kinds: Vec<&str> = blobs.iter().map(|b| b.blob_type.as_str()).collect();
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec!["apache-datasketches-theta-v1"]);
+}
+
+/// A statistics file with a corrupt footer cannot be read, so `attach_code` refuses: it names the
+/// path, says nothing was replaced, and posts no `set-statistics`.
+#[tokio::test]
+async fn fixes_attach_code_refuses_unreadable_statistics_file() {
+    let (router, _) = memory_router();
+    let old_path = "s3://warehouse/ns/t/metadata/10-bad.stats";
+    router
+        .put_bytes(
+            old_path,
+            b"PFA1 this is not a valid puffin file PFA1".to_vec(),
+        )
+        .await
+        .unwrap();
+    let (rest, mock) = mock_catalog(table(
+        json!([{"id": 1, "name": "id", "required": false, "type": "long"}]),
+        json!({"statistics": [{
+            "snapshot-id": 10, "statistics-path": old_path,
+            "file-size-in-bytes": 41, "file-footer-size-in-bytes": 12, "blob-metadata": []
+        }]}),
+    ))
+    .await;
+    let err = attach_code(&rest, &router, "ns.t", 10, b"b".to_vec(), BTreeMap::new())
+        .await
+        .expect_err("an unreadable statistics file must refuse");
+    let msg = err.to_string();
+    assert!(msg.contains(old_path), "error must name the path: {msg}");
+    assert!(msg.contains("nothing was replaced"), "{msg}");
     assert!(
-        kinds.contains(&"apache-datasketches-theta-v1"),
-        "the theta sketch was dropped; the new statistics file holds only {kinds:?}"
+        !posts(&mock)
+            .iter()
+            .any(|b| b["updates"][0]["action"] == "set-statistics"),
+        "no set-statistics may be posted"
     );
+}
+
+/// A referenced statistics file that does not exist leaves nothing to preserve: proceed.
+#[tokio::test]
+async fn fixes_attach_code_proceeds_when_statistics_file_missing() {
+    let (router, _) = memory_router();
+    let (rest, mock) = mock_catalog(table(
+        json!([{"id": 1, "name": "id", "required": false, "type": "long"}]),
+        json!({"statistics": [{
+            "snapshot-id": 10,
+            "statistics-path": "s3://warehouse/ns/t/metadata/10-gone.stats",
+            "file-size-in-bytes": 1, "file-footer-size-in-bytes": 1, "blob-metadata": []
+        }]}),
+    ))
+    .await;
+    attach_code(&rest, &router, "ns.t", 10, b"b".to_vec(), BTreeMap::new())
+        .await
+        .expect("a missing statistics file does not block attaching code");
+    assert!(posts(&mock)
+        .iter()
+        .any(|b| b["updates"][0]["action"] == "set-statistics"));
 }
 
 /// Multi-level namespaces: the Iceberg REST spec joins namespace levels with the unit separator
 /// (`%1F`) in a path, but every route formats the namespace with `.`. `a.b.t` is sent as the
 /// single-level namespace `"a.b"`, while `create_namespace` creates `["a", "b"]`.
 #[tokio::test]
-#[ignore = "bug: multi-level namespaces are sent as one level named \"a.b\" instead of a%1Fb"]
 async fn bug_multi_level_namespace_is_not_encoded_with_the_unit_separator() {
     let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
     let _ = rest.load_table_fqn("a.b.t").await;
@@ -320,12 +420,36 @@ async fn bug_multi_level_namespace_is_not_encoded_with_the_unit_separator() {
     );
 }
 
+/// A single-level namespace is unchanged by the unit-separator encoding.
+#[tokio::test]
+async fn fixes_single_level_namespace_path_unchanged() {
+    let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
+    let _ = rest.load_table_fqn("ns.t").await;
+    let path = mock.seen.lock().unwrap()[0].1.clone();
+    assert!(
+        path.ends_with("/v1/namespaces/ns/tables/t"),
+        "requested {path}"
+    );
+}
+
+/// Reserved characters in a namespace level or table name are percent-encoded, so they cannot
+/// add path segments or a query string.
+#[tokio::test]
+async fn fixes_namespace_level_with_reserved_chars_is_percent_encoded() {
+    let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
+    let _ = rest.load_table("a/b?x.c", "t u").await;
+    let path = mock.seen.lock().unwrap()[0].1.clone();
+    assert!(
+        path.ends_with("/v1/namespaces/a%2Fb%3Fx%1Fc/tables/t%20u"),
+        "requested {path}"
+    );
+}
+
 /// `create_branch` commits `set-snapshot-ref` with no requirement, so it silently re-points an
 /// existing branch, and turns an existing tag (an "immutable" release marker) into a branch.
 /// `channels.rs` checks for the ref first, which leaves a window, and `create_tag` has the same
 /// check-then-commit race.
 #[tokio::test]
-#[ignore = "bug: create_branch overwrites an existing branch or tag instead of asserting it is absent"]
 async fn bug_create_branch_overwrites_an_existing_tag() {
     let (rest, mock) = mock_catalog(table(
         json!([]),
@@ -356,6 +480,24 @@ async fn bug_create_branch_overwrites_an_existing_tag() {
     assert!(
         asserts_absent,
         "create_branch re-pointed the existing tag with no requirement: {commit}"
+    );
+}
+
+/// `create_tag` asserts the ref is absent, so a concurrent create loses with a conflict.
+#[tokio::test]
+async fn fixes_create_tag_asserts_absent() {
+    let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
+    rest.create_tag("ns.t", "release_v2", 10, None)
+        .await
+        .unwrap();
+    let commit = posts(&mock).pop().expect("a commit was sent");
+    assert!(
+        commit["requirements"].as_array().unwrap().iter().any(|r| {
+            r["type"] == "assert-ref-snapshot-id"
+                && r["ref"] == "release_v2"
+                && r["snapshot-id"].is_null()
+        }),
+        "no absent-ref requirement: {commit}"
     );
 }
 
@@ -428,7 +570,6 @@ async fn bug_dag_verifies_a_bundle_signed_for_another_table() {
 /// no requirement, so a schema change committed between its load and its commit (a column added
 /// by Spark, say) is silently reverted.
 #[tokio::test]
-#[ignore = "bug: sync_current_schema_to_main does not assert the current schema it replaces"]
 async fn bug_sync_current_schema_to_main_asserts_nothing() {
     let (rest, mock) = mock_catalog(table(
         json!([{"id": 1, "name": "id", "required": false, "type": "long"}]),

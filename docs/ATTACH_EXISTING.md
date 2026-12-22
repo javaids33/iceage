@@ -364,6 +364,7 @@ manifest:
 | any transform | decimal, binary, fixed, uuid, time, `timestamp_ns`, nested columns | **Refused** |
 | `truncate` on decimal or binary, `bucket` on decimal, binary, uuid or time | | **Refused** |
 | any other transform name | | **Refused** |
+| any spec, a table (or write) with a struct, list or map column at any depth | | **Refused** (nested types are not supported for native writes yet; the error names the column) |
 | any spec, table format v1, or v3 or later | | **Refused** (the native writer writes format v2 metadata; for v1, upgrade the table to v2 first) |
 
 A refusal (`422 UNSUPPORTED_TABLE`, "... is partitioned (spec N) and IceAge's native writer cannot

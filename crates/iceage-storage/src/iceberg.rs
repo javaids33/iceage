@@ -6,7 +6,7 @@ use apache_avro::{
     Codec as AvroCodec, Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter,
 };
 use arrow::array::{new_null_array, Array, ArrayRef, AsArray, RecordBatch};
-use arrow::compute::cast;
+use arrow::compute::cast_with_options;
 use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use chrono::Utc;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use iceage_core::puffin::{
-    self, build_statistics_file_metadata, Blob, StatisticsFileMetadata, RUSTLAKE_TABLE_CODE_V1,
+    self, build_statistics_file_metadata_raw, Blob, RawBlob, StatisticsFileMetadata,
+    RUSTLAKE_TABLE_CODE_V1,
 };
 use iceage_core::security::validate_identifier;
 use iceage_core::{IceAgeError, Result};
@@ -273,6 +274,38 @@ impl NoCodeReason {
             Self::UnmanagedWrite(id) => format!("snapshot {id} was written without attached code"),
         }
     }
+}
+
+/// Commit requirement the REST spec uses to assert that a ref does not exist.
+fn absent_ref_requirement(ref_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "assert-ref-snapshot-id",
+        "ref": ref_name,
+        "snapshot-id": serde_json::Value::Null,
+    })
+}
+
+/// Say what a 409 on a create-ref commit means; other errors pass through.
+fn ref_exists_conflict(e: IceAgeError, kind: &str, name: &str, fqn: &str) -> IceAgeError {
+    match e {
+        IceAgeError::Conflict(msg) => IceAgeError::Conflict(format!(
+            "{kind} {name:?} already exists on {fqn} (or was created concurrently); nothing was changed ({msg})"
+        )),
+        other => other,
+    }
+}
+
+/// Percent-encode one URL path segment: everything but the RFC 3986 unreserved characters.
+pub(crate) fn percent_encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Catalog settings resolved from the Iceberg REST config handshake (`GET /v1/config`).
@@ -617,6 +650,29 @@ impl IcebergRestClient {
         })
     }
 
+    /// Build `namespaces/{encoded namespace}{rest}` as a catalog route. A multi-level namespace
+    /// (`a.b`) joins its levels with the separator the REST spec defines for URL paths: the unit
+    /// separator `0x1F`, sent as `%1F`. A catalog may advertise another one in `GET /v1/config`
+    /// as `namespace-separator` (already percent-encoded, as the Java client treats it).
+    /// Each level is percent-encoded, so a reserved character cannot change the route.
+    async fn ns_route(&self, ns: &str, rest: &str) -> Result<String> {
+        let sep = self
+            .resolved_config()
+            .await?
+            .properties
+            .get("namespace-separator")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("%1F")
+            .to_string();
+        let encoded = ns
+            .split('.')
+            .map(percent_encode_segment)
+            .collect::<Vec<_>>()
+            .join(&sep);
+        self.route_url(&format!("namespaces/{encoded}{rest}")).await
+    }
+
     pub async fn list_namespaces(&self) -> Result<Vec<Vec<String>>> {
         #[derive(Deserialize)]
         struct Resp {
@@ -644,7 +700,7 @@ impl IcebergRestClient {
     }
 
     pub async fn drop_namespace(&self, ns: &str) -> Result<()> {
-        let url = self.route_url(&format!("namespaces/{ns}")).await?;
+        let url = self.ns_route(ns, "").await?;
         self.send_empty(self.http.delete(url)).await
     }
 
@@ -654,14 +710,14 @@ impl IcebergRestClient {
             #[serde(default)]
             identifiers: Vec<TableIdent>,
         }
-        let url = self.route_url(&format!("namespaces/{ns}/tables")).await?;
+        let url = self.ns_route(ns, "/tables").await?;
         let r: Resp = self.send_json(self.http.get(url)).await?;
         Ok(r.identifiers)
     }
 
     pub async fn load_table(&self, ns: &str, table: &str) -> Result<LoadTableResponse> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/tables/{table}"))
+            .ns_route(ns, &format!("/tables/{}", percent_encode_segment(table)))
             .await?;
         self.send_json(self.http.get(url)).await
     }
@@ -676,15 +732,19 @@ impl IcebergRestClient {
         ns: &str,
         req: &CreateTableRequest,
     ) -> Result<LoadTableResponse> {
-        let url = self.route_url(&format!("namespaces/{ns}/tables")).await?;
+        let url = self.ns_route(ns, "/tables").await?;
         self.send_json(self.http.post(url).json(req)).await
     }
 
     pub async fn drop_table(&self, ns: &str, table: &str, purge: bool) -> Result<()> {
         let url = self
-            .route_url(&format!(
-                "namespaces/{ns}/tables/{table}?purgeRequested={purge}"
-            ))
+            .ns_route(
+                ns,
+                &format!(
+                    "/tables/{}?purgeRequested={purge}",
+                    percent_encode_segment(table)
+                ),
+            )
             .await?;
         self.send_empty(self.http.delete(url)).await
     }
@@ -695,7 +755,7 @@ impl IcebergRestClient {
         name: &str,
         metadata_location: &str,
     ) -> Result<LoadTableResponse> {
-        let url = self.route_url(&format!("namespaces/{ns}/register")).await?;
+        let url = self.ns_route(ns, "/register").await?;
         let body = serde_json::json!({
             "name": name,
             "metadata-location": metadata_location,
@@ -710,7 +770,7 @@ impl IcebergRestClient {
         req: &CommitTableRequest,
     ) -> Result<CommitTableResponse> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/tables/{table}"))
+            .ns_route(ns, &format!("/tables/{}", percent_encode_segment(table)))
             .await?;
         self.send_json(self.http.post(url).json(req)).await
     }
@@ -721,7 +781,7 @@ impl IcebergRestClient {
             #[serde(default)]
             identifiers: Vec<TableIdent>,
         }
-        let url = self.route_url(&format!("namespaces/{ns}/views")).await?;
+        let url = self.ns_route(ns, "/views").await?;
         match self.send_json::<Resp>(self.http.get(url)).await {
             Ok(r) => Ok(r.identifiers),
             Err(IceAgeError::NotFound(_)) => Ok(Vec::new()),
@@ -731,7 +791,7 @@ impl IcebergRestClient {
 
     pub async fn load_view(&self, ns: &str, view: &str) -> Result<serde_json::Value> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/views/{view}"))
+            .ns_route(ns, &format!("/views/{}", percent_encode_segment(view)))
             .await?;
         self.send_json(self.http.get(url)).await
     }
@@ -741,13 +801,13 @@ impl IcebergRestClient {
         ns: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let url = self.route_url(&format!("namespaces/{ns}/views")).await?;
+        let url = self.ns_route(ns, "/views").await?;
         self.send_json(self.http.post(url).json(body)).await
     }
 
     pub async fn drop_view(&self, ns: &str, view: &str) -> Result<()> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/views/{view}"))
+            .ns_route(ns, &format!("/views/{}", percent_encode_segment(view)))
             .await?;
         self.send_empty(self.http.delete(url)).await
     }
@@ -769,7 +829,9 @@ impl IcebergRestClient {
                 ))
             })?;
         let req = CommitTableRequest {
-            requirements: vec![],
+            // `snapshot-id: null` asserts the ref does not exist, so an existing branch or tag
+            // of that name is never re-pointed (and a concurrent create loses with a 409).
+            requirements: vec![absent_ref_requirement(branch)],
             updates: vec![serde_json::json!({
                 "action": "set-snapshot-ref",
                 "ref-name": branch,
@@ -777,7 +839,9 @@ impl IcebergRestClient {
                 "snapshot-id": target_snap,
             })],
         };
-        self.commit_table(&ns, &table, &req).await
+        self.commit_table(&ns, &table, &req)
+            .await
+            .map_err(|e| ref_exists_conflict(e, "branch", branch, fqn))
     }
 
     pub async fn create_tag(
@@ -817,10 +881,12 @@ impl IcebergRestClient {
                 .insert("max-ref-age-ms".to_string(), serde_json::json!(age));
         }
         let req = CommitTableRequest {
-            requirements: vec![],
+            requirements: vec![absent_ref_requirement(tag)],
             updates: vec![update],
         };
-        self.commit_table(&ns, &table, &req).await
+        self.commit_table(&ns, &table, &req)
+            .await
+            .map_err(|e| ref_exists_conflict(e, "tag", tag, fqn))
     }
 
     pub async fn fast_forward_branch(
@@ -1365,14 +1431,23 @@ impl IcebergRestClient {
             &ns,
             &table,
             &CommitTableRequest {
-                requirements: vec![],
+                requirements: vec![serde_json::json!({
+                    "type": "assert-current-schema-id",
+                    "current-schema-id": loaded.metadata.current_schema_id,
+                })],
                 updates: vec![serde_json::json!({
                     "action": "set-current-schema",
                     "schema-id": sid,
                 })],
             },
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            IceAgeError::Conflict(msg) => IceAgeError::Conflict(format!(
+                "the schema of {fqn} changed while syncing it to main; retry ({msg})"
+            )),
+            other => other,
+        })?;
         Ok(())
     }
 }
@@ -1487,6 +1562,45 @@ pub async fn find_code(
     Ok(Err(NoCodeReason::NoSnapshots))
 }
 
+/// The snapshot's current statistics blobs in stored form, or empty when it has no statistics
+/// file. Any failure to read an existing file is an error naming the path: `attach_code` must not
+/// replace a file it could not read.
+async fn read_existing_statistics_raw(
+    router: &StorageRouter,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+) -> Result<Vec<RawBlob>> {
+    let Some(stats) = metadata.statistics_for(snapshot_id) else {
+        return Ok(Vec::new());
+    };
+    let path = &stats.statistics_path;
+    let bytes = match router.get_bytes(path).await {
+        Ok(b) => b,
+        Err(e) => {
+            // Only a file that is really absent is skipped; any other failure (transient
+            // storage error, permissions) refuses.
+            if matches!(router.exists(path).await, Ok(false)) {
+                // The table metadata points at a statistics file that no longer exists, so there
+                // is nothing to preserve and the new file will not carry anything over.
+                tracing::warn!(
+                    statistics_path = %path,
+                    snapshot_id,
+                    "statistics file referenced by table metadata is missing; attaching code without it"
+                );
+                return Ok(Vec::new());
+            }
+            return Err(IceAgeError::Storage(format!(
+                "cannot read existing statistics file {path}: {e}; nothing was replaced"
+            )));
+        }
+    };
+    puffin::read_raw(&bytes).map_err(|e| {
+        IceAgeError::Puffin(format!(
+            "cannot parse existing statistics file {path}: {e}; nothing was replaced"
+        ))
+    })
+}
+
 pub async fn attach_code(
     rest: &IcebergRestClient,
     router: &StorageRouter,
@@ -1501,26 +1615,28 @@ pub async fn attach_code(
         .snapshot_by_id(snapshot_id)
         .ok_or_else(|| IceAgeError::NotFound(format!("snapshot {snapshot_id} on {fqn}")))?;
 
-    let existing = read_blobs_for_snapshot(router, &loaded.metadata, snapshot_id)
-        .await
-        .unwrap_or_default();
-    let mut all_blobs: Vec<Blob> = existing
-        .into_iter()
-        .filter(|b| b.blob_type != RUSTLAKE_TABLE_CODE_V1)
-        .collect();
-    all_blobs.push(Blob::new_table_code(
+    // Keep the snapshot's other statistics blobs byte-for-byte (same codec, type, fields and
+    // properties), so a blob IceAge cannot decode survives. A file that cannot be read is an
+    // error: replacing it would silently drop another engine's statistics.
+    let mut all_blobs: Vec<RawBlob> =
+        read_existing_statistics_raw(router, &loaded.metadata, snapshot_id)
+            .await?
+            .into_iter()
+            .filter(|b| b.blob_type != RUSTLAKE_TABLE_CODE_V1)
+            .collect();
+    all_blobs.push(RawBlob::from_blob(&Blob::new_table_code(
         snapshot_id,
         snap.sequence_number,
         payload,
         properties,
-    ));
+    ))?);
 
-    let (file_bytes, footer_size) = puffin::write(&all_blobs, CREATED_BY)?;
+    let (file_bytes, footer_size) = puffin::write_raw(&all_blobs, CREATED_BY)?;
     let location = loaded.metadata.location.trim_end_matches('/');
     let stats_path = format!("{location}/metadata/{snapshot_id}-{}.stats", Uuid::new_v4());
     router.put_bytes(&stats_path, file_bytes.clone()).await?;
 
-    let stats_meta = build_statistics_file_metadata(
+    let stats_meta = build_statistics_file_metadata_raw(
         snapshot_id,
         stats_path,
         file_bytes.len(),
@@ -1557,8 +1673,11 @@ pub fn arrow_type_to_iceberg_json(dt: &DataType) -> Result<serde_json::Value> {
 
 pub fn iceberg_type_to_arrow(val: &serde_json::Value) -> Result<DataType> {
     let Some(s) = val.as_str() else {
-        // Fallback for nested struct/list/map represented as JSON string preview
-        return Ok(DataType::Utf8);
+        // A struct, list or map has no flat Arrow type here; mapping it to Utf8 would write a
+        // string under the nested column's field id and corrupt the table.
+        return Err(IceAgeError::Iceberg(format!(
+            "nested Iceberg type {val} is not supported by iceberg_type_to_arrow"
+        )));
     };
     let lower = s.trim().to_lowercase();
     let dt = match lower.as_str() {
@@ -1713,14 +1832,20 @@ pub fn align_batches_to_schema(
                 if col.data_type() == tf.data_type() {
                     cols.push(col.clone());
                 } else {
-                    let casted = cast(col.as_ref(), tf.data_type()).map_err(|e| {
-                        IceAgeError::Iceberg(format!(
-                            "failed casting column {:?} from {:?} to {:?}: {e}",
-                            tf.name(),
-                            col.data_type(),
-                            tf.data_type()
-                        ))
-                    })?;
+                    // Not a safe cast: a value that does not fit must be an error, never NULL.
+                    let strict = arrow::compute::CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    };
+                    let casted =
+                        cast_with_options(col.as_ref(), tf.data_type(), &strict).map_err(|e| {
+                            IceAgeError::Iceberg(format!(
+                                "failed casting column {:?} from {:?} to {:?}: {e}",
+                                tf.name(),
+                                col.data_type(),
+                                tf.data_type()
+                            ))
+                        })?;
                     cols.push(casted);
                 }
             } else {
@@ -1782,6 +1907,51 @@ fn check_native_write_format_v2(metadata: &TableMetadata) -> Result<()> {
              TBLPROPERTIES ('format-version' = '2')), or write it through a Spark Connect engine.",
             metadata.location, metadata.format_version
         )));
+    }
+    Ok(())
+}
+
+/// The native writer cannot write struct, list or map columns yet: it would store a flat value
+/// under the nested column's field id and leave a table no engine can read. Refuses when the
+/// table's current schema or the data to write has one at any depth.
+fn check_native_write_no_nested(
+    fqn: &str,
+    metadata: &TableMetadata,
+    batches: &[RecordBatch],
+) -> Result<()> {
+    let refuse = |col: &str, kind: &str| {
+        IceAgeError::UnsupportedTable(format!(
+            "table {fqn} column {col:?} is a {kind} column; nested types (struct, list, map) are \
+             not supported for native writes yet. Nothing was written. Write this table through \
+             a Spark Connect engine instead."
+        ))
+    };
+    if let Some(schema) = metadata.current_schema() {
+        for f in &schema.fields {
+            if let Some(kind) = f
+                .field_type
+                .get("type")
+                .and_then(|t| t.as_str())
+                .filter(|_| f.field_type.is_object())
+            {
+                return Err(refuse(&f.name, kind));
+            }
+        }
+    }
+    if let Some(b) = batches.first() {
+        for f in b.schema().fields() {
+            let kind = match f.data_type() {
+                DataType::Struct(_) => "struct",
+                DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _)
+                | DataType::ListView(_)
+                | DataType::LargeListView(_) => "list",
+                DataType::Map(_, _) => "map",
+                _ => continue,
+            };
+            return Err(refuse(f.name(), kind));
+        }
     }
     Ok(())
 }
@@ -2106,7 +2276,11 @@ async fn load_position_delete_file(
                     f.file_path
                 ))
             })?;
-            cast(batch.column(idx).as_ref(), dt).map_err(|e| {
+            let strict = arrow::compute::CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            cast_with_options(batch.column(idx).as_ref(), dt, &strict).map_err(|e| {
                 IceAgeError::Iceberg(format!(
                     "position delete file {} column {name:?}: {e}",
                     f.file_path
@@ -2119,7 +2293,11 @@ async fn load_position_delete_file(
         let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
         for i in 0..batch.num_rows() {
             if paths.is_null(i) || positions.is_null(i) {
-                continue;
+                return Err(IceAgeError::Iceberg(format!(
+                    "position delete file {} has a NULL file_path or pos at row {i}; refusing to \
+                     guess which row it deletes",
+                    f.file_path
+                )));
             }
             let (p, pos) = (paths.value(i), positions.value(i));
             match out.get_mut(p) {
@@ -2579,6 +2757,7 @@ pub async fn check_native_write(
     };
     check_native_format_version(&loaded.metadata, "writer")?;
     check_native_write_format_v2(&loaded.metadata)?;
+    check_native_write_no_nested(fqn, &loaded.metadata, batches)?;
     let has_rows = batches.iter().any(|b| b.num_rows() > 0);
     let input_cols: Vec<String> = batches
         .first()
@@ -3425,6 +3604,7 @@ pub fn encode_manifest_avro(
 mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int64Array, StringArray};
+    use iceage_core::puffin::build_statistics_file_metadata;
     use object_store::memory::InMemory;
 
     fn data_file(path: &str, rows: i64, size: i64) -> DataFileEntry {
@@ -3928,6 +4108,77 @@ mod tests {
             count_live_rows(&router, &meta, &meta.snapshots[0]).await,
             Err(IceAgeError::UnsupportedTable(_))
         ));
+    }
+
+    async fn put_delete_file(
+        router: &StorageRouter,
+        paths: arrow::array::ArrayRef,
+        pos: arrow::array::ArrayRef,
+    ) -> ManifestFileEntry {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("file_path", paths.data_type().clone(), true),
+            ArrowField::new("pos", pos.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![paths, pos]).unwrap();
+        let mut buf = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let path = "s3://warehouse/t/data/del.parquet";
+        router
+            .put_bytes(path, bytes::Bytes::from(buf))
+            .await
+            .unwrap();
+        ManifestFileEntry {
+            content: 1,
+            file_path: path.into(),
+            file_format: "PARQUET".into(),
+            data_sequence_number: 2,
+            record_count: 1,
+            referenced_data_file: None,
+            file_path_bounds: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fixes_position_delete_reader_rejects_null_positions() {
+        let router = StorageRouter::default()
+            .with_memory_store("s3://warehouse/", Arc::new(InMemory::new()));
+        // NULL pos
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec!["a", "a"])),
+            Arc::new(Int64Array::from(vec![Some(1), None])),
+        )
+        .await;
+        assert!(load_position_delete_file(&router, &f).await.is_err());
+        // NULL file_path
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+            Arc::new(Int64Array::from(vec![1, 2])),
+        )
+        .await;
+        assert!(load_position_delete_file(&router, &f).await.is_err());
+        // a pos that does not fit int64 is an error, not NULL
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec!["a"])),
+            Arc::new(arrow::array::UInt64Array::from(vec![u64::MAX])),
+        )
+        .await;
+        assert!(load_position_delete_file(&router, &f).await.is_err());
+        // valid file still reads
+        let f = put_delete_file(
+            &router,
+            Arc::new(StringArray::from(vec!["a", "a"])),
+            Arc::new(Int64Array::from(vec![3, 1])),
+        )
+        .await;
+        assert_eq!(
+            load_position_delete_file(&router, &f).await.unwrap()["a"],
+            vec![1, 3]
+        );
     }
 
     #[test]

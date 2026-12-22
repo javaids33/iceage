@@ -41,6 +41,37 @@ impl Blob {
     }
 }
 
+/// A Puffin blob as stored in the file: the bytes are still compressed with `codec`. Lets a
+/// writer carry another engine's blobs (for example an `lz4` theta sketch IceAge cannot decode)
+/// into a new file byte-for-byte, with the same type, fields, snapshot, sequence number, codec
+/// and properties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawBlob {
+    pub blob_type: String,
+    pub snapshot_id: i64,
+    pub sequence_number: i64,
+    /// The stored (compressed) bytes, exactly as they sit in the file.
+    pub stored: Vec<u8>,
+    pub fields: Vec<i32>,
+    pub codec: Option<String>,
+    pub properties: BTreeMap<String, String>,
+}
+
+impl RawBlob {
+    /// Compress `blob` with its own codec.
+    pub fn from_blob(blob: &Blob) -> Result<Self> {
+        Ok(Self {
+            blob_type: blob.blob_type.clone(),
+            snapshot_id: blob.snapshot_id,
+            sequence_number: blob.sequence_number,
+            stored: compress(blob.codec.as_deref(), &blob.payload)?,
+            fields: blob.fields.clone(),
+            codec: blob.codec.clone(),
+            properties: blob.properties.clone(),
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct FooterBlobMeta {
     #[serde(rename = "type")]
@@ -123,8 +154,54 @@ pub fn build_statistics_file_metadata(
     }
 }
 
+/// Like [`build_statistics_file_metadata`], for blobs held in their stored form. The code blob is
+/// still left out of `blob-metadata`.
+pub fn build_statistics_file_metadata_raw(
+    snapshot_id: i64,
+    statistics_path: impl Into<String>,
+    file_size_in_bytes: usize,
+    file_footer_size_in_bytes: usize,
+    blobs: &[RawBlob],
+) -> StatisticsFileMetadata {
+    let blob_metadata = blobs
+        .iter()
+        .filter(|b| b.blob_type != RUSTLAKE_TABLE_CODE_V1)
+        .map(|b| BlobMetadataEntry {
+            blob_type: b.blob_type.clone(),
+            snapshot_id: b.snapshot_id,
+            sequence_number: b.sequence_number,
+            fields: b.fields.clone(),
+            properties: b.properties.clone(),
+        })
+        .collect();
+    StatisticsFileMetadata {
+        snapshot_id,
+        statistics_path: statistics_path.into(),
+        file_size_in_bytes,
+        file_footer_size_in_bytes,
+        blob_metadata,
+    }
+}
+
 /// Write Puffin v1 bytes, returning `(file_bytes, footer_size_in_bytes)`.
 pub fn write(blobs: &[Blob], created_by: &str) -> Result<(Vec<u8>, usize)> {
+    if blobs.len() > MAX_BLOBS {
+        return Err(IceAgeError::Puffin(format!(
+            "too many Puffin blobs ({} > {})",
+            blobs.len(),
+            MAX_BLOBS
+        )));
+    }
+    let raw = blobs
+        .iter()
+        .map(RawBlob::from_blob)
+        .collect::<Result<Vec<_>>>()?;
+    write_raw(&raw, created_by)
+}
+
+/// Write Puffin v1 bytes from blobs that are already compressed, leaving their bytes and
+/// `compression-codec` untouched. Returns `(file_bytes, footer_size_in_bytes)`.
+pub fn write_raw(blobs: &[RawBlob], created_by: &str) -> Result<(Vec<u8>, usize)> {
     if blobs.len() > MAX_BLOBS {
         return Err(IceAgeError::Puffin(format!(
             "too many Puffin blobs ({} > {})",
@@ -137,17 +214,15 @@ pub fn write(blobs: &[Blob], created_by: &str) -> Result<(Vec<u8>, usize)> {
 
     let mut metas = Vec::with_capacity(blobs.len());
     for b in blobs {
-        let compressed = compress(b.codec.as_deref(), &b.payload)?;
         let offset = out.len();
-        let length = compressed.len();
-        out.extend_from_slice(&compressed);
+        out.extend_from_slice(&b.stored);
         metas.push(FooterBlobMeta {
             blob_type: b.blob_type.clone(),
             fields: b.fields.clone(),
             snapshot_id: b.snapshot_id,
             sequence_number: b.sequence_number,
             offset,
-            length,
+            length: b.stored.len(),
             properties: b.properties.clone(),
             compression_codec: b.codec.clone(),
         });
@@ -175,8 +250,8 @@ pub fn write(blobs: &[Blob], created_by: &str) -> Result<(Vec<u8>, usize)> {
     Ok((out, footer_len))
 }
 
-/// Read and validate a Puffin v1 file with strict bounds and decompression bomb caps.
-pub fn read(data: &[u8]) -> Result<Vec<Blob>> {
+/// Parse and bounds-check the footer. Returns the blob entries and the end of the blob area.
+fn parse_footer(data: &[u8]) -> Result<(Vec<FooterBlobMeta>, usize)> {
     if data.len() < 20 || &data[..4] != MAGIC || &data[data.len() - 4..] != MAGIC {
         return Err(IceAgeError::Puffin("not a Puffin file".into()));
     }
@@ -225,24 +300,53 @@ pub fn read(data: &[u8]) -> Result<Vec<Blob>> {
         )));
     }
 
-    let blob_area_end = start - 4;
-    let mut blobs = Vec::with_capacity(footer_json.blobs.len());
+    Ok((footer_json.blobs, start - 4))
+}
+
+/// Read a Puffin v1 file without decompressing: each blob keeps its stored bytes and codec, so
+/// blobs in a codec IceAge cannot decode can still be copied. Same footer validation as [`read`].
+pub fn read_raw(data: &[u8]) -> Result<Vec<RawBlob>> {
+    let (metas, blob_area_end) = parse_footer(data)?;
+    let mut blobs = Vec::with_capacity(metas.len());
+    for m in metas {
+        let raw = blob_slice(data, &m, blob_area_end)?;
+        blobs.push(RawBlob {
+            blob_type: m.blob_type,
+            snapshot_id: m.snapshot_id,
+            sequence_number: m.sequence_number,
+            stored: raw.to_vec(),
+            fields: m.fields,
+            codec: m.compression_codec,
+            properties: m.properties,
+        });
+    }
+    Ok(blobs)
+}
+
+fn blob_slice<'a>(data: &'a [u8], m: &FooterBlobMeta, blob_area_end: usize) -> Result<&'a [u8]> {
+    let end = m.offset.checked_add(m.length).ok_or_else(|| {
+        IceAgeError::Puffin(format!(
+            "corrupt Puffin blob range overflow: offset={}, length={}",
+            m.offset, m.length
+        ))
+    })?;
+    if m.offset < 4 || end > blob_area_end {
+        return Err(IceAgeError::Puffin(format!(
+            "corrupt Puffin blob range: offset={}, length={}, area_end={blob_area_end}",
+            m.offset, m.length
+        )));
+    }
+    Ok(&data[m.offset..end])
+}
+
+/// Read and validate a Puffin v1 file with strict bounds and decompression bomb caps.
+pub fn read(data: &[u8]) -> Result<Vec<Blob>> {
+    let (metas, blob_area_end) = parse_footer(data)?;
+    let mut blobs = Vec::with_capacity(metas.len());
     let mut total_decompressed: usize = 0;
-    for m in footer_json.blobs {
-        let end = m.offset.checked_add(m.length).ok_or_else(|| {
-            IceAgeError::Puffin(format!(
-                "corrupt Puffin blob range overflow: offset={}, length={}",
-                m.offset, m.length
-            ))
-        })?;
-        if m.offset < 4 || end > blob_area_end {
-            return Err(IceAgeError::Puffin(format!(
-                "corrupt Puffin blob range: offset={}, length={}, area_end={blob_area_end}",
-                m.offset, m.length
-            )));
-        }
+    for m in metas {
         let remaining_budget = MAX_DECOMPRESSED_BYTES.saturating_sub(total_decompressed);
-        let raw = &data[m.offset..end];
+        let raw = blob_slice(data, &m, blob_area_end)?;
         let payload = decompress(m.compression_codec.as_deref(), raw, remaining_budget)?;
         total_decompressed = total_decompressed
             .checked_add(payload.len())
