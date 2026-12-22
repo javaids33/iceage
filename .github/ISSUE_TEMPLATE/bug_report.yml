@@ -14,8 +14,8 @@ body:
     id: version
     attributes:
       label: IceAge version
-      description: "`iceage --version`, the image tag you ran (for example `ghcr.io/javaids33/iceage:0.1.1`), or the commit if you built from source."
-      placeholder: "0.1.1"
+      description: "`iceage --version`, the image tag you ran (for example `ghcr.io/javaids33/iceage:0.1.2`), or the commit if you built from source."
+      placeholder: "0.1.2"
     validations:
       required: true
   - type: dropdown

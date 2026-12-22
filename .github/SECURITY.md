@@ -9,7 +9,7 @@
 
 Fixes go into the next patch release. If you run an older 0.1 patch, upgrade to the latest one
 before reporting, and check the [Releases page](https://github.com/javaids33/iceage/releases) for
-security notices; v0.1.1 has one.
+security notices; v0.1.1 has one, fixed in v0.1.2.
 
 ## Reporting a vulnerability
 

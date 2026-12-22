@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 - 2026-12-21
+
+Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and
+audit gaps described in the v0.1.1 security notice. Native reads and writes now handle partitioned
+tables and position deletes. A write or revert that would overwrite another engine's newer commit
+is refused or retried instead.
 
 ### Security
 
