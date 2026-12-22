@@ -6,7 +6,7 @@ use apache_avro::{
     Codec as AvroCodec, Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter,
 };
 use arrow::array::{new_null_array, Array, ArrayRef, AsArray, RecordBatch};
-use arrow::compute::cast;
+use arrow::compute::{cast, cast_with_options};
 use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use chrono::Utc;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -1713,14 +1713,20 @@ pub fn align_batches_to_schema(
                 if col.data_type() == tf.data_type() {
                     cols.push(col.clone());
                 } else {
-                    let casted = cast(col.as_ref(), tf.data_type()).map_err(|e| {
-                        IceAgeError::Iceberg(format!(
-                            "failed casting column {:?} from {:?} to {:?}: {e}",
-                            tf.name(),
-                            col.data_type(),
-                            tf.data_type()
-                        ))
-                    })?;
+                    // Not a safe cast: a value that does not fit must be an error, never NULL.
+                    let strict = arrow::compute::CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    };
+                    let casted =
+                        cast_with_options(col.as_ref(), tf.data_type(), &strict).map_err(|e| {
+                            IceAgeError::Iceberg(format!(
+                                "failed casting column {:?} from {:?} to {:?}: {e}",
+                                tf.name(),
+                                col.data_type(),
+                                tf.data_type()
+                            ))
+                        })?;
                     cols.push(casted);
                 }
             } else {

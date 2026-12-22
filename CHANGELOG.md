@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Native writes now fail, naming the column, when a value does not fit the table's column type (for example an int64 that overflows an int, or text going into a long). Before, such values were stored as NULL.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

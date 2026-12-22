@@ -154,7 +154,6 @@ fn batch(cols: Vec<(&str, ArrayRef)>) -> RecordBatch {
 /// NULLs, with no error. (The reader refuses the same situation: see
 /// `a_value_that_does_not_fit_the_schema_type_is_an_error_not_null`.)
 #[tokio::test]
-#[ignore = "bug: native write silently stores NULL for values that do not fit the table's column type"]
 async fn bug_native_write_turns_values_that_do_not_fit_into_null() {
     let (rest, mock) = mock_catalog(table(
         json!([
