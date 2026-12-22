@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A column that a transform stopped writing and later writes again now gets a new field id. Before, it got its old id back, so data files written before the column was dropped showed their old values again. Field ids are now reused by name only from the current schema and from schemas added after it (for branch writes), as the Iceberg spec's schema evolution rules require.
 - Native writes now fail, naming the column, when a value does not fit the table's column type (for example an int64 that overflows an int, or text going into a long). Before, such values were stored as NULL.
 - Native writes to a table with a struct, list or map column (at any depth) are now refused with `UNSUPPORTED_TABLE` before anything is written. Before, a string was written under the nested column's field id, which no engine could read.
 - Reading a position delete file with a NULL `file_path` or `pos`, or a `pos` that does not fit int64, is now an error. Before, such rows were skipped or cast to NULL.
