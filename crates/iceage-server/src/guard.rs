@@ -126,6 +126,8 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("GET", "/api/catalogs/{id}/tables/{fqn}/revert-plan", Approver, "table.revert_plan", "table", ReadOnly),
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/hold", Approver, "table.hold", "table", HandlerSuccess),
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/sql", Viewer, "table.sql", "table", Handler),
+    // Builds the table's code on a temporary branch against other input snapshots and drops it.
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/canary", Viewer, "table.canary", "table", Guard),
     // Migrations
     rule("POST", "/api/migrations", Engineer, "migration.create", "migration", Guard),
     rule("POST", "/api/migrations/{id}/advance", Engineer, "migration.advance", "migration", Guard),
@@ -161,6 +163,8 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     // Alerts, webhooks, plugins
     rule("POST", "/api/alerts/{id}/ack", Engineer, "alert.ack", "alert", Guard),
     rule("POST", "/api/alerts/{id}/resolve", Engineer, "alert.resolve", "alert", Guard),
+    // An upstream team's heads-up: stored as an alert, clipped, never acted on.
+    rule("POST", "/api/notices", Viewer, "notice.create", "alert", Guard),
     rule("POST", "/api/webhooks", Admin, "webhook.upsert", "webhook", Guard),
     rule("DELETE", "/api/webhooks/{id}", Admin, "webhook.delete", "webhook", Guard),
     rule("POST", "/api/webhooks/{id}/test", Admin, "webhook.test", "webhook", Guard),
@@ -1055,8 +1059,10 @@ mod tests {
         assert_eq!(role("POST", "/api/git-repos/{id}/open-pr"), Role::Engineer);
         assert_eq!(role("POST", "/api/workflows/{id}/trigger"), Role::Engineer);
         assert_eq!(role("POST", "/api/prs/{id}/approve"), Role::Approver);
-        // Only routes that change nothing are open to viewers: the scheduler run history, the
-        // GitOps plan and the SQL preview (which refuses anything but a single read-only query).
+        // Only routes that leave no lasting change to data or code are open to viewers: the scheduler
+        // run history, the GitOps plan, the SQL preview (which refuses anything but a single
+        // read-only query), the canary (a temporary branch that is dropped) and upstream notices
+        // (one clipped alert).
         let viewer_routes: Vec<&str> = ROUTE_POLICIES
             .iter()
             .filter(|p| p.min_role == Role::Viewer)
@@ -1067,7 +1073,9 @@ mod tests {
             [
                 "/api/scheduler/runs",
                 "/api/gitops/plan",
-                "/api/catalogs/{id}/tables/{fqn}/sql"
+                "/api/catalogs/{id}/tables/{fqn}/sql",
+                "/api/catalogs/{id}/tables/{fqn}/canary",
+                "/api/notices"
             ]
         );
     }

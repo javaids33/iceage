@@ -10,12 +10,13 @@ use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use iceage_cicd::alerts::UpsertWebhookRequest;
+use iceage_cicd::alerts::{AlertCategory, AlertSeverity, NewAlert, UpsertWebhookRequest};
 use iceage_cicd::channels::{
     AddConsumerRequest, ChannelDetailView, ChannelView, CreateChannelRequest, HeartbeatRequest,
 };
 use iceage_cicd::guardrails::{upsert_guardrail, UpsertGuardrailRequest};
 use iceage_cicd::hooks::UpsertHookRequest;
+use iceage_cicd::input_pins;
 use iceage_cicd::migrations::CreateMigrationRequest;
 use iceage_cicd::pr::{
     approve_pr_as, close_pr, merge_pr, open_ab_trial, open_pr, revert_table, CicdContext,
@@ -24,6 +25,7 @@ use iceage_cicd::pr::{
 use iceage_cicd::workflows::{WorkflowBundleContext, WorkflowRunWithSteps};
 use iceage_core::bundle::{Bundle, GitProvenance, Manifest};
 use iceage_core::cron;
+use iceage_core::guardrails::SchemaDiff;
 use iceage_core::keyring::{sign_bundle, KeyStatus, TrustedKey};
 use iceage_core::plugin::{PluginActionRequest, PluginExecutor, PluginInfo};
 use iceage_core::puffin::RUSTLAKE_TABLE_CODE_V1;
@@ -177,6 +179,10 @@ pub fn build_router(state: AppState) -> Router {
             post(set_hold_handler),
         )
         .route("/api/catalogs/{id}/tables/{fqn}/sql", post(run_sql_handler))
+        .route(
+            "/api/catalogs/{id}/tables/{fqn}/canary",
+            post(canary_table_handler),
+        )
         // Lineage & Migrations
         .route("/api/catalogs/{id}/lineage", get(get_lineage))
         .route(
@@ -242,6 +248,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/keys/{id}/revoke", post(revoke_key_handler))
         .route("/api/keys/{id}/trust", post(trust_key_handler))
         .route("/api/alerts", get(list_alerts))
+        .route("/api/notices", post(create_notice_handler))
         .route("/api/alerts/{id}/ack", post(ack_alert_handler))
         .route("/api/alerts/{id}/resolve", post(resolve_alert_handler))
         .route("/api/webhooks", get(list_webhooks).post(create_webhook))
@@ -305,6 +312,31 @@ where
             "expected string or integer snapshot_id, got {other}"
         ))),
     }
+}
+
+/// `{"alias": <snapshot id>}` where each id is a JSON string or integer.
+fn deserialize_pins_flexible<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Option<BTreeMap<String, serde_json::Value>> = Option::deserialize(deserializer)?;
+    raw.unwrap_or_default()
+        .into_iter()
+        .map(|(alias, v)| {
+            let id = match &v {
+                serde_json::Value::Number(n) => n.as_i64(),
+                serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            };
+            id.map(|id| (alias.clone(), id)).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "snapshot id for {alias:?} must be a string or integer, got {v}"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn map_code_status(s: &DagCodeStatus) -> &'static str {
@@ -1291,6 +1323,14 @@ struct CheckinInput {
     pr_description: Option<String>,
     #[serde(default)]
     from_git: Option<FromGitInput>,
+    /// Build on these input snapshots (alias -> snapshot id) instead of the inputs' `main`, for
+    /// example an upstream PR's head. The PR cannot merge until each is on its input's `main`
+    /// (`update-branch` rebuilds it on `main`).
+    #[serde(default, deserialize_with = "deserialize_pins_flexible")]
+    input_pins: BTreeMap<String, i64>,
+    /// Upstream-change notices this PR answers; merging the PR resolves them.
+    #[serde(default)]
+    fixes_notices: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1303,6 +1343,38 @@ struct CheckinResponseDto {
     pr_number: Option<i64>,
     sandbox_mode: Option<String>,
     message: String,
+}
+
+/// Refuses `fixes_notices` ids that are not open upstream-change notices (or that come with a
+/// check-in that opens no PR to merge).
+fn check_fixed_notices(state: &AppState, ids: &[String], opens_pr: bool) -> ApiResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if !opens_pr {
+        return Err(ApiError::bad_request(
+            "fixes_notices needs a check-in that opens a PR (open_pr is false)",
+        ));
+    }
+    if ids.len() > input_pins::MAX_FIXED_NOTICES {
+        return Err(ApiError::bad_request(format!(
+            "fixes_notices names {} notices; at most {} per PR",
+            ids.len(),
+            input_pins::MAX_FIXED_NOTICES
+        )));
+    }
+    let known = state.alerts.list_alerts(None)?;
+    for id in ids {
+        let is_notice = known
+            .iter()
+            .any(|a| &a.id == id && a.category == AlertCategory::UpstreamChange.as_str());
+        if !is_notice {
+            return Err(ApiError::bad_request(format!(
+                "fixes_notices: {id:?} is not an upstream-change notice"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn checkin_table(
@@ -1319,6 +1391,7 @@ async fn checkin_table(
     let sail = state.sail_client(&cat)?;
     let keyring = state.keyring()?;
     let (_key_rec, signing_key) = state.load_signing_key(req.signing_key_id.as_deref())?;
+    check_fixed_notices(&state, &req.fixes_notices, req.open_pr.unwrap_or(true))?;
 
     let (payload, signed_props, bundle_sha, git_repo_id, git_ref, git_commit_sha) =
         if let Some(ref fg) = req.from_git {
@@ -1374,6 +1447,15 @@ async fn checkin_table(
             (payload, signed_props, sha, None, None, None)
         };
 
+    // Pins for the inputs the caller named; the others stay on current `main`.
+    let pins = if req.input_pins.is_empty() {
+        None
+    } else {
+        let manifest = Bundle::unpack(&payload)?.manifest()?;
+        let pins = input_pins::with_current_pins(&rest, &manifest, &req.input_pins).await?;
+        Some((pins, manifest.inputs))
+    };
+
     if req.open_pr.unwrap_or(true) {
         let cicd_ctx = CicdContext {
             db: state.db.clone(),
@@ -1406,9 +1488,14 @@ async fn checkin_table(
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: pins.as_ref().map(|(p, _)| p.clone()),
             },
         )
         .await?;
+        if let Some((_, inputs)) = &pins {
+            input_pins::record_input_pins(&state.db, &details.pr, &req.input_pins, inputs)?;
+        }
+        input_pins::link_fixed_notices(&state.db, &details.pr.id, &req.fixes_notices)?;
         record_audit(
             &state,
             &user,
@@ -1424,6 +1511,8 @@ async fn checkin_table(
                 "author": details.pr.author,
                 "status": details.pr.status,
                 "targets": [fqn.clone()],
+                "input_pins": req.input_pins,
+                "fixes_notices": req.fixes_notices,
             }),
         );
 
@@ -1473,7 +1562,7 @@ async fn checkin_table(
                 polyglot: state.polyglot.clone(),
                 fuel: None,
                 fail_on_gate: true,
-                pins_override: None,
+                pins_override: pins.map(|(p, _)| p),
             },
         )
         .await?;
@@ -1871,6 +1960,134 @@ async fn revert_table_handler(
         hold_note: outcome
             .hold_applied
             .then(|| iceage_cicd::pr::HOLD_NOTE.to_string()),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct CanaryInput {
+    /// Input snapshots to build on (alias -> snapshot id, a string or an integer); inputs not
+    /// named stay on their current `main`.
+    #[serde(default, deserialize_with = "deserialize_pins_flexible")]
+    pins: BTreeMap<String, i64>,
+    /// Input snapshots of the control build the head is compared with (same shape as `pins`);
+    /// inputs not named use their current `main`.
+    #[serde(default, deserialize_with = "deserialize_pins_flexible")]
+    base_pins: BTreeMap<String, i64>,
+}
+
+#[derive(Serialize)]
+struct CanaryGateDto {
+    target: String,
+    passed: bool,
+    failures: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CanaryResponseDto {
+    /// The build succeeded and every gate passed.
+    ok: bool,
+    table: String,
+    /// What `schema_diff` and `row_diff` compare the head with: a control build of the same code.
+    baseline: &'static str,
+    /// Input snapshots of the head build.
+    pins_used: BTreeMap<String, String>,
+    /// Input snapshots of the control build.
+    control_pins_used: BTreeMap<String, String>,
+    /// Set when the control build failed; then there is no head build and no diff.
+    control_error: Option<String>,
+    build_error: Option<String>,
+    gate_results: Vec<CanaryGateDto>,
+    schema_diff: Vec<SchemaDiffItemDto>,
+    row_diff: Option<RowDiffDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_diff_error: Option<String>,
+    /// Columns the table's SQL code reads, per input alias (`"*"` for `SELECT *`, `"?"` for
+    /// columns that cannot be tied to one input). Empty for code that is not SQL.
+    columns_used: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns_used_error: Option<String>,
+    elapsed_ms: u64,
+}
+
+/// Builds the table's current code on temporary branch `canary_<id>` against the given input
+/// snapshots and, as a control, against `base_pins`, reports what differs between the two, and
+/// drops both branches. A failed build is
+/// a normal answer (`ok: false`, `build_error` set), not an HTTP error.
+async fn canary_table_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path((catalog_id, fqn)): Path<(String, String)>,
+    body: Option<Json<CanaryInput>>,
+) -> ApiResult<Json<CanaryResponseDto>> {
+    user.require(Role::Viewer, "table.canary")?;
+    validate_identifier(&fqn, true)?;
+    let (requested, base_requested) = body.map(|b| (b.0.pins, b.0.base_pins)).unwrap_or_default();
+    let cat = state.catalog_record(&catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let router = state.router()?;
+    let sail = state.sail_client(&cat)?;
+    let keyring = state.keyring()?;
+    let t0 = Instant::now();
+
+    let cicd_ctx = CicdContext {
+        db: state.db.clone(),
+        catalog_id: &cat.id,
+        rest: &rest,
+        router: &router,
+        sail: sail.as_ref(),
+        keyring: &keyring,
+        plugins: Some(state.plugins.clone()),
+        alerts: &state.alerts,
+        hooks: &state.hooks,
+        workflows: &state.workflows,
+        polyglot: state.polyglot.clone(),
+    };
+    let c = iceage_cicd::canary::run_canary(&cicd_ctx, &fqn, &requested, &base_requested).await?;
+    let ok = c.ok();
+    let row_diff = c.row_diff.map(|r| RowDiffDto {
+        base_rows: r.base_rows,
+        head_rows: r.head_rows,
+        except_all_count: r.diff.symmetric_diff_count,
+        delta_percent: (r.base_rows > 0)
+            .then(|| (r.head_rows - r.base_rows).abs() as f64 / r.base_rows as f64 * 100.0),
+        sample_added: r.diff.added_sample,
+        sample_removed: r.diff.removed_sample,
+    });
+    Ok(Json(CanaryResponseDto {
+        ok,
+        table: fqn,
+        baseline: c.baseline,
+        pins_used: c
+            .pins_used
+            .iter()
+            .map(|(a, id)| (a.clone(), id.to_string()))
+            .collect(),
+        control_pins_used: c
+            .control_pins_used
+            .iter()
+            .map(|(a, id)| (a.clone(), id.to_string()))
+            .collect(),
+        control_error: c.control_error.map(|e| redact_secrets(&e)),
+        build_error: c.build_error.map(|e| redact_secrets(&e)),
+        gate_results: c
+            .gate_results
+            .into_iter()
+            .map(|g| CanaryGateDto {
+                target: g.target,
+                passed: g.failures.is_empty(),
+                failures: g.failures,
+            })
+            .collect(),
+        schema_diff: c
+            .schema_diff
+            .as_ref()
+            .map(schema_diff_items)
+            .unwrap_or_default(),
+        row_diff,
+        row_diff_error: c.row_diff_error.map(|e| redact_secrets(&e)),
+        columns_used: c.columns_used,
+        columns_used_error: c.columns_used_error,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
     }))
 }
 
@@ -2333,6 +2550,48 @@ struct SchemaDiffItemDto {
     breaking: bool,
 }
 
+/// The changed columns of one table, in the shape of a PR's `schema_diff`.
+fn schema_diff_items(sd: &SchemaDiff) -> Vec<SchemaDiffItemDto> {
+    let mut items = Vec::new();
+    for col in &sd.added_columns {
+        items.push(SchemaDiffItemDto {
+            column: col.name.clone(),
+            change: "added",
+            before_type: None,
+            after_type: Some(col.data_type.clone()),
+            breaking: col.required,
+        });
+    }
+    for col in &sd.removed_columns {
+        items.push(SchemaDiffItemDto {
+            column: col.name.clone(),
+            change: "removed",
+            before_type: Some(col.data_type.clone()),
+            after_type: None,
+            breaking: true,
+        });
+    }
+    for tc in &sd.type_changes {
+        items.push(SchemaDiffItemDto {
+            column: tc.column.clone(),
+            change: "type_changed",
+            before_type: Some(tc.from_type.clone()),
+            after_type: Some(tc.to_type.clone()),
+            breaking: tc.breaking,
+        });
+    }
+    for nc in &sd.nullability_tightened {
+        items.push(SchemaDiffItemDto {
+            column: nc.clone(),
+            change: "nullability_changed",
+            before_type: Some("nullable".into()),
+            after_type: Some("required".into()),
+            breaking: true,
+        });
+    }
+    items
+}
+
 #[derive(Serialize)]
 struct RowDiffDto {
     base_rows: i64,
@@ -2481,45 +2740,11 @@ fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) ->
                         .join("\n"),
                 )
             };
-            let mut schema_diff = Vec::new();
-            for (_t, sd) in &ds.schema_diffs {
-                for col in &sd.added_columns {
-                    schema_diff.push(SchemaDiffItemDto {
-                        column: col.name.clone(),
-                        change: "added",
-                        before_type: None,
-                        after_type: Some(col.data_type.clone()),
-                        breaking: col.required,
-                    });
-                }
-                for col in &sd.removed_columns {
-                    schema_diff.push(SchemaDiffItemDto {
-                        column: col.name.clone(),
-                        change: "removed",
-                        before_type: Some(col.data_type.clone()),
-                        after_type: None,
-                        breaking: true,
-                    });
-                }
-                for tc in &sd.type_changes {
-                    schema_diff.push(SchemaDiffItemDto {
-                        column: tc.column.clone(),
-                        change: "type_changed",
-                        before_type: Some(tc.from_type.clone()),
-                        after_type: Some(tc.to_type.clone()),
-                        breaking: tc.breaking,
-                    });
-                }
-                for nc in &sd.nullability_tightened {
-                    schema_diff.push(SchemaDiffItemDto {
-                        column: nc.clone(),
-                        change: "nullability_changed",
-                        before_type: Some("nullable".into()),
-                        after_type: Some("required".into()),
-                        breaking: true,
-                    });
-                }
-            }
+            let schema_diff = ds
+                .schema_diffs
+                .values()
+                .flat_map(schema_diff_items)
+                .collect();
             let base_rows_total: i64 = ds.base_rows.values().sum();
             let head_rows_total: i64 = ds.head_rows.values().sum();
             let except_all_count: i64 = ds.row_diffs.values().map(|r| r.symmetric_diff_count).sum();
@@ -2957,6 +3182,7 @@ async fn create_pr(
             is_ab_trial: false,
             check_reproduces: req.check_reproduces.unwrap_or(false),
             lineage_override: None,
+            pins_override: None,
         },
     )
     .await?;
@@ -3091,6 +3317,20 @@ async fn merge_pr_handler(
         workflows: &state.workflows,
         polyglot: state.polyglot.clone(),
     };
+    // A PR built on input snapshots that are not on main yet must be rebuilt first.
+    input_pins::check_pinned_inputs(&state.db, &rest, &pr_rec)
+        .await
+        .map_err(ApiError::from)
+        .inspect_err(|e| {
+            crate::auth::audit_refusal(
+                &state,
+                &user,
+                "pr.merge",
+                "pull_request",
+                Some(id.clone()),
+                e,
+            )
+        })?;
     let merged = merge_pr(&cicd_ctx, &id)
         .await
         .map_err(ApiError::from)
@@ -3104,6 +3344,15 @@ async fn merge_pr_handler(
                 e,
             )
         })?;
+    // The merge is done; a failure here must not undo it.
+    let resolved_notices = input_pins::resolve_fixed_notices(&state.db, &state.alerts, &merged.id)
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "PR {} merged but its notices were not resolved: {e}",
+                merged.id
+            );
+            Vec::new()
+        });
     record_audit(
         &state,
         &user,
@@ -3113,7 +3362,11 @@ async fn merge_pr_handler(
         Some(merged.catalog_id.clone()),
         "SUCCESS",
         200,
-        serde_json::json!({ "pr_number": merged.number, "branch": merged.branch_name }),
+        serde_json::json!({
+            "pr_number": merged.number,
+            "branch": merged.branch_name,
+            "resolved_notices": resolved_notices,
+        }),
     );
     Ok(Json(map_pr_to_dto(merged, None)))
 }
@@ -3805,6 +4058,7 @@ async fn open_pr_from_git(
             is_ab_trial: false,
             check_reproduces: req.check_reproduces.unwrap_or(false),
             lineage_override: None,
+            pins_override: None,
         },
     )
     .await?;
@@ -4619,6 +4873,114 @@ async fn trust_key_handler(
         serde_json::json!({ "status": key.status.as_str() }),
     );
     Ok(Json(key))
+}
+
+/// Longest text kept from a notice string field.
+const NOTICE_TEXT_MAX: usize = 1000;
+
+fn clip_text(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if out.len() < s.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// A copy of caller-supplied JSON that is bounded in size (long strings, long arrays, many keys
+/// and deep nesting are cut). It is stored and shown, never interpreted.
+fn clip_json(v: &serde_json::Value, depth: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Value::String(clip_text(s, NOTICE_TEXT_MAX)),
+        Value::Array(items) if depth > 0 => Value::Array(
+            items
+                .iter()
+                .take(100)
+                .map(|i| clip_json(i, depth - 1))
+                .collect(),
+        ),
+        Value::Object(map) if depth > 0 => Value::Object(
+            map.iter()
+                .take(100)
+                .map(|(k, i)| (clip_text(k, 200), clip_json(i, depth - 1)))
+                .collect(),
+        ),
+        Value::Array(_) | Value::Object(_) => Value::Null,
+        other => other.clone(),
+    }
+}
+
+#[derive(Deserialize)]
+struct NoticeUpstream {
+    instance: String,
+    table: String,
+    #[serde(default)]
+    pr: serde_json::Value,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NoticeInput {
+    catalog_id: String,
+    target_fqn: String,
+    upstream: NoticeUpstream,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    changes: Vec<serde_json::Value>,
+    #[serde(default)]
+    canary: Option<serde_json::Value>,
+    #[serde(default)]
+    columns_used: Option<serde_json::Value>,
+    #[serde(default)]
+    deadline: Option<String>,
+}
+
+/// Records a warning that an upstream team plans a change to a table `target_fqn` reads. The
+/// body is untrusted text from another instance: it is clipped and stored in the alert, and
+/// nothing in it is acted on.
+async fn create_notice_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(req): Json<NoticeInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require(Role::Viewer, "notice.create")?;
+    validate_identifier(&req.target_fqn, true)?;
+    let cat = state.catalog_record(&req.catalog_id)?;
+    let text = |s: &str, max: usize| clip_text(s, max);
+    // Only a web link is kept, so a stored value can never be a `javascript:` or `data:` URL.
+    let url = req
+        .upstream
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .map(|u| text(u, 2000));
+    let details = serde_json::json!({
+        "upstream": {
+            "instance": text(&req.upstream.instance, 200),
+            "table": text(&req.upstream.table, 300),
+            "pr": clip_json(&req.upstream.pr, 1),
+            "url": url,
+        },
+        "summary": text(&req.summary, NOTICE_TEXT_MAX),
+        "changes": req.changes.iter().take(100).map(|c| clip_json(c, 4)).collect::<Vec<_>>(),
+        "canary": req.canary.as_ref().map(|c| clip_json(c, 5)),
+        "columns_used": req.columns_used.as_ref().map(|c| clip_json(c, 4)),
+        "deadline": req.deadline.as_deref().map(|d| text(d, 100)),
+        "reported_by": user.subject(),
+    });
+    let alert = state.alerts.emit(NewAlert {
+        severity: AlertSeverity::Warning,
+        category: AlertCategory::UpstreamChange,
+        catalog_id: Some(cat.id),
+        asset_fqn: Some(req.target_fqn.clone()),
+        title: format!("Upstream change announced for {}", req.target_fqn),
+        message: text(&req.summary, NOTICE_TEXT_MAX),
+        details_json: details,
+    })?;
+    Ok(Json(serde_json::json!({ "notice_id": alert.id })))
 }
 
 #[derive(Serialize)]
@@ -5909,4 +6271,77 @@ async fn seed_multibranch_handler(
         }),
     );
     Ok(Json(res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pins_accept_string_or_integer_snapshot_ids() {
+        let c: CanaryInput =
+            serde_json::from_str(r#"{"pins": {"a": "9007199254740993", "b": 42}}"#).unwrap();
+        assert_eq!(c.pins["a"], 9_007_199_254_740_993);
+        assert_eq!(c.pins["b"], 42);
+        let none: CanaryInput = serde_json::from_str("{}").unwrap();
+        assert!(none.pins.is_empty());
+        assert!(none.base_pins.is_empty());
+        let b: CanaryInput =
+            serde_json::from_str(r#"{"base_pins": {"a": "7"}, "pins": {"a": 8}}"#).unwrap();
+        assert_eq!((b.base_pins["a"], b.pins["a"]), (7, 8));
+        assert!(serde_json::from_str::<CanaryInput>(r#"{"pins": {"a": "x"}}"#).is_err());
+        assert!(serde_json::from_str::<CanaryInput>(r#"{"pins": {"a": 1.5}}"#).is_err());
+        assert!(serde_json::from_str::<CanaryInput>(r#"{"pins": {"a": null}}"#).is_err());
+    }
+
+    #[test]
+    fn checkin_input_pins_and_fixed_notices_default_to_empty() {
+        let base = r#""version":"1","kind":"sql","entrypoint":"q.sql""#;
+        let c: CheckinInput = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+        assert!(c.input_pins.is_empty() && c.fixes_notices.is_empty());
+        let c: CheckinInput = serde_json::from_str(&format!(
+            r#"{{{base},"input_pins":{{"payments":"123"}},"fixes_notices":["n1"]}}"#
+        ))
+        .unwrap();
+        assert_eq!(c.input_pins["payments"], 123);
+        assert_eq!(c.fixes_notices, ["n1"]);
+    }
+
+    #[test]
+    fn clip_json_bounds_strings_arrays_and_depth() {
+        let v = serde_json::json!({"s": "y".repeat(5000), "a": vec![1; 500], "d": {"d": {"d": {"d": 1}}}});
+        let c = clip_json(&v, 2);
+        assert!(c["s"].as_str().unwrap().chars().count() <= NOTICE_TEXT_MAX + 1);
+        assert_eq!(c["a"].as_array().unwrap().len(), 100);
+        assert!(c["d"]["d"].is_null(), "nesting past the limit is cut");
+    }
+
+    #[test]
+    fn fixes_notices_must_name_upstream_change_notices() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        let mk = |category| {
+            state
+                .alerts
+                .emit(NewAlert {
+                    severity: AlertSeverity::Warning,
+                    category,
+                    catalog_id: None,
+                    asset_fqn: None,
+                    title: "t".into(),
+                    message: String::new(),
+                    details_json: serde_json::json!({}),
+                })
+                .unwrap()
+                .id
+        };
+        let notice = mk(AlertCategory::UpstreamChange);
+        let other = mk(AlertCategory::Freshness);
+        check_fixed_notices(&state, &[], true).unwrap();
+        check_fixed_notices(&state, std::slice::from_ref(&notice), true).unwrap();
+        assert!(check_fixed_notices(&state, &[other], true).is_err());
+        assert!(check_fixed_notices(&state, &["missing".into()], true).is_err());
+        // Without a PR there is nothing to merge, so nothing to resolve.
+        assert!(check_fixed_notices(&state, &[notice], false).is_err());
+    }
 }

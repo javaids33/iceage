@@ -29,9 +29,13 @@
 //! A text check cannot stop an engine function that has side effects (for example Spark's
 //! `reflect()` or a user-defined function); that depends on the engine's configuration.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{visit_statements, Statement};
+use sqlparser::ast::{
+    visit_relations, visit_statements, Expr, ObjectName, Query, Select, SelectItem, SetExpr,
+    Statement, TableFactor, Visit, Visitor,
+};
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -244,6 +248,25 @@ fn parse_check(sql: &str) -> std::result::Result<(), String> {
 /// Layer 3 on the current thread: at most [`MAX_SQL_TOKENS`] tokens, then one statement, a
 /// query, with no other statement nested in it.
 fn parse_check_here(sql: &str) -> std::result::Result<(), String> {
+    let statements = parse_statements_here(sql)?;
+    let mut offending = None;
+    let _ = visit_statements(&statements, |s| {
+        if matches!(s, Statement::Query(_)) {
+            ControlFlow::Continue(())
+        } else {
+            offending = Some(statement_kind(s));
+            ControlFlow::Break(())
+        }
+    });
+    match offending {
+        Some(kind) => Err(format!("it contains a {kind} statement")),
+        None => Ok(()),
+    }
+}
+
+/// Parses `sql` as exactly one statement with Spark's lexical rules, within the token and nesting
+/// caps. Must run on a thread with a [`PARSE_STACK_BYTES`] stack.
+fn parse_statements_here(sql: &str) -> std::result::Result<Vec<Statement>, String> {
     let refuse = Err;
     let dialect = SparkSqlDialect;
     let tokens = match Tokenizer::new(&dialect, sql).tokenize_with_location() {
@@ -273,19 +296,7 @@ fn parse_check_here(sql: &str) -> std::result::Result<(), String> {
             statements.len()
         ));
     }
-    let mut offending = None;
-    let _ = visit_statements(&statements, |s| {
-        if matches!(s, Statement::Query(_)) {
-            ControlFlow::Continue(())
-        } else {
-            offending = Some(statement_kind(s));
-            ControlFlow::Break(())
-        }
-    });
-    match offending {
-        Some(kind) => refuse(format!("it contains a {kind} statement")),
-        None => Ok(()),
-    }
+    Ok(statements)
 }
 
 /// The first write keyword in `sql`, matched as a whole word in any case.
@@ -301,6 +312,271 @@ fn statement_kind(s: &Statement) -> String {
         .next()
         .unwrap_or("non-query")
         .to_ascii_uppercase()
+}
+
+/// Columns of each input that a SQL bundle template reads, by input alias.
+///
+/// `template` is the bundle's SQL with `{{alias}}` placeholders for its inputs; `aliases` are the
+/// manifest's input aliases. Every alias is a key in the result (an input the query never reads
+/// has an empty set). Column names are lower-cased. A `SELECT *` or `alias.*` adds `"*"`. Columns
+/// that cannot be attributed to one input (an unqualified column when the query reads several
+/// inputs, a qualifier that is not a table in the query) go under the key `"?"`.
+///
+/// This is a best-effort reading of the query text, not a planner: a CTE or subquery is traced to
+/// the one input it reads, and an output alias such as `SUM(x) AS total` is not counted as a
+/// column. It does not run the query. Errors if the template does not parse as one query.
+pub fn columns_used_by_input(
+    template: &str,
+    aliases: &[String],
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let sql = substitute_placeholders(template);
+    let aliases = aliases.to_vec();
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("iceage-sql-columns".into())
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, || columns_used_here(&sql, &aliases))
+            .map_err(|e| format!("the query could not be analysed ({e})"))?;
+        worker
+            .join()
+            .unwrap_or_else(|_| Err("the query could not be analysed".into()))
+    })
+    .map_err(|why| IceAgeError::InvalidInput(format!("cannot read the columns used: {why}")))
+}
+
+/// Table-name prefix standing in for a `{{alias}}` placeholder while the query is parsed.
+const INPUT_PREFIX: &str = "__iceage_in_";
+/// Key for columns that cannot be attributed to one input.
+pub const UNRESOLVED_COLUMNS_KEY: &str = "?";
+
+fn placeholder_name(alias: &str) -> String {
+    let clean: String = alias
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{INPUT_PREFIX}{clean}").to_ascii_lowercase()
+}
+
+/// Replaces each `{{ alias }}` with a plain table name.
+fn substitute_placeholders(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let Some(len) = rest[start + 2..].find("}}") else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&placeholder_name(&rest[start + 2..start + 2 + len]));
+        rest = &rest[start + 2 + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn columns_used_here(
+    sql: &str,
+    aliases: &[String],
+) -> std::result::Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let statements = parse_statements_here(sql)?;
+    let Some(Statement::Query(query)) = statements.first() else {
+        return Err("it is not a query".into());
+    };
+    let mut collector = ColumnCollector {
+        by_placeholder: aliases
+            .iter()
+            .map(|a| (placeholder_name(a), a.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    let _ = query.visit(&mut collector);
+    Ok(collector.finish(aliases))
+}
+
+/// One walk over the query that records what the columns are resolved against afterwards.
+#[derive(Default)]
+struct ColumnCollector {
+    /// Placeholder table name -> input alias.
+    by_placeholder: BTreeMap<String, String>,
+    /// CTE name -> inputs it reads.
+    ctes: BTreeMap<String, BTreeSet<String>>,
+    /// Qualifier (table alias, table name, CTE or subquery alias) -> inputs behind it.
+    sources: BTreeMap<String, BTreeSet<String>>,
+    /// Qualifiers that name an input table directly (not through a CTE or subquery).
+    direct: BTreeSet<String>,
+    /// Names given by `expr AS name` that are not a plain re-export of a column.
+    output_aliases: BTreeSet<String>,
+    /// `(qualifier, column)` of every column reference.
+    refs: Vec<(Option<String>, String)>,
+    /// `*` and `qualifier.*` with the inputs read by the select they are in.
+    wildcards: Vec<(Option<String>, BTreeSet<String>)>,
+}
+
+impl ColumnCollector {
+    fn relation_inputs(&self, name: &ObjectName) -> BTreeSet<String> {
+        let Some(last) = name.0.last() else {
+            return BTreeSet::new();
+        };
+        let key = last.value.to_ascii_lowercase();
+        if let Some(alias) = self.by_placeholder.get(&key) {
+            return BTreeSet::from([alias.clone()]);
+        }
+        self.ctes.get(&key).cloned().unwrap_or_default()
+    }
+
+    fn inputs_within<T: Visit>(&self, node: &T) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let _ = visit_relations(node, |name| {
+            found.extend(self.relation_inputs(name));
+            ControlFlow::<()>::Continue(())
+        });
+        found
+    }
+
+    fn is_input_table(&self, name: &ObjectName) -> bool {
+        name.0.last().is_some_and(|i| {
+            self.by_placeholder
+                .contains_key(&i.value.to_ascii_lowercase())
+        })
+    }
+
+    fn collect_selects<'q>(body: &'q SetExpr, out: &mut Vec<&'q Select>) {
+        match body {
+            SetExpr::Select(s) => out.push(s),
+            SetExpr::SetOperation { left, right, .. } => {
+                Self::collect_selects(left, out);
+                Self::collect_selects(right, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self, aliases: &[String]) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = aliases
+            .iter()
+            .map(|a| (a.clone(), BTreeSet::new()))
+            .collect();
+        let mut add = |input: Option<&String>, col: &str| {
+            let key = input.map_or(UNRESOLVED_COLUMNS_KEY, String::as_str);
+            out.entry(key.to_string()).or_default().insert(col.into());
+        };
+        let referenced: BTreeSet<&String> = self.sources.values().flatten().collect();
+        let only_input = (referenced.len() == 1).then(|| *referenced.iter().next().unwrap());
+        for (qualifier, col) in &self.refs {
+            match qualifier {
+                Some(q) => match self.sources.get(q) {
+                    // A name the query defines itself (`SUM(x) AS total`) is not an input column.
+                    Some(_) if !self.direct.contains(q) && self.output_aliases.contains(col) => {}
+                    Some(ins) if ins.len() == 1 => add(ins.iter().next(), col),
+                    Some(ins) if ins.is_empty() => {}
+                    _ => add(None, col),
+                },
+                None if self.output_aliases.contains(col) => {}
+                None => add(only_input, col),
+            }
+        }
+        for (qualifier, from) in &self.wildcards {
+            let inputs = match qualifier {
+                Some(q) => self.sources.get(q).unwrap_or(from),
+                None => from,
+            };
+            if inputs.is_empty() {
+                add(None, "*");
+            }
+            for input in inputs {
+                add(Some(input), "*");
+            }
+        }
+        out.retain(|k, cols| k.as_str() != UNRESOLVED_COLUMNS_KEY || !cols.is_empty());
+        out
+    }
+}
+
+impl Visitor for ColumnCollector {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                let inputs = self.inputs_within(&*cte.query);
+                self.ctes
+                    .insert(cte.alias.name.value.to_ascii_lowercase(), inputs);
+            }
+        }
+        let mut selects = Vec::new();
+        Self::collect_selects(&query.body, &mut selects);
+        for select in selects {
+            let from = self.inputs_within(&select.from);
+            for item in &select.projection {
+                match item {
+                    SelectItem::Wildcard(_) => self.wildcards.push((None, from.clone())),
+                    SelectItem::QualifiedWildcard(name, _) => {
+                        let q = name.0.last().map(|i| i.value.to_ascii_lowercase());
+                        self.wildcards.push((q, from.clone()));
+                    }
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        let name = alias.value.to_ascii_lowercase();
+                        let reexport = match expr {
+                            Expr::Identifier(i) => i.value.eq_ignore_ascii_case(&name),
+                            Expr::CompoundIdentifier(p) => p
+                                .last()
+                                .is_some_and(|i| i.value.eq_ignore_ascii_case(&name)),
+                            _ => false,
+                        };
+                        if !reexport {
+                            self.output_aliases.insert(name);
+                        }
+                    }
+                    SelectItem::UnnamedExpr(_) => {}
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table { name, alias, .. } => {
+                let qualifier = alias
+                    .as_ref()
+                    .map(|a| a.name.value.clone())
+                    .or_else(|| name.0.last().map(|i| i.value.clone()))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let inputs = self.relation_inputs(name);
+                if self.is_input_table(name) {
+                    self.direct.insert(qualifier.clone());
+                }
+                self.sources.entry(qualifier).or_default().extend(inputs);
+            }
+            TableFactor::Derived {
+                subquery,
+                alias: Some(alias),
+                ..
+            } => {
+                let inputs = self.inputs_within(&**subquery);
+                self.sources
+                    .entry(alias.name.value.to_ascii_lowercase())
+                    .or_default()
+                    .extend(inputs);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Identifier(id) => self.refs.push((None, id.value.to_ascii_lowercase())),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let col = parts[parts.len() - 1].value.to_ascii_lowercase();
+                let qualifier = parts[parts.len() - 2].value.to_ascii_lowercase();
+                self.refs.push((Some(qualifier), col));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 #[cfg(test)]
@@ -613,5 +889,87 @@ mod tests {
         let deep = nested(PARSER_RECURSION_LIMIT + 10);
         let why = on_small_stack(move || parse_check_here(&deep)).unwrap_err();
         assert!(why.contains("ecursion"), "{why}");
+    }
+
+    fn used(sql: &str, aliases: &[&str]) -> BTreeMap<String, Vec<String>> {
+        let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
+        columns_used_by_input(sql, &aliases)
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect()
+    }
+
+    fn cols(list: &[&str]) -> Vec<String> {
+        list.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn columns_used_join_with_table_aliases() {
+        let got = used(
+            "SELECT p.id, p.amount, c.region FROM {{payments}} p \
+             JOIN {{ customers }} AS c ON p.customer_id = c.id WHERE p.status = 'ok'",
+            &["payments", "customers"],
+        );
+        assert_eq!(
+            got["payments"],
+            cols(&["amount", "customer_id", "id", "status"])
+        );
+        assert_eq!(got["customers"], cols(&["id", "region"]));
+        assert!(!got.contains_key("?"));
+    }
+
+    #[test]
+    fn columns_used_cte_with_window_function_and_one_input() {
+        let got = used(
+            "WITH ranked AS (\
+               SELECT user_id, amount, \
+                 ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at DESC) AS rn \
+               FROM {{payments}}) \
+             SELECT user_id, amount FROM ranked WHERE rn = 1 ORDER BY amount",
+            &["payments"],
+        );
+        // `rn` is defined by the query, so it is not a column of `payments`.
+        assert_eq!(got["payments"], cols(&["amount", "created_at", "user_id"]));
+    }
+
+    #[test]
+    fn columns_used_select_star_and_qualified_star() {
+        let got = used("SELECT * FROM {{payments}}", &["payments"]);
+        assert_eq!(got["payments"], cols(&["*"]));
+        let got = used(
+            "SELECT p.*, c.region FROM {{payments}} p JOIN {{customers}} c ON p.cid = c.id",
+            &["payments", "customers"],
+        );
+        assert_eq!(got["payments"], cols(&["*", "cid"]));
+        assert_eq!(got["customers"], cols(&["id", "region"]));
+    }
+
+    #[test]
+    fn columns_used_unqualified_with_several_inputs_is_unresolved() {
+        let got = used(
+            "SELECT a.x, y FROM {{one}} a JOIN {{two}} b ON a.k = b.k",
+            &["one", "two"],
+        );
+        assert_eq!(got["one"], cols(&["k", "x"]));
+        assert_eq!(got["two"], cols(&["k"]));
+        assert_eq!(got["?"], cols(&["y"]));
+    }
+
+    #[test]
+    fn columns_used_subquery_and_unread_input() {
+        let got = used(
+            "SELECT s.total FROM (SELECT SUM(amount) AS total FROM {{payments}}) s",
+            &["payments", "unused"],
+        );
+        assert_eq!(got["payments"], cols(&["amount"]));
+        assert!(got["unused"].is_empty());
+    }
+
+    #[test]
+    fn columns_used_rejects_text_that_is_not_one_query() {
+        let aliases = vec!["payments".to_string()];
+        assert!(columns_used_by_input("SELECT * FROM {{payments}}; SELECT 1", &aliases).is_err());
+        assert!(columns_used_by_input("not sql at all (", &aliases).is_err());
     }
 }

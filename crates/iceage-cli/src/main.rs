@@ -2082,7 +2082,12 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
             });
         }
         PrCommands::Merge { id } => {
+            if let Some(open) = state.db.get_pull_request(id)? {
+                iceage_cicd::input_pins::check_pinned_inputs(&state.db, cicd_ctx.rest, &open)
+                    .await?;
+            }
             let pr = merge_pr(&cicd_ctx, id).await?;
+            iceage_cicd::input_pins::resolve_fixed_notices(&state.db, cicd_ctx.alerts, &pr.id)?;
             let val = serde_json::to_value(&pr)?;
             print_out(cli.json, &val, || {
                 println!("Merged PR #{} onto main", pr.number);
@@ -2187,6 +2192,7 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                     is_ab_trial: false,
                     check_reproduces: args.check_reproduces,
                     lineage_override: None,
+                    pins_override: None,
                 },
             )
             .await?;
