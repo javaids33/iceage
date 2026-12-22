@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **A pull request with failing or running workflows can no longer be merged.** `merge_pr` now
+  refuses when the latest run of any `pull_request` workflow failed or has not finished, and names
+  the workflows. Before, it only checked that the PR was open and re-evaluated guardrails, so a PR
+  shown as `CHECKS_FAILING` could still merge. PRs with no `pull_request` workflows merge as before.
+  There is no override for this.
 - **Pull request writes no longer overwrite newer state.** Approving, closing, refreshing (the
   `OUT_OF_DATE` check on `GET /api/prs`) and updating a PR branch now write only if the PR is still
   as they read it. A read could turn a just-merged PR back into `OUT_OF_DATE`, after which it could

@@ -1260,6 +1260,58 @@ pub async fn close_pr(
     Ok(pr)
 }
 
+/// Refuse a merge unless every `pull_request` workflow passed on the PR's current build.
+/// The latest run of each workflow counts (a rebuild starts new runs). No workflows, no check.
+fn check_pr_workflows(
+    ctx: &CicdContext<'_>,
+    pr: &PullRequestRecord,
+    summary: &PrDiffSummary,
+) -> Result<()> {
+    let mut latest: BTreeMap<String, iceage_storage::db::WorkflowRunRecord> = BTreeMap::new();
+    // Runs come newest first; keep the first one seen per workflow.
+    for r in ctx.db.list_workflow_runs(Some(&pr.id))? {
+        if r.trigger_type == "pull_request" {
+            latest.entry(r.workflow_id.clone()).or_insert(r);
+        }
+    }
+    let name_of = |r: &iceage_storage::db::WorkflowRunRecord| {
+        r.summary_json
+            .get("workflow_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&r.workflow_id)
+            .to_string()
+    };
+    let running: Vec<String> = latest
+        .values()
+        .filter(|r| r.status != "PASSED" && r.status != "FAILED")
+        .map(name_of)
+        .collect();
+    if !running.is_empty() {
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} cannot be merged: workflows still running: {}. Wait for them to finish.",
+            pr.number,
+            running.join(", ")
+        )));
+    }
+    let failed: Vec<String> = latest
+        .values()
+        .filter(|r| r.status == "FAILED")
+        .map(name_of)
+        .collect();
+    if !failed.is_empty() || !summary.workflows_passed {
+        let names = if failed.is_empty() {
+            "see the PR's workflow runs".to_string()
+        } else {
+            failed.join(", ")
+        };
+        return Err(IceAgeError::Conflict(format!(
+            "PR #{} cannot be merged: pull_request workflows failed: {names}. Fix the problem and update the branch.",
+            pr.number
+        )));
+    }
+    Ok(())
+}
+
 pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequestRecord> {
     let pr = load_pr(&ctx.db, id_or_num)?;
     if !is_open_status(&pr.status) {
@@ -1295,6 +1347,10 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
         serde_json::from_value(pr.head_snapshots_json.clone())?;
     let approvals = approver_names(&pr.approvals_json);
     let diff_summary: PrDiffSummary = serde_json::from_value(pr.diff_summary_json.clone())?;
+
+    // 0. `pull_request` workflows must have passed for the current build. This is the same
+    //    result that makes a PR CHECKS_FAILING, so the status and the merge cannot disagree.
+    check_pr_workflows(ctx, &pr, &diff_summary)?;
 
     // 1. main must not have moved since the branch was built.
     let stale = stale_targets(ctx.rest, &pr).await?;
@@ -4056,7 +4112,6 @@ mod tests {
     /// that the status is "open" and re-evaluates guardrails (which do not include workflow
     /// results). The failing CI run does not block the merge.
     #[tokio::test]
-    #[ignore = "bug: merge_pr ignores failed pull_request workflows (workflows_passed)"]
     async fn bug_merge_ignores_failed_pr_workflow() {
         let Some(fx) = ReviewFx::new().await else {
             return;
@@ -4083,6 +4138,67 @@ mod tests {
             "a PR whose CI workflow failed was merged: status {:?}",
             res.map(|p| p.status)
         );
+    }
+
+    /// A `pull_request` workflow run that has not finished blocks the merge, with its own message.
+    #[tokio::test]
+    async fn fixes_merge_blocks_on_running_workflow() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        let wf = fx
+            .workflows
+            .upsert_workflow_yaml(
+                "name: slow-ci\non:\n  pull_request: {}\njobs:\n  ci:\n    steps: []\n",
+                None,
+                true,
+            )
+            .unwrap();
+        fx.db
+            .upsert_workflow_run(&iceage_storage::db::WorkflowRunRecord {
+                id: "run-slow".into(),
+                workflow_id: wf.id.clone(),
+                trigger_type: "pull_request".into(),
+                trigger_ref: Some(opened.pr.branch_name.clone()),
+                pr_id: Some(opened.pr.id.clone()),
+                status: "RUNNING".into(),
+                started_at: Utc::now().to_rfc3339(),
+                finished_at: None,
+                summary_json: serde_json::json!({ "workflow_name": "slow-ci" }),
+            })
+            .unwrap();
+        let err = merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("still running") && msg.contains("slow-ci"),
+            "{msg}"
+        );
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert!(is_open_status(&stored.status));
+    }
+
+    /// With no `pull_request` workflows configured, merging works as before.
+    #[tokio::test]
+    async fn fixes_merge_without_workflows_still_works() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        // The state DB seeds a default workflow; turn every workflow off.
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let opened = fx.open().await;
+        assert!(fx
+            .db
+            .list_workflow_runs(Some(&opened.pr.id))
+            .unwrap()
+            .is_empty());
+        let merged = merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap();
+        assert_eq!(merged.status, PR_MERGED);
     }
 
     /// The branch-age guardrail says "rebase/recheck required", and `update_pr_branch` rebuilds

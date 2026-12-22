@@ -88,6 +88,10 @@ flowchart LR
 - **Out of date.** A PR records the `main` snapshot it was built on. If `main` moves, the PR shows
   *Out of date* and merge is refused with the two snapshot ids. *Update branch* (API, CLI, UI, and
   every *Recheck*) rebuilds the branch on the new `main` and keeps approvals.
+- **Workflows block the merge.** A PR merges only when the latest run of each `pull_request`
+  workflow passed. A failed run refuses the merge (the same result that shows the PR as
+  *Checks failing*); a run that has not finished refuses it with "workflows still running". A PR
+  with no `pull_request` workflows is not affected. There is no override.
 - **Weakened checks.** Removing or loosening a quality gate, an `after` rule or a schema contract
   is a guardrail violation until someone other than the author approves.
 - **Scheduled runs that change nothing commit nothing.** If a scheduled build reproduces `main`
