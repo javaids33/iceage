@@ -12,6 +12,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use iceage_core::bundle::Bundle;
@@ -23,6 +24,8 @@ use crate::wasm_sandbox::normalize_large_strings;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Stderr kept for logs; anything beyond this is read and discarded.
+const MAX_STDERR_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -317,7 +320,7 @@ async fn run_in_container(
 
     let res = run_child_with_timeout(cmd, config.timeout_secs, runtime).await;
     if let Err(IceAgeError::TransformFailed(msg)) = &res {
-        if msg.contains("timed out") {
+        if msg.contains("timed out") || msg.contains("output limit") {
             let _ = Command::new(&config.docker_command)
                 .args(["rm", "-f", &container_name])
                 .stdout(Stdio::null())
@@ -384,36 +387,101 @@ async fn run_dev_fallback(
     run_child_with_timeout(cmd, timeout_secs, runtime).await
 }
 
+/// Reads stdout into memory, failing as soon as more than `MAX_OUTPUT_BYTES` have arrived.
+async fn read_stdout_capped<R: AsyncRead + Unpin>(mut r: R, runtime: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = r
+            .read(&mut chunk)
+            .await
+            .map_err(|e| IceAgeError::Execution(format!("{runtime} stdout read failed: {e}")))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        if buf.len() + n > MAX_OUTPUT_BYTES {
+            return Err(IceAgeError::TransformFailed(format!(
+                "{runtime} stdout exceeds the output limit of {MAX_OUTPUT_BYTES} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Keeps the first `MAX_STDERR_BYTES` of stderr and discards the rest, still draining the pipe
+/// so the child never blocks on it.
+async fn read_stderr_capped<R: AsyncRead + Unpin>(mut r: R, runtime: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = r
+            .read(&mut chunk)
+            .await
+            .map_err(|e| IceAgeError::Execution(format!("{runtime} stderr read failed: {e}")))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        let room = MAX_STDERR_BYTES.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..n.min(room)]);
+    }
+}
+
 async fn run_child_with_timeout(
     mut cmd: Command,
     timeout_secs: u64,
     runtime: &str,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     cmd.kill_on_drop(true);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| IceAgeError::Execution(format!("failed to spawn {runtime} process: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| IceAgeError::Execution(format!("{runtime} stdout was not piped")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| IceAgeError::Execution(format!("{runtime} stderr was not piped")))?;
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .map_err(|_| {
-            IceAgeError::TransformFailed(format!("{runtime} timed out after {timeout_secs}s"))
-        })?
-        .map_err(|e| IceAgeError::Execution(format!("{runtime} wait failed: {e}")))?;
+    // Both pipes drain concurrently; exceeding the stdout cap short-circuits the join.
+    let run = async {
+        let (out, err) = tokio::try_join!(
+            read_stdout_capped(stdout, runtime),
+            read_stderr_capped(stderr, runtime)
+        )?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| IceAgeError::Execution(format!("{runtime} wait failed: {e}")))?;
+        Ok::<_, IceAgeError>((out, err, status))
+    };
+    let res = match tokio::time::timeout(Duration::from_secs(timeout_secs), run).await {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(IceAgeError::TransformFailed(format!(
+                "{runtime} timed out after {timeout_secs}s"
+            )));
+        }
+    };
+    let (stdout, stderr, status) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            // Output cap exceeded (or a read failed): stop the child now.
+            let _ = child.kill().await;
+            return Err(e);
+        }
+    };
 
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        let tail = tail_redacted(&output.stderr, 500);
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        let tail = tail_redacted(&stderr, 500);
         return Err(IceAgeError::TransformFailed(format!(
             "{runtime} exit code {code}: {tail}"
         )));
     }
-    if output.stdout.len() > MAX_OUTPUT_BYTES {
-        return Err(IceAgeError::TransformFailed(format!(
-            "{runtime} stdout exceeds {MAX_OUTPUT_BYTES} byte cap"
-        )));
-    }
-    Ok((output.stdout, output.stderr))
+    Ok((stdout, stderr))
 }
 
 fn tail_redacted(bytes: &[u8], max_chars: usize) -> String {
@@ -1134,7 +1202,6 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
     /// child can stream unbounded stdout (and stderr, which has no cap) into the host process
     /// until the timeout fires.
     #[tokio::test]
-    #[ignore = "bug: MAX_OUTPUT_BYTES is enforced after buffering everything; stdout/stderr unbounded"]
     async fn bug_output_cap_not_enforced_while_child_runs() {
         if find_host_binary(&["python", "python3"]).is_none() {
             return;
@@ -1157,6 +1224,33 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             "cap should stop the run as soon as it is exceeded; got {err:?} after {:?}",
             start.elapsed()
         );
+    }
+
+    /// Stderr beyond the cap is dropped, and a chatty stderr does not fail a successful run.
+    #[tokio::test]
+    async fn fixes_stderr_is_capped_without_failing_the_run() {
+        if find_host_binary(&["python", "python3"]).is_none() {
+            return;
+        }
+        let code =
+            b"import sys\nsys.stderr.write('e' * (3 * 1024 * 1024))\nprint('{\"a\": \"ok\"}')\n";
+        let bundle = exec_bundle("python", "run.py", code, r#"{"a":"string"}"#);
+        let cfg = PolyglotConfig {
+            allow_dev_fallback: true,
+            force_dev_fallback: true,
+            timeout_secs: 30,
+            ..PolyglotConfig::default()
+        };
+        let res = execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(res.batches[0].num_rows(), 1);
+        assert!(res.stderr_tail.len() <= MAX_STDERR_BYTES);
+
+        // The helper keeps only the first MAX_STDERR_BYTES and still drains the whole pipe.
+        let data = vec![b'e'; 3 * 1024 * 1024];
+        let kept = read_stderr_capped(&data[..], "python").await.unwrap();
+        assert_eq!(kept.len(), MAX_STDERR_BYTES);
     }
 
     /// A run whose future is dropped (client disconnect, cancelled task) kills only the
