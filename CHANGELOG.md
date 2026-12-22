@@ -29,6 +29,15 @@
 - The JSONL output protocol no longer wraps out-of-range int32 values or turns bad boolean, date and timestamp values into 0, false or 1970-01-01. Such values now fail the run with an error naming the column, row and value.
 - Exec bundle output is now read as the child runs. A bundle that writes more than 64 MiB to stdout is killed at once and fails with an output-limit error, instead of being buffered in host memory until the timeout. Stderr is capped at 1 MiB and the rest is discarded without failing the run.
 - A container run that is cancelled (client disconnect, aborted task, server shutdown) now removes its container instead of leaving it running. Containers carry `iceage.managed` and `iceage.deadline` labels, and the server removes labelled containers past their deadline at start-up and, at most once a minute, before a container run.
+- **WASM bundles now have a wall-clock limit.** Fuel only counted instructions, so a guest sleeping
+  in WASI `poll_oneoff` could hang the build forever. Runs now stop at the transform timeout
+  (`timeout_secs`, default 30 s) with an error naming the bundle and the limit, and `poll_oneoff`
+  returns `ENOSYS` to guests.
+- **WASM memory and table caps now apply to the whole module.** The 512 MiB and 100,000-element
+  caps were checked per memory and per table, so a multi-memory module could commit several times
+  the cap. Growth is now summed across the store and refused with an error naming the cap, and
+  multi-memory is turned off. WASI plugins in `iceage-ops` now share the same limiter, plus a
+  wall-clock limit (the plugin timeout) and the `poll_oneoff` denial; before, they had only fuel.
 
 ## 0.1.2 - 2026-12-21
 

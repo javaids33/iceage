@@ -21,7 +21,7 @@ use crate::polyglot::{execute_polyglot, PolyglotConfig, SandboxMode};
 use crate::sail::{
     arrow_diff_rows, render_bound_sql, BranchWriteTrace, CatalogBridge, DiffPreview, SailClient,
 };
-use crate::wasm_sandbox::execute_wasm;
+use crate::wasm_sandbox::execute_wasm_with_timeout;
 
 #[derive(Debug, Clone)]
 pub struct BuildBranchOptions {
@@ -132,6 +132,29 @@ pub fn build_blob_properties(
         props.insert("run".to_string(), run.to_string());
     }
     Ok(props)
+}
+
+/// Run a WASM bundle on a blocking thread under a wall-clock limit (`timeout_secs`, the same
+/// setting container and polyglot runs use). The sandbox enforces it itself; the outer
+/// `tokio::time::timeout` is defence in depth so a stuck host call can never hang the build.
+async fn wasm_blocking(
+    wasm: Vec<u8>,
+    inputs: BTreeMap<String, Vec<RecordBatch>>,
+    fuel: Option<u64>,
+    timeout_secs: u64,
+    bundle_name: &str,
+) -> Result<Vec<RecordBatch>> {
+    let limit = timeout_secs.max(1);
+    let task =
+        tokio::task::spawn_blocking(move || execute_wasm_with_timeout(&wasm, &inputs, fuel, limit));
+    match tokio::time::timeout(std::time::Duration::from_secs(limit + 10), task).await {
+        Ok(joined) => joined
+            .map_err(|e| IceAgeError::Execution(format!("WASM task join failed: {e}")))?
+            .map_err(|e| IceAgeError::Execution(format!("bundle {bundle_name:?}: {e}"))),
+        Err(_) => Err(IceAgeError::Execution(format!(
+            "bundle {bundle_name:?}: WASM run exceeded the {limit}s wall-clock limit"
+        ))),
+    }
 }
 
 /// Verify a signed bundle payload, execute single-table or multi-table transforms
@@ -300,11 +323,9 @@ async fn execute_bundle_inner(
                 }
                 let wasm_owned = entry_bytes.to_vec();
                 let fuel = opts.fuel;
-                let res = tokio::task::spawn_blocking(move || {
-                    execute_wasm(&wasm_owned, &input_batches, fuel)
-                })
-                .await
-                .map_err(|e| IceAgeError::Execution(format!("WASM task join failed: {e}")))??;
+                let limit = opts.polyglot.timeout_secs;
+                let res =
+                    wasm_blocking(wasm_owned, input_batches, fuel, limit, &manifest.name).await?;
                 (res, None, None)
             }
             "exec" => {
@@ -621,9 +642,14 @@ pub async fn reproduce_snapshot(
     let fresh = match manifest.kind.as_str() {
         "wasm" => {
             let wasm_owned = entry_bytes.to_vec();
-            tokio::task::spawn_blocking(move || execute_wasm(&wasm_owned, &input_batches, None))
-                .await
-                .map_err(|e| IceAgeError::Execution(format!("WASM task join failed: {e}")))??
+            wasm_blocking(
+                wasm_owned,
+                input_batches,
+                None,
+                polyglot.timeout_secs,
+                &manifest.name,
+            )
+            .await?
         }
         "exec" => {
             execute_polyglot(

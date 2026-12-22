@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use iceage_exec::wasm_sandbox::{deny_poll_oneoff, spawn_epoch_ticker, WasmResourceLimiter};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
-use wasmtime::{Config, Engine, Linker, Module, ResourceLimiter, Store, Trap};
+use wasmtime::{Config, Engine, Linker, Module, Store, Trap};
 use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::preview1::{add_to_linker_sync, WasiP1Ctx};
 use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
@@ -556,8 +557,10 @@ impl PluginRegistry {
         let input_line = format!("{rpc_line}\n");
         let plugin_id = info.id.clone();
 
-        let handle =
-            std::thread::spawn(move || run_wasi_plugin(&plugin_id, &wasm_bytes, &input_line));
+        let timeout = Duration::from_secs(self.timeout_secs);
+        let handle = std::thread::spawn(move || {
+            run_wasi_plugin(&plugin_id, &wasm_bytes, &input_line, timeout)
+        });
         let res = tokio::time::timeout(
             Duration::from_secs(self.timeout_secs),
             tokio::task::spawn_blocking(move || {
@@ -813,36 +816,21 @@ fn tail_redacted(text: &str, max_chars: usize) -> String {
     }
 }
 
-struct WasiPluginLimiter;
-
-impl ResourceLimiter for WasiPluginLimiter {
-    fn memory_growing(
-        &mut self,
-        _current: usize,
-        desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        Ok(desired <= WASI_MEMORY_LIMIT)
-    }
-
-    fn table_growing(
-        &mut self,
-        _current: usize,
-        desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        Ok(desired <= WASI_TABLE_LIMIT)
-    }
-}
-
 struct WasiPluginState {
     wasi: WasiP1Ctx,
-    limiter: WasiPluginLimiter,
+    limiter: WasmResourceLimiter,
 }
 
-fn run_wasi_plugin(plugin_id: &str, wasm_bytes: &[u8], stdin_line: &str) -> Result<String> {
+fn run_wasi_plugin(
+    plugin_id: &str,
+    wasm_bytes: &[u8],
+    stdin_line: &str,
+    timeout: Duration,
+) -> Result<String> {
     let mut config = Config::new();
     config.consume_fuel(true);
+    config.epoch_interruption(true);
+    config.wasm_multi_memory(false);
     let engine = Engine::new(&config)
         .map_err(|e| IceAgeError::Plugin(format!("WASI plugin engine init failed: {e}")))?;
     let module = Module::new(&engine, wasm_bytes)
@@ -862,17 +850,21 @@ fn run_wasi_plugin(plugin_id: &str, wasm_bytes: &[u8], stdin_line: &str) -> Resu
         &engine,
         WasiPluginState {
             wasi,
-            limiter: WasiPluginLimiter,
+            limiter: WasmResourceLimiter::new(WASI_MEMORY_LIMIT, WASI_TABLE_LIMIT),
         },
     );
     store
         .set_fuel(WASI_FUEL_LIMIT)
         .map_err(|e| IceAgeError::Plugin(format!("WASI set_fuel failed: {e}")))?;
     store.limiter(|s| &mut s.limiter);
+    // Trap once the ticker below advances the epoch past the deadline.
+    store.set_epoch_deadline(1);
 
     let mut linker: Linker<WasiPluginState> = Linker::new(&engine);
     add_to_linker_sync(&mut linker, |s: &mut WasiPluginState| &mut s.wasi)
         .map_err(|e| IceAgeError::Plugin(format!("WASI linker failed: {e}")))?;
+    deny_poll_oneoff(&mut linker)
+        .map_err(|e| IceAgeError::Plugin(format!("WASI poll_oneoff override failed: {e}")))?;
 
     let instance = linker
         .instantiate(&mut store, &module)
@@ -881,6 +873,7 @@ fn run_wasi_plugin(plugin_id: &str, wasm_bytes: &[u8], stdin_line: &str) -> Resu
         .get_typed_func::<(), ()>(&mut store, "_start")
         .map_err(|e| IceAgeError::Plugin(format!("WASI missing _start: {e}")))?;
 
+    let _stop = spawn_epoch_ticker(&engine, timeout);
     let call_res = start.call(&mut store, ());
     drop(store);
 
@@ -894,8 +887,13 @@ fn run_wasi_plugin(plugin_id: &str, wasm_bytes: &[u8], stdin_line: &str) -> Resu
                 )));
             }
         } else if let Some(trap) = err.downcast_ref::<Trap>() {
+            let reason = match trap {
+                Trap::OutOfFuel => "ran out of fuel".to_string(),
+                Trap::Interrupt => format!("exceeded the {}s wall-clock limit", timeout.as_secs()),
+                other => format!("trapped ({other:?})"),
+            };
             return Err(IceAgeError::Plugin(format!(
-                "WASI plugin '{plugin_id}' trapped ({trap:?}): {stderr_tail}"
+                "WASI plugin '{plugin_id}' {reason}: {stderr_tail}"
             )));
         } else {
             return Err(IceAgeError::Plugin(format!(
@@ -927,6 +925,39 @@ mod tests {
     use std::collections::BTreeMap;
     use tempfile::TempDir;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn fixes_wasi_plugin_wall_clock_epoch_stops_compute_loop() {
+        let wat =
+            br#"(module (memory (export "memory") 1) (func (export "_start") (loop $l br $l)))"#;
+        let start = std::time::Instant::now();
+        let err = run_wasi_plugin("spin", wat, "{}\n", Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wall-clock"), "got: {err}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn fixes_wasi_plugin_poll_oneoff_is_denied() {
+        let wat = br#"(module
+            (import "wasi_snapshot_preview1" "poll_oneoff"
+                (func $poll (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (i64.store (i32.const 8) (i64.const 0))
+                (i32.store8 (i32.const 8) (i32.const 0))
+                (i32.store (i32.const 16) (i32.const 1))
+                (i64.store (i32.const 24) (i64.const 3000000000))
+                (call $proc_exit (call $poll (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128)))))"#;
+        let start = std::time::Instant::now();
+        let err = run_wasi_plugin("sleep", wat, "{}\n", Duration::from_secs(30))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exited with code 52"), "got: {err}");
+        assert!(start.elapsed() < Duration::from_millis(1500));
+    }
 
     fn repo_plugins_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
