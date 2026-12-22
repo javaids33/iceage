@@ -2111,6 +2111,9 @@ fn compute_code_diffs(
             || f.ends_with(".js")
             || f.ends_with(".sh")
             || f.ends_with(".rs")
+            // Docs shipped in the signed bundle, such as a table's AGENTS.md contract: a change to
+            // them is a change reviewers must see.
+            || f.ends_with(".md")
         {
             files_to_compare.insert(f.clone());
         }
@@ -2193,6 +2196,31 @@ mod tests {
         };
         files.insert("run.py".into(), script.into_bytes());
         Bundle::new(files).unwrap()
+    }
+
+    #[test]
+    fn code_diff_shows_changes_to_bundled_markdown_contracts() {
+        let base = make_python_bundle("1.0.0", "mart.out", 1, false);
+        let mut files = base.files.clone();
+        files.insert("AGENTS.md".into(), b"amount is USD dollars\n".to_vec());
+        let with_doc = Bundle::new(files.clone()).unwrap();
+        let manifest = with_doc.manifest().unwrap();
+        let bases = BTreeMap::from([("mart.out".to_string(), base)]);
+        let added = compute_code_diffs(&manifest, &with_doc, &bases);
+        assert!(added.iter().any(|d| d.file == "AGENTS.md" && d.unified_diff.contains("+amount is USD dollars")), "{added:?}");
+
+        files.insert("AGENTS.md".into(), b"amount is USD cents\n".to_vec());
+        let changed = Bundle::new(files).unwrap();
+        let bases = BTreeMap::from([("mart.out".to_string(), with_doc)]);
+        let diff = compute_code_diffs(&manifest, &changed, &bases);
+        let d = diff
+            .iter()
+            .find(|d| d.file == "AGENTS.md")
+            .expect("AGENTS.md diff");
+        assert!(
+            d.unified_diff.contains("-amount is USD dollars")
+                && d.unified_diff.contains("+amount is USD cents")
+        );
     }
 
     #[tokio::test]
