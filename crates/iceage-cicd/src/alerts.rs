@@ -299,6 +299,30 @@ impl AlertEngine {
         self.db.update_alert_status(id, "RESOLVED")
     }
 
+    /// Resolve the open or acknowledged alerts raised with `dedup_key` for this catalog and asset,
+    /// once the condition behind them has cleared. Returns how many were resolved.
+    pub fn resolve_dedup(
+        &self,
+        catalog_id: Option<&str>,
+        asset_fqn: Option<&str>,
+        dedup_key: &str,
+    ) -> Result<usize> {
+        let mut resolved = 0;
+        for status in ["OPEN", "ACKED"] {
+            for a in self.db.list_alerts(Some(status))? {
+                if a.catalog_id.as_deref() == catalog_id
+                    && a.asset_fqn.as_deref() == asset_fqn
+                    && a.details_json.get(DEDUP_KEY_FIELD).and_then(|v| v.as_str())
+                        == Some(dedup_key)
+                    && self.resolve_alert(&a.id)?
+                {
+                    resolved += 1;
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
     pub fn list_webhooks(&self) -> Result<Vec<WebhookRecord>> {
         self.db.list_webhooks()
     }

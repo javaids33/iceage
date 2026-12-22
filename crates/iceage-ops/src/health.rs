@@ -132,6 +132,14 @@ pub async fn evaluate_catalog_health(ctx: &HealthEvalContext<'_>) -> Result<Heal
         Ok(nss) => nss,
         Err(e) => return Ok(unreachable_summary(ctx, &e.to_string()).await),
     };
+    // The catalog answers again: close the "unreachable" alert raised for it, if any.
+    if let Err(e) = ctx.alerts.resolve_dedup(
+        Some(ctx.catalog_id),
+        None,
+        &unreachable_dedup_key(ctx.catalog_id),
+    ) {
+        tracing::warn!(catalog = %ctx.catalog_id, "health: failed to resolve unreachable alert: {}", redact_secrets(&e.to_string()));
+    }
     let mut errors: Vec<HealthAssetError> = Vec::new();
     let mut note_error = |asset_fqn: &str, e: &IceAgeError| {
         errors.push(HealthAssetError {
@@ -220,6 +228,10 @@ pub async fn evaluate_catalog_health(ctx: &HealthEvalContext<'_>) -> Result<Heal
     Ok(summary)
 }
 
+fn unreachable_dedup_key(catalog_id: &str) -> String {
+    format!("health_catalog_unreachable:{catalog_id}")
+}
+
 /// Build the summary for a catalog whose listing failed, and raise one deduped alert for it.
 /// No asset records are written and no score is reported.
 async fn unreachable_summary(ctx: &HealthEvalContext<'_>, raw_error: &str) -> HealthSummary {
@@ -236,7 +248,7 @@ async fn unreachable_summary(ctx: &HealthEvalContext<'_>, raw_error: &str) -> He
         ),
         details_json: serde_json::json!({ "error": error }),
     }
-    .with_dedup_key(format!("health_catalog_unreachable:{}", ctx.catalog_id));
+    .with_dedup_key(unreachable_dedup_key(ctx.catalog_id));
     if let Err(e) = ctx.alerts.emit_and_deliver_dedup(alert).await {
         tracing::warn!(catalog = %ctx.catalog_id, "health: failed to emit unreachable alert: {}", redact_secrets(&e.to_string()));
     }
@@ -1970,6 +1982,27 @@ mod tests {
             .filter(|a| a.title.contains("unreachable"))
             .collect();
         assert_eq!(unreachable.len(), 1, "got: {open:?}");
+
+        // Once the catalog answers again, that alert is resolved.
+        let live_url = spawn_health_mock_rest(HashMap::new()).await;
+        let live = IcebergRestClient::new(&live_url, "none", serde_json::json!({}));
+        let ctx = health_ctx(&db, &live, &router, &kr, &alerts, Utc::now());
+        evaluate_catalog_health(&ctx).await.unwrap();
+        let still_open: Vec<_> = db
+            .list_alerts(Some("OPEN"))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.title.contains("unreachable"))
+            .collect();
+        assert!(still_open.is_empty(), "got: {still_open:?}");
+        assert_eq!(
+            db.list_alerts(Some("RESOLVED"))
+                .unwrap()
+                .iter()
+                .filter(|a| a.title.contains("unreachable"))
+                .count(),
+            1
+        );
     }
 
     async fn two_good_tables_and_one(
