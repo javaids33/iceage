@@ -276,8 +276,10 @@ CREATE TABLE IF NOT EXISTS guardrails (
     max_branch_age_hours BIGINT NOT NULL DEFAULT 24,
     require_approvals BIGINT NOT NULL DEFAULT 0,
     require_independent_approver BOOLEAN NOT NULL DEFAULT FALSE,
+    require_human_approvals BIGINT NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+ALTER TABLE guardrails ADD COLUMN IF NOT EXISTS require_human_approvals BIGINT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS hooks (
     id TEXT PRIMARY KEY,
@@ -439,8 +441,12 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT,
-    revoked_at TEXT
+    revoked_at TEXT,
+    agent BOOLEAN NOT NULL DEFAULT FALSE,
+    scopes_json TEXT
 );
+ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS agent BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS scopes_json TEXT;
 
 CREATE TABLE IF NOT EXISTS role_bindings (
     id TEXT PRIMARY KEY,

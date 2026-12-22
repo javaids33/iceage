@@ -18,7 +18,7 @@ use iceage_cicd::guardrails::{upsert_guardrail, UpsertGuardrailRequest};
 use iceage_cicd::hooks::UpsertHookRequest;
 use iceage_cicd::migrations::CreateMigrationRequest;
 use iceage_cicd::pr::{
-    approve_pr, close_pr, merge_pr, open_ab_trial, open_pr, revert_table, CicdContext,
+    approve_pr_as, close_pr, merge_pr, open_ab_trial, open_pr, revert_table, CicdContext,
     OpenPrRequest, PrDiffSummary as CicdPrDiffSummary,
 };
 use iceage_cicd::workflows::{WorkflowBundleContext, WorkflowRunWithSteps};
@@ -2372,6 +2372,9 @@ struct PrComparisonDto {
 struct ApprovalDto {
     approver: String,
     approved_at: Option<String>,
+    agent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assessment: Option<iceage_cicd::pr::Assessment>,
 }
 
 #[derive(Serialize)]
@@ -2449,6 +2452,8 @@ fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) ->
         .map(|a| ApprovalDto {
             approver: a.approver,
             approved_at: a.approved_at,
+            agent: a.agent,
+            assessment: a.assessment,
         })
         .collect();
     let out_of_date = pr.status == iceage_cicd::pr::PR_OUT_OF_DATE;
@@ -2975,6 +2980,9 @@ async fn create_pr(
 struct ApproveInput {
     #[serde(default)]
     approver: Option<String>,
+    /// Required from agent tokens. Parsed by hand so a wrong shape gets a message that explains it.
+    #[serde(default)]
+    assessment: Option<serde_json::Value>,
 }
 
 async fn approve_pr_handler(
@@ -2983,11 +2991,15 @@ async fn approve_pr_handler(
     Path(id): Path<String>,
     body: Option<Json<ApproveInput>>,
 ) -> ApiResult<Json<PullRequestDto>> {
+    let (requested, assessment) = body.map_or((None, None), |b| (b.0.approver, b.0.assessment));
     let attempt = user
         .require(Role::Approver, "pr.approve")
-        .and_then(|_| crate::auth::resolve_approver(&user, body.and_then(|b| b.0.approver)))
-        .and_then(|approver| {
-            approve_pr(&state.db, &id, &approver)
+        .and_then(|_| parse_assessment(assessment, user.agent))
+        .and_then(|assessment| {
+            crate::auth::resolve_approver(&user, requested).map(|a| (a, assessment))
+        })
+        .and_then(|(approver, assessment)| {
+            approve_pr_as(&state.db, &id, &approver, user.agent, assessment)
                 .map(|pr| (pr, approver))
                 .map_err(ApiError::from)
         });
@@ -3010,9 +3022,29 @@ async fn approve_pr_handler(
         Some(pr.catalog_id.clone()),
         "SUCCESS",
         200,
-        serde_json::json!({ "pr_number": pr.number, "approver": approver, "status": pr.status }),
+        serde_json::json!({ "pr_number": pr.number, "approver": approver, "agent": user.agent, "status": pr.status }),
     );
     Ok(Json(map_pr_to_dto(pr, None)))
+}
+
+/// An agent approval must carry an impact assessment; a human one may.
+fn parse_assessment(
+    raw: Option<serde_json::Value>,
+    agent: bool,
+) -> ApiResult<Option<iceage_cicd::pr::Assessment>> {
+    let shape = iceage_cicd::pr::ASSESSMENT_SHAPE;
+    match raw.filter(|v| !v.is_null()) {
+        None if agent => Err(ApiError::bad_request(format!(
+            "agent approvals must include an impact assessment: send {shape}"
+        ))),
+        None => Ok(None),
+        Some(v) => serde_json::from_value::<iceage_cicd::pr::Assessment>(v)
+            .map_err(|e| {
+                ApiError::bad_request(format!("invalid assessment ({e}); expected {shape}"))
+            })
+            .and_then(|a| a.validated().map_err(ApiError::from))
+            .map(Some),
+    }
 }
 
 async fn merge_pr_handler(
@@ -4237,6 +4269,7 @@ async fn update_guardrail(
         serde_json::json!({
             "require_approvals": updated.require_approvals,
             "require_independent_approver": updated.require_independent_approver,
+            "require_human_approvals": updated.require_human_approvals,
             "schema_change_policy": updated.schema_change_policy
         }),
     );
@@ -4939,6 +4972,8 @@ async fn auth_me_handler(user: AuthenticatedUser) -> ApiResult<Json<serde_json::
         "role": user.0.role.as_str(),
         "auth_method": user.0.auth_method,
         "token_id": user.0.token_id,
+        "agent": user.0.agent,
+        "scopes": user.0.scopes,
         "permissions": {
             "read": user.0.role.can_read(),
             "write_data": user.0.role.can_write_data(),
@@ -4978,6 +5013,12 @@ struct CreateTokenInput {
     role: Option<String>,
     #[serde(default)]
     expires_in_days: Option<i64>,
+    /// The token is held by an AI agent (see `docs/SECURITY.md`).
+    #[serde(default)]
+    agent: bool,
+    /// Action names the token may call as writes (for example `pr.approve`). Unset means no limit.
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
 }
 
 /// Longest token lifetime accepted by `POST /api/auth/tokens` (10 years).
@@ -4998,6 +5039,24 @@ async fn create_token_handler(
         .subject
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| input.name.trim().to_string());
+    let scopes = match input.scopes {
+        None => None,
+        Some(list) => {
+            let mut clean: Vec<String> = Vec::new();
+            for s in list {
+                let s = s.trim().to_string();
+                if s.is_empty() || s.len() > 64 {
+                    return Err(ApiError::bad_request(
+                        "scopes must be non-empty action names such as \"pr.approve\"",
+                    ));
+                }
+                if !clean.contains(&s) {
+                    clean.push(s);
+                }
+            }
+            Some(clean)
+        }
+    };
     let (raw_token, token_hash) = generate_pat();
     let now = Utc::now();
     let expires_at = match input.expires_in_days {
@@ -5026,6 +5085,8 @@ async fn create_token_handler(
         created_at: now.to_rfc3339(),
         expires_at: expires_at.clone(),
         revoked_at: None,
+        agent: input.agent,
+        scopes,
     };
     state.db.insert_api_token(&rec)?;
     record_audit(
@@ -5037,7 +5098,7 @@ async fn create_token_handler(
         None,
         "SUCCESS",
         200,
-        serde_json::json!({ "name": rec.name, "subject": subject, "role": rec.role }),
+        serde_json::json!({ "name": rec.name, "subject": subject, "role": rec.role, "agent": rec.agent, "scopes": rec.scopes }),
     );
     Ok(Json(serde_json::json!({
         "id": rec.id,
@@ -5047,6 +5108,8 @@ async fn create_token_handler(
         "created_by": rec.created_by,
         "created_at": rec.created_at,
         "expires_at": rec.expires_at,
+        "agent": rec.agent,
+        "scopes": rec.scopes,
         "token": raw_token,
     })))
 }

@@ -35,9 +35,9 @@ use crate::workflows::{WorkflowBundleContext, WorkflowEngine, WorkflowRunWithSte
 /// PR states and the storage-free rules around them live in `iceage_core::pr_rules`, shared with
 /// the browser playground.
 pub use iceage_core::pr_rules::{
-    approver_names, derive_status, is_open_status, parse_approvals, unified_diff, Approval,
-    PR_AWAITING_REVIEW, PR_CHECKS_FAILING, PR_CLOSED, PR_MERGED, PR_OUT_OF_DATE, PR_READY,
-    PR_REJECTED,
+    agent_approver_names, approver_names, derive_status, is_open_status, parse_approvals,
+    unified_diff, Approval, Assessment, ASSESSMENT_SHAPE, PR_AWAITING_REVIEW, PR_CHECKS_FAILING,
+    PR_CLOSED, PR_MERGED, PR_OUT_OF_DATE, PR_READY, PR_REJECTED,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +214,7 @@ struct CandidateSpec<'a> {
     signed_props: &'a BTreeMap<String, String>,
     author: &'a str,
     approvals: Vec<String>,
+    agent_approvers: Vec<String>,
     branch_created_at: DateTime<Utc>,
     check_reproduces: bool,
     lineage_override: Option<LineageGraph>,
@@ -734,6 +735,7 @@ async fn build_and_evaluate(
                 branch_created_at: spec.branch_created_at,
                 now: Utc::now(),
                 approvals: spec.approvals.clone(),
+                agent_approvers: spec.agent_approvers.clone(),
                 schema_change_approved: !spec.approvals.is_empty(),
                 author: Some(spec.author.to_string()),
             },
@@ -824,6 +826,7 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             signed_props: &req.signed_props,
             author: &req.author,
             approvals: vec![],
+            agent_approvers: vec![],
             branch_created_at: now,
             check_reproduces: req.check_reproduces,
             lineage_override: req.lineage_override,
@@ -948,6 +951,19 @@ fn load_pr(db: &StateDb, id_or_num: &str) -> Result<PullRequestRecord> {
 }
 
 pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullRequestRecord> {
+    approve_pr_as(db, id_or_num, approver, false, None)
+}
+
+/// Record an approval. `agent` says the approver's token was an agent token; such an approval
+/// counts toward `require_approvals` but not `require_human_approvals`. The assessment is stored
+/// with the approval.
+pub fn approve_pr_as(
+    db: &StateDb,
+    id_or_num: &str,
+    approver: &str,
+    agent: bool,
+    assessment: Option<Assessment>,
+) -> Result<PullRequestRecord> {
     let approver_clean = approver.trim();
     if approver_clean.is_empty() {
         return Err(IceAgeError::InvalidInput("approver cannot be empty".into()));
@@ -971,6 +987,8 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         approvals.push(Approval {
             approver: approver_clean.to_string(),
             approved_at: Some(Utc::now().to_rfc3339()),
+            agent,
+            assessment,
         });
     }
     pr.approvals_json = serde_json::to_value(&approvals)?;
@@ -1017,6 +1035,11 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
                 now: Utc::now(),
                 schema_change_approved: !names.is_empty(),
                 approvals: names,
+                agent_approvers: approvals
+                    .iter()
+                    .filter(|a| a.agent)
+                    .map(|a| a.approver.clone())
+                    .collect(),
                 author: Some(pr.author.clone()),
             },
         )?;
@@ -1136,6 +1159,7 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
             signed_props: &signed,
             author: &pr.author,
             approvals: approver_names(&pr.approvals_json),
+            agent_approvers: agent_approver_names(&pr.approvals_json),
             branch_created_at: now,
             check_reproduces: prev_summary.map(|s| s.check_reproduces).unwrap_or(false),
             lineage_override: None,
@@ -1362,6 +1386,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     let head_snapshots: BTreeMap<String, i64> =
         serde_json::from_value(pr.head_snapshots_json.clone())?;
     let approvals = approver_names(&pr.approvals_json);
+    let agent_approvers = agent_approver_names(&pr.approvals_json);
     let diff_summary: PrDiffSummary = serde_json::from_value(pr.diff_summary_json.clone())?;
 
     // 0. `pull_request` workflows must have passed for the current build. This is the same
@@ -1427,6 +1452,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
             now: Utc::now(),
             schema_change_approved: !approvals.is_empty(),
             approvals,
+            agent_approvers,
             author: Some(pr.author.clone()),
         },
     )?;
@@ -2673,6 +2699,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 0,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -2776,6 +2803,54 @@ mod tests {
     }
 
     #[test]
+    fn approve_pr_as_records_agent_flag_and_assessment() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.upsert_pull_request(&PullRequestRecord {
+            id: "pr-agent-1".into(),
+            number: 1,
+            title: "t".into(),
+            description: "".into(),
+            catalog_id: "site-a".into(),
+            author: "alice".into(),
+            status: "AWAITING_REVIEW".into(),
+            branch_name: "pr_1".into(),
+            targets_json: serde_json::json!(["mart.revenue"]),
+            base_snapshots_json: serde_json::json!({}),
+            head_snapshots_json: serde_json::json!({}),
+            bundle_sha256: "abc".into(),
+            git_repo_id: None,
+            git_ref: None,
+            git_commit_sha: None,
+            diff_summary_json: serde_json::json!({}),
+            blast_radius_json: serde_json::json!({}),
+            approvals_json: serde_json::json!([]),
+            expires_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+            merged_at: None,
+        })
+        .unwrap();
+        let assessment = Assessment {
+            risk: "low".into(),
+            summary: "additive".into(),
+            factors: vec![iceage_core::pr_rules::AssessmentFactor {
+                name: "schema".into(),
+                finding: "nullable column".into(),
+                evidence: "diff".into(),
+            }],
+            relied_on: vec![],
+        };
+        let pr = approve_pr_as(&db, "pr-agent-1", "bot", true, Some(assessment.clone())).unwrap();
+        let pr = approve_pr(&db, &pr.id, "bob").unwrap();
+        let detail = parse_approvals(&pr.approvals_json);
+        assert!(detail[0].agent && detail[0].assessment.as_ref() == Some(&assessment));
+        assert!(!detail[1].agent && detail[1].assessment.is_none());
+        assert_eq!(agent_approver_names(&pr.approvals_json), vec!["bot"]);
+        assert_eq!(approver_names(&pr.approvals_json), vec!["bot", "bob"]);
+    }
+
+    #[test]
     fn approve_pr_rejects_self_approval_when_require_independent_approver_enabled() {
         let db = StateDb::open_in_memory().unwrap();
         crate::guardrails::upsert_guardrail(
@@ -2791,6 +2866,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 1,
                 require_independent_approver: true,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -2853,6 +2929,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 0,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -4303,6 +4380,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 1,
                 require_independent_approver: true,
+                require_human_approvals: 0,
             },
         )
         .unwrap();

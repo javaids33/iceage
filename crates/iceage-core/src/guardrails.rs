@@ -29,6 +29,10 @@ pub struct GuardrailRecord {
     pub require_approvals: i64,
     #[serde(default)]
     pub require_independent_approver: bool,
+    /// Approvals needed from non-agent (human) approvers; agent approvals still count toward
+    /// `require_approvals`.
+    #[serde(default)]
+    pub require_human_approvals: i64,
     pub updated_at: String,
 }
 
@@ -229,6 +233,8 @@ pub struct UpsertGuardrailRequest {
     pub require_approvals: i64,
     #[serde(default)]
     pub require_independent_approver: bool,
+    #[serde(default)]
+    pub require_human_approvals: i64,
 }
 
 fn default_true() -> bool {
@@ -282,6 +288,11 @@ pub fn guardrail_from_request(
             "require_approvals must be >= 0".into(),
         ));
     }
+    if req.require_human_approvals < 0 {
+        return Err(IceAgeError::InvalidInput(
+            "require_human_approvals must be >= 0".into(),
+        ));
+    }
     if let Some(pct) = req.max_row_delta_percent {
         if pct < 0.0 || !pct.is_finite() {
             return Err(IceAgeError::InvalidInput(
@@ -301,6 +312,7 @@ pub fn guardrail_from_request(
         max_branch_age_hours: req.max_branch_age_hours,
         require_approvals: req.require_approvals,
         require_independent_approver: req.require_independent_approver,
+        require_human_approvals: req.require_human_approvals,
         updated_at,
     })
 }
@@ -319,6 +331,7 @@ pub fn default_guardrail() -> GuardrailRecord {
         max_branch_age_hours: 24,
         require_approvals: 0,
         require_independent_approver: false,
+        require_human_approvals: 0,
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -382,6 +395,9 @@ pub fn resolve(all: &[GuardrailRecord], catalog_id: &str, targets: &[String]) ->
         merged.max_branch_age_hours = merged.max_branch_age_hours.min(g.max_branch_age_hours);
         merged.require_approvals = merged.require_approvals.max(g.require_approvals);
         merged.require_independent_approver |= g.require_independent_approver;
+        merged.require_human_approvals = merged
+            .require_human_approvals
+            .max(g.require_human_approvals);
         merged.max_row_delta_percent = match (merged.max_row_delta_percent, g.max_row_delta_percent)
         {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -434,6 +450,9 @@ pub struct GuardrailEvalInput {
     pub branch_created_at: DateTime<Utc>,
     pub now: DateTime<Utc>,
     pub approvals: Vec<String>,
+    /// The subset of `approvals` given with an agent token (they do not count toward
+    /// `require_human_approvals`).
+    pub agent_approvers: Vec<String>,
     pub schema_change_approved: bool,
     pub author: Option<String>,
 }
@@ -451,6 +470,7 @@ pub struct GuardrailViolation {
 /// (failed gates, bad signatures, breaking changes under `block_breaking`).
 pub fn is_review_pending(v: &GuardrailViolation) -> bool {
     v.rule == "require_approvals"
+        || v.rule == "require_human_approvals"
         || v.rule == "check_weakening"
         || (v.rule == "schema_change_policy" && v.message.contains("requires explicit"))
 }
@@ -834,6 +854,27 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
         });
     }
 
+    // 8. require_human_approvals
+    let human_approvers = distinct_approvers
+        .iter()
+        .filter(|a| {
+            !input
+                .agent_approvers
+                .iter()
+                .any(|g| g.trim().eq_ignore_ascii_case(a))
+        })
+        .count();
+    if (human_approvers as i64) < policy.require_human_approvals {
+        violations.push(GuardrailViolation {
+            rule: "require_human_approvals".into(),
+            target: None,
+            message: format!(
+                "PR has {human_approvers} human approval(s), requires at least {} (agent approvals do not count)",
+                policy.require_human_approvals
+            ),
+        });
+    }
+
     GuardrailReport {
         passed: violations.is_empty(),
         policy_scope: policy.scope.clone(),
@@ -915,5 +956,106 @@ mod type_change_tests {
     fn parses_decimal_with_spaces() {
         assert_eq!(parse_decimal("decimal(10, 2)"), Some((10, 2)));
         assert_eq!(parse_decimal("decimal(10,2"), None);
+    }
+}
+
+#[cfg(test)]
+mod human_approval_tests {
+    use super::*;
+
+    fn policy(scope: &str, approvals: i64, human: i64, independent: bool) -> GuardrailRecord {
+        GuardrailRecord {
+            scope: scope.into(),
+            require_signed_bundle: false,
+            require_approvals: approvals,
+            require_human_approvals: human,
+            require_independent_approver: independent,
+            ..default_guardrail()
+        }
+    }
+
+    fn input(approvals: &[&str], agents: &[&str], author: &str) -> GuardrailEvalInput {
+        GuardrailEvalInput {
+            catalog_id: "c".into(),
+            targets: vec![TargetGuardrailInput {
+                target: "ns.t".into(),
+                schema_diff: SchemaDiff::none(),
+                base_rows: None,
+                head_rows: None,
+                weakened_checks: vec![],
+            }],
+            bundle_signed: true,
+            signer_status: None,
+            signature_error: None,
+            gates_passed: true,
+            gate_failures: vec![],
+            git_provenance: None,
+            branch_created_at: Utc::now(),
+            now: Utc::now(),
+            approvals: approvals.iter().map(|s| s.to_string()).collect(),
+            agent_approvers: agents.iter().map(|s| s.to_string()).collect(),
+            schema_change_approved: !approvals.is_empty(),
+            author: Some(author.into()),
+        }
+    }
+
+    fn rules(r: &GuardrailReport) -> Vec<&str> {
+        r.violations.iter().map(|v| v.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn agent_approvals_count_toward_approvals_but_not_human_approvals() {
+        let all = [policy("global", 2, 1, false)];
+        let r = evaluate(&all, &input(&["bot", "bot2"], &["bot", "bot2"], "alice"));
+        assert_eq!(rules(&r), ["require_human_approvals"]);
+        assert!(is_review_pending(&r.violations[0]));
+        let r = evaluate(&all, &input(&["bot", "bob"], &["bot"], "alice"));
+        assert!(r.passed, "{:?}", r.violations);
+    }
+
+    #[test]
+    fn human_approvals_respect_independent_approver() {
+        let all = [policy("global", 0, 1, true)];
+        let r = evaluate(&all, &input(&["alice", "bot"], &["bot"], "alice"));
+        assert_eq!(rules(&r), ["require_human_approvals"]);
+        let r = evaluate(&all, &input(&["alice", "bob"], &[], "alice"));
+        assert!(r.passed);
+    }
+
+    #[test]
+    fn default_zero_changes_nothing() {
+        let r = evaluate(
+            &[policy("global", 0, 0, false)],
+            &input(&["bot"], &["bot"], "alice"),
+        );
+        assert!(r.passed);
+    }
+
+    #[test]
+    fn scopes_merge_with_max() {
+        let all = [
+            policy("ns:a", 0, 2, false),
+            policy("table:a.t", 0, 1, false),
+        ];
+        let merged = resolve(&all, "c", &["a.t".to_string()]);
+        assert_eq!(merged.require_human_approvals, 1);
+        let all = [
+            policy("table:a.t", 0, 1, false),
+            policy("table:a.u", 0, 3, false),
+        ];
+        let merged = resolve(&all, "c", &["a.t".to_string(), "a.u".to_string()]);
+        assert_eq!(merged.require_human_approvals, 3);
+    }
+
+    #[test]
+    fn negative_value_is_refused_and_missing_field_defaults_to_zero() {
+        let req: UpsertGuardrailRequest =
+            serde_json::from_value(serde_json::json!({"scope": "global"})).unwrap();
+        assert_eq!(req.require_human_approvals, 0);
+        let req: UpsertGuardrailRequest = serde_json::from_value(
+            serde_json::json!({"scope": "global", "require_human_approvals": -1}),
+        )
+        .unwrap();
+        assert!(guardrail_from_request(req, "id".into(), "t".into()).is_err());
     }
 }
