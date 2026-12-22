@@ -282,7 +282,7 @@ export const BranchTopologyTab: React.FC<BranchTopologyTabProps> = ({
   }
 
   return (
-    <div className="stack-md" data-testid="branch-topology-tab">
+    <div className="stack-md" data-testid="branch-topology-tab" data-tour="branch-topology">
       {confirmEl}
       <div className="panel">
         <div className="panel-header">
@@ -292,6 +292,16 @@ export const BranchTopologyTab: React.FC<BranchTopologyTabProps> = ({
             <span className="text-muted text-sm" style={{ fontWeight: 400 }}>
               Iceberg branches & tags as lanes · time flows left → right
             </span>
+            {__ICEAGE_PLAY__ && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => window.dispatchEvent(new CustomEvent('iceage:play-open-history'))}
+                data-testid="play-open-history"
+              >
+                See the whole catalog&apos;s history as a tree
+              </button>
+            )}
           </div>
           <div className="flex-row">
             <select

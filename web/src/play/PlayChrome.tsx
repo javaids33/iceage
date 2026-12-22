@@ -20,10 +20,42 @@ import {
   type ScenarioId,
 } from './engine';
 import { PLAY_BANNER, PLAY_BANNER_SHORT } from './playground';
+import { HistoryTree } from './HistoryTree';
+import { OPEN_HISTORY_EVENT, PLAY_TOURS, createPlayTourCtx } from './tours';
+import { TourHost } from '../tour/TourHost';
+import { TOUR_OPEN_PICKER_EVENT } from '../tour/types';
+import type { TourMode } from '../tour/machine';
 import './play.css';
 
 const CHALLENGE_HASH = /^#\/play\/challenge\/([a-z0-9-]+)/;
 const SS_PANEL = 'iceage.play.panel';
+const SS_HISTORY = 'iceage.play.history';
+const HISTORY_HASH = /^#\/play\/history/;
+export { OPEN_HISTORY_EVENT };
+
+/** `?tour=<id>[&mode=try]` deep-links to a guided tour. */
+function tourFromUrl(): { id: string; mode?: TourMode } | null {
+  const q = new URLSearchParams(window.location.search);
+  const id = q.get('tour');
+  if (!id || !PLAY_TOURS.some((t) => t.id === id)) return null;
+  const mode = q.get('mode');
+  return { id, mode: mode === 'try' ? 'try' : mode === 'show' ? 'show' : undefined };
+}
+
+const WELCOME = {
+  title: 'Welcome to the IceAge playground',
+  text:
+    'This is Acme Corp: six fictional people, 13 tables and six weeks of history, running in your browser. Take a guided tour that shows you around (it can do each step for you, or let you do it), or explore on your own.',
+};
+
+/** The history tree is the first thing a visitor sees, until they hide it. */
+function historyOpenInitially(): boolean {
+  try {
+    return window.sessionStorage.getItem(SS_HISTORY) !== 'closed';
+  } catch {
+    return true;
+  }
+}
 
 interface ChecklistItem {
   id: string;
@@ -88,11 +120,14 @@ const PlayChrome: React.FC = () => {
   const [subject, setSubjectState] = useState('');
   const [data, setData] = useState<ChallengesResponse>({ challenges: [] });
   const [open, setOpen] = useState(panelOpenInitially);
+  const [historyOpen, setHistoryOpen] = useState(historyOpenInitially);
   const [focus, setFocus] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [steps, setSteps] = useState<{ id: string; steps: ShowMeStep[] } | null>(null);
   const [notices, setNotices] = useState<{ id: number; text: string }[]>([]);
   const refreshTimer = useRef<number | null>(null);
+  const [tourCtx] = useState(createPlayTourCtx);
+  const [initialTour] = useState(tourFromUrl);
 
   const refresh = useCallback(async () => {
     const [s, list, who, ch] = await Promise.all([
@@ -132,6 +167,38 @@ const PlayChrome: React.FC = () => {
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  // The history tree: #/play/history or the app's link opens it and brings it into view.
+  useEffect(() => {
+    const show = (e?: Event) => {
+      setHistoryOpen(true);
+      // A guided tour opens the tree quietly and does its own scrolling and focus.
+      if ((e as CustomEvent<{ quiet?: boolean }> | undefined)?.detail?.quiet) return;
+      window.setTimeout(() => {
+        const el = document.getElementById('play-history');
+        el?.scrollIntoView({ block: 'start' });
+        el?.querySelector<HTMLElement>('[data-testid="play-history-chart"]')?.focus({ preventScroll: true });
+      }, 60);
+    };
+    const onHash = () => {
+      if (HISTORY_HASH.test(window.location.hash)) show();
+    };
+    onHash();
+    window.addEventListener('hashchange', onHash);
+    window.addEventListener(OPEN_HISTORY_EVENT, show);
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      window.removeEventListener(OPEN_HISTORY_EVENT, show);
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(SS_HISTORY, historyOpen ? 'open' : 'closed');
+    } catch {
+      /* storage unavailable */
+    }
+  }, [historyOpen]);
 
   useEffect(() => {
     if (!focus) return;
@@ -234,6 +301,7 @@ const PlayChrome: React.FC = () => {
               disabled={!ready}
               onChange={(e) => switchIdentity(e.target.value)}
               data-testid="play-identity"
+              data-tour="acting-as"
               title={who ? `${who.title}. ${who.description}` : undefined}
             >
               {ids.map((i) => (
@@ -243,6 +311,30 @@ const PlayChrome: React.FC = () => {
               ))}
             </select>
           </label>
+          {scenario === 'acme' && (
+            <button
+              type="button"
+              className="play-btn play-btn-history"
+              onClick={() => setHistoryOpen((o) => !o)}
+              aria-expanded={historyOpen}
+              aria-controls="play-history"
+              data-testid="play-history-toggle"
+              title="Six weeks of this catalog's history as a tree"
+            >
+              History
+            </button>
+          )}
+          <button
+            type="button"
+            className="play-btn play-btn-tours"
+            disabled={!ready}
+            onClick={() => window.dispatchEvent(new CustomEvent(TOUR_OPEN_PICKER_EVENT))}
+            data-testid="play-tours"
+            data-tour="play-tours"
+            title="Guided tours: the tour can do each step for you, or let you do it"
+          >
+            Tours
+          </button>
           {challenges.length > 0 && (
             <button
               type="button"
@@ -266,6 +358,23 @@ const PlayChrome: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {ready && scenario === 'acme' && historyOpen && (
+        <div id="play-history" className="play-history-host">
+          <HistoryTree onClose={() => setHistoryOpen(false)} />
+        </div>
+      )}
+
+      {ready && (
+        <TourHost
+          tours={PLAY_TOURS}
+          ctx={tourCtx}
+          storageKey="iceage.play"
+          welcome={scenario === 'acme' && !initialTour ? WELCOME : null}
+          initialTour={initialTour}
+          pickerNote="Tours run on the Acme Corp scenario in this tab. Nothing you do here is seen by anyone else."
+        />
+      )}
 
       {notices.length > 0 && (
         <div className="play-notices" role="status">

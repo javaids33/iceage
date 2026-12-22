@@ -414,6 +414,7 @@ export const Header: React.FC<HeaderProps> = ({
             key={t.id}
             type="button"
             data-testid={t.testId}
+            data-tour={`nav-${t.id}`}
             className={`nav-tab ${activeTab === t.id ? 'active' : ''}`}
             onClick={() => onSelectTab(t.id)}
           >

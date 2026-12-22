@@ -490,6 +490,12 @@ pub struct State {
     pub demo_private_keys: BTreeMap<String, String>,
     pub audit: Vec<AuditEventRecord>,
     pub counters: Counters,
+    /// The scenario's seeded history, for the timeline view (`GET /api/playground/history`).
+    #[serde(default)]
+    pub history: Vec<crate::history::HistoryEvent>,
+    /// Audit events from this index on happened after seeding; the timeline reads them back.
+    #[serde(default)]
+    pub history_audit_mark: usize,
 }
 
 pub const STATE_FORMAT: &str = "iceage-playground/1";
@@ -522,6 +528,8 @@ impl State {
                 next_sequence: 1,
                 next_snapshot: 1,
             },
+            history: Vec::new(),
+            history_audit_mark: 0,
         }
     }
 

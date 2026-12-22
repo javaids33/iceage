@@ -117,7 +117,7 @@ window.addEventListener('pagehide', () => {
   }
 });
 
-/** Writes are saved at once (export is ~120 KB, a few ms); reads that only note progress are batched. */
+/** Writes are saved at once (Acme exports ~1.1 MB in tens of ms); reads that only note progress are batched. */
 function changed(method: string): void {
   if (method === 'GET') scheduleSave();
   else {

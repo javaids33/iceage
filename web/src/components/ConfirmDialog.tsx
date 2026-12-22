@@ -101,6 +101,7 @@ export function useConfirm(): [
                         checked={Boolean(values[f.name])}
                         onChange={(e) => setValues((v) => ({ ...v, [f.name]: e.target.checked }))}
                         data-testid={`confirm-field-${f.name}`}
+                        data-tour={`confirm-field-${f.name}`}
                       />
                       <span>{f.label}</span>
                     </label>
@@ -125,6 +126,7 @@ export function useConfirm(): [
                         }
                       }}
                       data-testid={`confirm-field-${f.name}`}
+                      data-tour={`confirm-field-${f.name}`}
                     />
                     {f.help && <div className="text-muted text-sm">{f.help}</div>}
                   </div>
@@ -143,6 +145,7 @@ export function useConfirm(): [
             className={`btn ${req.danger ? 'btn-danger' : 'btn-primary'}`}
             onClick={() => close(true)}
             data-testid="confirm-dialog-ok"
+            data-tour="confirm-ok"
           >
             {req.confirmLabel ?? 'Confirm'}
           </button>

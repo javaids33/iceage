@@ -206,5 +206,6 @@ export function createReplayDemo(): Omit<DemoConfig, 'tours'> {
       announce();
     },
     position: () => state().label,
+    reached: (stateId: string) => (index.get(current) ?? 0) >= (index.get(stateId) ?? Number.MAX_SAFE_INTEGER),
   };
 }

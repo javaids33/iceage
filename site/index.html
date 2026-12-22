@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>IceAge: code-aware change control for Apache Iceberg™</title>
-  <meta name="description" content="IceAge is an open-source server for Apache Iceberg tables. Every change is reviewed before it lands, tied to the code and inputs that built it, and undone together with that code. It runs on the catalog you already have, in one Rust binary.">
+  <meta name="description" content="IceAge is an open-source server for Apache Iceberg tables. Every change goes on a branch and through checks before it lands, is tied to the code and inputs that built it, and undone together with that code. It runs on the catalog you already have, in one Rust binary.">
   <meta name="theme-color" content="#0b2545">
   <link rel="canonical" href="https://iceage-git.pages.dev/">
   <meta property="og:site_name" content="IceAge">
@@ -12,19 +12,19 @@
   <meta property="og:url" content="https://iceage-git.pages.dev/">
   <meta property="og:title" content="IceAge: code-aware change control for Apache Iceberg™">
   <meta property="og:description" content="Review every change to an Apache Iceberg table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
-  <meta property="og:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
-  <meta property="og:image:width" content="2880">
-  <meta property="og:image:height" content="1800">
-  <meta property="og:image:alt" content="IceAge Mission Control showing catalogs, pull requests, runs and alerts.">
+  <meta property="og:image" content="https://iceage-git.pages.dev/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="627">
+  <meta property="og:image:alt" content="IceAge logo: code-aware change control for Apache Iceberg tables.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="IceAge: code-aware change control for Apache Iceberg™">
   <meta name="twitter:description" content="Review every change to an Apache Iceberg table, keep the code that built it, and undo both together. Runs on the catalog you already have. One open-source Rust binary.">
-  <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/screens/mission-control.png">
+  <meta name="twitter:image" content="https://iceage-git.pages.dev/assets/og-card.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <!-- ?v= lets css/js be cached for a year (see _headers); change it when the file changes -->
-  <script src="js/theme.js?v=20261221-12"></script>
-  <link rel="stylesheet" href="css/site.css?v=20261221-12">
-  <script src="js/site.js?v=20261221-12" defer></script>
+  <script src="js/theme.js?v=20261221-15"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-15">
+  <script src="js/site.js?v=20261221-15" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -58,6 +58,7 @@
         <li><a href="#pull-requests">Pull requests</a></li>
         <li><a href="#quickstart">Quickstart</a></li>
       </ul>
+      <a class="btn btn--ice nav__play" href="play/?scenario=acme" title="Go straight to the playground: the real IceAge interface, running in your browser">Playground</a>
       <a class="btn btn--ghost nav__gh" href="https://github.com/javaids33/iceage">
         <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
         GitHub
@@ -78,7 +79,7 @@
   <div class="hero__copy wrap">
     <p class="hero__kicker"><span class="hero__kicker-gem" aria-hidden="true"></span>Open source, for Apache Iceberg™ tables. By a data engineer, for data engineers.</p>
     <h1 id="hero-title" class="hero__title">Tables that remember the code that made them.</h1>
-    <p class="hero__lede">Every change to a table is reviewed before it lands, tied to the exact code and input snapshots that built it, and undone together with that code if it turns out wrong. IceAge runs on the Iceberg catalog you already have, so your engines keep working the way they do today.</p>
+    <p class="hero__lede">Every change to a table goes on a branch and passes its checks, and if you want, someone else&#8217;s review, before it lands. It is tied to the exact code and input snapshots that built it, and can be undone together with that code if it turns out wrong. IceAge runs on the Iceberg catalog you already have, so your engines keep working the way they do today.</p>
     <div class="hero__actions">
       <a class="btn btn--ice" href="demo/">Watch the guided demo</a>
       <a class="btn btn--glass" href="play/?scenario=acme">Open the playground</a>
@@ -379,6 +380,14 @@
         <p>Acme Corp is a made-up company with 13 tables and a view. Act as an engineer, an approver or an admin, and try the five challenges.</p>
         <p class="play__honest">It runs entirely in your browser: the real IceAge interface, running a Rust→WebAssembly model of IceAge&#x27;s review rules in your browser (in-memory SQL, no Iceberg files). Nothing is sent to or saved on a server, and every tab gets its own copy, so what you do never affects anyone else.</p>
         <a class="btn btn--ice" href="play/?scenario=acme">Open the playground</a>
+        <p class="play__tours">Or let it guide you, step by step, with the option to do each step yourself:</p>
+        <ul class="play__tour-links">
+          <li><a href="play/?scenario=acme&amp;tour=first-pr">Your first data PR</a></li>
+          <li><a href="play/?scenario=acme&amp;tour=bad-change">A bad change gets stopped</a></li>
+          <li><a href="play/?scenario=acme&amp;tour=undo">Undo with a reason</a></li>
+          <li><a href="play/?scenario=acme&amp;tour=lts">Ship v2 without breaking v1 dashboards</a></li>
+          <li><a href="play/?scenario=acme&amp;tour=two-teams">Two teams, one table</a></li>
+        </ul>
       </div>
       <ol class="challenges">
         <li><a href="play/?scenario=acme#/play/challenge/ltv"><b>Merge a reviewed pull request</b><span>Get a change approved and fast-forward it into main.</span></a></li>

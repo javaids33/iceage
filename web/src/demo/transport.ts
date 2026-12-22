@@ -62,6 +62,8 @@ export interface DemoConfig {
   runEvent?: (eventId: string) => Promise<void>;
   /** Optional: label of the current position, shown next to Reset. */
   position?: () => string;
+  /** Optional: whether the replay has reached (or passed) a recorded state (replay only). */
+  reached?: (stateId: string) => boolean;
 }
 
 let config: DemoConfig | null = null;
