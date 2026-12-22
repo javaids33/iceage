@@ -410,13 +410,37 @@ async fn fixes_attach_code_proceeds_when_statistics_file_missing() {
 /// (`%1F`) in a path, but every route formats the namespace with `.`. `a.b.t` is sent as the
 /// single-level namespace `"a.b"`, while `create_namespace` creates `["a", "b"]`.
 #[tokio::test]
-#[ignore = "bug: multi-level namespaces are sent as one level named \"a.b\" instead of a%1Fb"]
 async fn bug_multi_level_namespace_is_not_encoded_with_the_unit_separator() {
     let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
     let _ = rest.load_table_fqn("a.b.t").await;
     let path = mock.seen.lock().unwrap()[0].1.clone();
     assert!(
         path.ends_with("/v1/namespaces/a%1Fb/tables/t"),
+        "requested {path}"
+    );
+}
+
+/// A single-level namespace is unchanged by the unit-separator encoding.
+#[tokio::test]
+async fn fixes_single_level_namespace_path_unchanged() {
+    let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
+    let _ = rest.load_table_fqn("ns.t").await;
+    let path = mock.seen.lock().unwrap()[0].1.clone();
+    assert!(
+        path.ends_with("/v1/namespaces/ns/tables/t"),
+        "requested {path}"
+    );
+}
+
+/// Reserved characters in a namespace level or table name are percent-encoded, so they cannot
+/// add path segments or a query string.
+#[tokio::test]
+async fn fixes_namespace_level_with_reserved_chars_is_percent_encoded() {
+    let (rest, mock) = mock_catalog(table(json!([]), json!({}))).await;
+    let _ = rest.load_table("a/b?x.c", "t u").await;
+    let path = mock.seen.lock().unwrap()[0].1.clone();
+    assert!(
+        path.ends_with("/v1/namespaces/a%2Fb%3Fx%1Fc/tables/t%20u"),
         "requested {path}"
     );
 }

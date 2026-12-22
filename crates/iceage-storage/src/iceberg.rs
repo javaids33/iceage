@@ -276,6 +276,19 @@ impl NoCodeReason {
     }
 }
 
+/// Percent-encode one URL path segment: everything but the RFC 3986 unreserved characters.
+pub(crate) fn percent_encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Catalog settings resolved from the Iceberg REST config handshake (`GET /v1/config`).
 ///
 /// The REST spec (`open-api/rest-catalog-open-api.yaml`, path `/v1/config`) says clients
@@ -618,6 +631,29 @@ impl IcebergRestClient {
         })
     }
 
+    /// Build `namespaces/{encoded namespace}{rest}` as a catalog route. A multi-level namespace
+    /// (`a.b`) joins its levels with the separator the REST spec defines for URL paths: the unit
+    /// separator `0x1F`, sent as `%1F`. A catalog may advertise another one in `GET /v1/config`
+    /// as `namespace-separator` (already percent-encoded, as the Java client treats it).
+    /// Each level is percent-encoded, so a reserved character cannot change the route.
+    async fn ns_route(&self, ns: &str, rest: &str) -> Result<String> {
+        let sep = self
+            .resolved_config()
+            .await?
+            .properties
+            .get("namespace-separator")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("%1F")
+            .to_string();
+        let encoded = ns
+            .split('.')
+            .map(percent_encode_segment)
+            .collect::<Vec<_>>()
+            .join(&sep);
+        self.route_url(&format!("namespaces/{encoded}{rest}")).await
+    }
+
     pub async fn list_namespaces(&self) -> Result<Vec<Vec<String>>> {
         #[derive(Deserialize)]
         struct Resp {
@@ -645,7 +681,7 @@ impl IcebergRestClient {
     }
 
     pub async fn drop_namespace(&self, ns: &str) -> Result<()> {
-        let url = self.route_url(&format!("namespaces/{ns}")).await?;
+        let url = self.ns_route(ns, "").await?;
         self.send_empty(self.http.delete(url)).await
     }
 
@@ -655,14 +691,14 @@ impl IcebergRestClient {
             #[serde(default)]
             identifiers: Vec<TableIdent>,
         }
-        let url = self.route_url(&format!("namespaces/{ns}/tables")).await?;
+        let url = self.ns_route(ns, "/tables").await?;
         let r: Resp = self.send_json(self.http.get(url)).await?;
         Ok(r.identifiers)
     }
 
     pub async fn load_table(&self, ns: &str, table: &str) -> Result<LoadTableResponse> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/tables/{table}"))
+            .ns_route(ns, &format!("/tables/{}", percent_encode_segment(table)))
             .await?;
         self.send_json(self.http.get(url)).await
     }
@@ -677,15 +713,19 @@ impl IcebergRestClient {
         ns: &str,
         req: &CreateTableRequest,
     ) -> Result<LoadTableResponse> {
-        let url = self.route_url(&format!("namespaces/{ns}/tables")).await?;
+        let url = self.ns_route(ns, "/tables").await?;
         self.send_json(self.http.post(url).json(req)).await
     }
 
     pub async fn drop_table(&self, ns: &str, table: &str, purge: bool) -> Result<()> {
         let url = self
-            .route_url(&format!(
-                "namespaces/{ns}/tables/{table}?purgeRequested={purge}"
-            ))
+            .ns_route(
+                ns,
+                &format!(
+                    "/tables/{}?purgeRequested={purge}",
+                    percent_encode_segment(table)
+                ),
+            )
             .await?;
         self.send_empty(self.http.delete(url)).await
     }
@@ -696,7 +736,7 @@ impl IcebergRestClient {
         name: &str,
         metadata_location: &str,
     ) -> Result<LoadTableResponse> {
-        let url = self.route_url(&format!("namespaces/{ns}/register")).await?;
+        let url = self.ns_route(ns, "/register").await?;
         let body = serde_json::json!({
             "name": name,
             "metadata-location": metadata_location,
@@ -711,7 +751,7 @@ impl IcebergRestClient {
         req: &CommitTableRequest,
     ) -> Result<CommitTableResponse> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/tables/{table}"))
+            .ns_route(ns, &format!("/tables/{}", percent_encode_segment(table)))
             .await?;
         self.send_json(self.http.post(url).json(req)).await
     }
@@ -722,7 +762,7 @@ impl IcebergRestClient {
             #[serde(default)]
             identifiers: Vec<TableIdent>,
         }
-        let url = self.route_url(&format!("namespaces/{ns}/views")).await?;
+        let url = self.ns_route(ns, "/views").await?;
         match self.send_json::<Resp>(self.http.get(url)).await {
             Ok(r) => Ok(r.identifiers),
             Err(IceAgeError::NotFound(_)) => Ok(Vec::new()),
@@ -732,7 +772,7 @@ impl IcebergRestClient {
 
     pub async fn load_view(&self, ns: &str, view: &str) -> Result<serde_json::Value> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/views/{view}"))
+            .ns_route(ns, &format!("/views/{}", percent_encode_segment(view)))
             .await?;
         self.send_json(self.http.get(url)).await
     }
@@ -742,13 +782,13 @@ impl IcebergRestClient {
         ns: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let url = self.route_url(&format!("namespaces/{ns}/views")).await?;
+        let url = self.ns_route(ns, "/views").await?;
         self.send_json(self.http.post(url).json(body)).await
     }
 
     pub async fn drop_view(&self, ns: &str, view: &str) -> Result<()> {
         let url = self
-            .route_url(&format!("namespaces/{ns}/views/{view}"))
+            .ns_route(ns, &format!("/views/{}", percent_encode_segment(view)))
             .await?;
         self.send_empty(self.http.delete(url)).await
     }
