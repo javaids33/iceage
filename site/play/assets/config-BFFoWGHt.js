@@ -1,2 +1,0 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/playground-BSjb_lkC.js","assets/transport-BV31xk3t.js","assets/index-DBxDJ0bN.js","assets/index-CnZg9bBL.css"])))=>i.map(i=>d[i]);
-import{_ as r}from"./index-DBxDJ0bN.js";import{setDemoConfig as n}from"./transport-BV31xk3t.js";let e=null;function _(){return e||(e=r(()=>import("./playground-BSjb_lkC.js").then(o=>o.f),__vite__mapDeps([0,1,2,3])).then(o=>{const t=o.createPlaygroundDemo();return n(t),t})),e}export{_ as loadDemo};
