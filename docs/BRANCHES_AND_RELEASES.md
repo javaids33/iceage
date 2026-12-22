@@ -282,6 +282,12 @@ deploy/prod
 Secrets are never written. Each one becomes a placeholder such as
 `ICEAGE_SECRET_ROUTE_ROUTE_WAREHOUSE_SECRET_ACCESS_KEY`. Private signing keys stay on the machine.
 
+On import, `${ICEAGE_SECRET_*}` placeholders are resolved from the server's environment only in
+secret fields: `credentials_json`, `auth_config_json`, a webhook `secret`, and secret-named keys
+(`password`, `token`, `secret_access_key` and so on) in `config_json`. A placeholder anywhere else,
+such as a route `endpoint` or a webhook `url`, fails the plan and the import with the field path,
+and nothing is written.
+
 To restore into an empty instance, check out the branch and import it:
 
 ```bash

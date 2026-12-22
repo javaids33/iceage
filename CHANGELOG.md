@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **GitOps import resolves secret placeholders only in secret fields.** `${ICEAGE_SECRET_*}` was
+  substituted from the server environment in any field, so an admin-submitted bundle could copy an
+  environment secret into a route endpoint or webhook URL. Placeholders are now honoured only in
+  `credentials_json`, `auth_config_json`, webhook `secret` and secret-named keys of `config_json`.
+  Anywhere else the plan and the import fail with the field path before anything is written.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

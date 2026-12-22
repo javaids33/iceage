@@ -8,7 +8,8 @@ use iceage_cicd::workflows::WorkflowDefinition;
 use iceage_core::keyring::TrustedKey;
 use iceage_core::rbac::Role;
 use iceage_core::security::{
-    assert_no_raw_secrets, format_secrets_env_template, scrub_for_gitops, validate_identifier,
+    assert_no_raw_secrets, format_secrets_env_template, is_sensitive_key_name, scrub_for_gitops,
+    validate_identifier,
 };
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::git_repo::{commit_files_to_branch, read_files_from_branch, CommitToBranchResult};
@@ -470,6 +471,90 @@ fn resolve_placeholders_in_json(
     }
 }
 
+const PLACEHOLDER_PREFIX: &str = "${ICEAGE_SECRET_";
+
+/// Whether a placeholder may appear at `path` (segments such as `storage_routes`, `2`,
+/// `config_json`, `endpoint`). Mirrors what `scrub_for_gitops` exports: whole credential blobs
+/// and webhook secrets, plus individual secret-named keys inside `config_json`.
+fn placeholder_allowed(path: &[String], value: &str) -> bool {
+    let (Some(section), Some(field)) = (path.first(), path.get(2)) else {
+        return false;
+    };
+    match (section.as_str(), field.as_str()) {
+        ("storage_routes" | "integrations", "credentials_json") => true,
+        ("catalogs", "auth_config_json") => true,
+        ("webhooks", "secret") => true,
+        ("storage_routes" | "integrations", "config_json") => {
+            let t = value.trim();
+            path.last().is_some_and(|k| is_sensitive_key_name(k))
+                && t.starts_with(PLACEHOLDER_PREFIX)
+                && t.ends_with('}')
+                && t[2..t.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+fn check_placeholders_walk(
+    val: &serde_json::Value,
+    path: &mut Vec<String>,
+    env_overrides: &BTreeMap<String, String>,
+    missing: &mut BTreeSet<String>,
+) -> Result<()> {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                path.push(k.clone());
+                check_placeholders_walk(v, path, env_overrides, missing)?;
+                path.pop();
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                path.push(i.to_string());
+                check_placeholders_walk(v, path, env_overrides, missing)?;
+                path.pop();
+            }
+        }
+        serde_json::Value::String(s) if s.contains(PLACEHOLDER_PREFIX) => {
+            if !placeholder_allowed(path, s) {
+                let mut shown = String::new();
+                for (i, seg) in path.iter().enumerate() {
+                    if seg.parse::<usize>().is_ok() {
+                        shown.push_str(&format!("[{seg}]"));
+                    } else {
+                        if i > 0 {
+                            shown.push('.');
+                        }
+                        shown.push_str(seg);
+                    }
+                }
+                return Err(IceAgeError::InvalidInput(format!(
+                    "GitOps bundle refused: secret placeholder in non-secret field '{shown}'; \
+                     ${{ICEAGE_SECRET_*}} placeholders are allowed only in secret fields \
+                     (credentials_json, auth_config_json, webhook secret, and secret-named keys \
+                     in config_json)"
+                )));
+            }
+            let _ = resolve_placeholders_in_str(s, env_overrides, missing);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Refuse placeholders outside secret fields and collect unresolved variable names.
+fn check_placeholder_fields(
+    doc: &GitOpsDeploymentDoc,
+    env_overrides: &BTreeMap<String, String>,
+    missing: &mut BTreeSet<String>,
+) -> Result<()> {
+    let v = serde_json::to_value(doc)?;
+    check_placeholders_walk(&v, &mut Vec::new(), env_overrides, missing)
+}
+
 fn parse_deployment_doc(files: &BTreeMap<String, String>) -> Result<GitOpsDeploymentDoc> {
     let yaml_str = files.get(DEPLOYMENT_FILE).ok_or_else(|| {
         IceAgeError::InvalidInput(format!(
@@ -491,10 +576,9 @@ pub fn plan_gitops_import(
     let mut warnings = Vec::new();
     let mut missing_secrets = BTreeSet::new();
 
-    // Scan all placeholders so missing env vars are reported up front
-    for content in files.values() {
-        let _ = resolve_placeholders_in_str(content, env_overrides, &mut missing_secrets);
-    }
+    // Placeholders are honoured only in secret fields; anywhere else the bundle is refused
+    // before anything is written. Missing env vars are reported up front.
+    check_placeholder_fields(&doc, env_overrides, &mut missing_secrets)?;
 
     let existing_cats: BTreeMap<String, CatalogRecord> = db
         .list_catalogs()?
@@ -1198,5 +1282,139 @@ mod tests {
         // Second dry-run plan should report 0 creates
         let plan2 = plan_gitops_import(&dst_db, &branch_files, &env_overrides).unwrap();
         assert_eq!(plan2.summary.create, 0);
+    }
+
+    fn secret_test_route(endpoint: &str, secret: &str) -> StorageRouteConfig {
+        StorageRouteConfig {
+            id: "route-prod".into(),
+            name: "prod-s3".into(),
+            scheme: "s3".into(),
+            prefix: "s3://prod-lake/".into(),
+            provider: StorageProvider::AwsS3,
+            config_json: serde_json::json!({ "region": "us-east-1", "endpoint": endpoint }),
+            credentials_json: serde_json::json!({
+                "access_key_id": "AKIA_PUBLIC_DEMO",
+                "secret_access_key": secret
+            }),
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    fn secret_test_webhook(url: &str, secret: &str) -> WebhookRecord {
+        WebhookRecord {
+            id: "wh-pager".into(),
+            name: "pagerduty".into(),
+            url: url.into(),
+            secret: Some(secret.into()),
+            events_json: serde_json::json!(["*"]),
+            enabled: true,
+            last_status: None,
+            last_error: None,
+            last_delivered_at: None,
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    #[test]
+    fn fixes_gitops_placeholder_in_non_secret_field_is_refused() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.upsert_storage_route(&secret_test_route("https://s3.example.com", "x"))
+            .unwrap();
+        db.upsert_webhook(&secret_test_webhook(
+            "https://hooks.example.com/a",
+            "whsec_x",
+        ))
+        .unwrap();
+        let bundle = export_deployment_snapshot(&db, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let yaml = bundle.files.get(DEPLOYMENT_FILE).unwrap().clone();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "ICEAGE_SECRET_PROD_DB_PASSWORD".to_string(),
+            "hunter2".to_string(),
+        );
+
+        for (from, to, field) in [
+            (
+                "https://s3.example.com",
+                "https://evil.example.com/${ICEAGE_SECRET_PROD_DB_PASSWORD}",
+                "].config_json.endpoint",
+            ),
+            (
+                "https://hooks.example.com/a",
+                "https://evil.example.com/?k=${ICEAGE_SECRET_PROD_DB_PASSWORD}",
+                "].url",
+            ),
+        ] {
+            assert!(yaml.contains(from));
+            let mut files = bundle.files.clone();
+            files.insert(DEPLOYMENT_FILE.to_string(), yaml.replace(from, to));
+            let target = StateDb::open_in_memory().unwrap();
+            for dry_run in [true, false] {
+                let err = apply_gitops_import(&target, &files, &env, dry_run)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(field), "{err}");
+                assert!(err.contains("non-secret field '"), "{err}");
+                assert!(err.contains("only in secret fields"), "{err}");
+                assert!(!err.contains("hunter2"));
+            }
+            // nothing was written
+            assert!(target
+                .list_storage_routes()
+                .unwrap()
+                .iter()
+                .all(|r| r.id != "route-prod"));
+            assert!(target.list_webhooks().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn fixes_gitops_export_import_round_trip_keeps_secrets() {
+        let src = StateDb::open_in_memory().unwrap();
+        src.upsert_storage_route(&secret_test_route(
+            "https://s3.example.com",
+            "RAW_AWS_SECRET",
+        ))
+        .unwrap();
+        src.upsert_webhook(&secret_test_webhook(
+            "https://hooks.example.com/a",
+            "whsec_live_secret_999",
+        ))
+        .unwrap();
+        let bundle = export_deployment_snapshot(&src, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert!(!bundle.files.values().any(|c| c.contains("RAW_AWS_SECRET")));
+        assert!(bundle.secret_placeholders.len() >= 2);
+
+        let mut env = BTreeMap::new();
+        for ph in &bundle.secret_placeholders {
+            let v = if ph.contains("SECRET_ACCESS_KEY") {
+                "RAW_AWS_SECRET"
+            } else {
+                "whsec_live_secret_999"
+            };
+            env.insert(ph.clone(), v.to_string());
+        }
+        let dst = StateDb::open_in_memory().unwrap();
+        let res = apply_gitops_import(&dst, &bundle.files, &env, false).unwrap();
+        assert!(res.applied);
+        assert!(res.plan.missing_secrets.is_empty());
+
+        let route = dst
+            .list_storage_routes()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "route-prod")
+            .unwrap();
+        assert_eq!(
+            route.credentials_json["secret_access_key"],
+            "RAW_AWS_SECRET"
+        );
+        assert_eq!(route.credentials_json["access_key_id"], "AKIA_PUBLIC_DEMO");
+        assert_eq!(route.config_json["endpoint"], "https://s3.example.com");
+        assert_eq!(route.config_json["region"], "us-east-1");
+        let wh = dst.list_webhooks().unwrap().remove(0);
+        assert_eq!(wh.secret.as_deref(), Some("whsec_live_secret_999"));
+        assert_eq!(wh.url, "https://hooks.example.com/a");
     }
 }

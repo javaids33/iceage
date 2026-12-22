@@ -142,7 +142,7 @@ pub fn redact_secrets(text: &str) -> String {
     s.into_owned()
 }
 
-fn is_sensitive_key_name(key: &str) -> bool {
+pub fn is_sensitive_key_name(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     if matches!(
         k.as_str(),
