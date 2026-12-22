@@ -38,6 +38,8 @@ export function codeStatusBadge(status?: CodeStatus | null): {
   switch (status) {
     case 'SIGNED_VERIFIED':
       return { label: 'Signed & Verified', tone: 'green' };
+    case 'TARGET_MISMATCH':
+      return { label: 'Signed for Another Table', tone: 'yellow' };
     case 'UNREGISTERED_SIGNER':
       return { label: 'Unregistered Signer', tone: 'yellow' };
     case 'REVOKED_SIGNER':

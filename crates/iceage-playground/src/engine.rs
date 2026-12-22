@@ -19,7 +19,9 @@ use iceage_core::guardrails::{
     is_review_pending, GuardrailEvalInput, GuardrailRecord, SchemaDiff, SchemaFieldRef,
     TargetGuardrailInput,
 };
-use iceage_core::keyring::{verify_bundle, verify_signature_raw, KeyStatus, Keyring, TrustedKey};
+use iceage_core::keyring::{
+    manifest_targets_table, verify_bundle, verify_signature_raw, KeyStatus, Keyring, TrustedKey,
+};
 use iceage_core::lineage::{
     BlastRadiusReport, LineageGraph, LineageMigrationInput, LineageTableInput,
 };
@@ -1011,14 +1013,25 @@ impl Playground {
 
     /// `SIGNED_VERIFIED` etc. for a code attachment, using the shared signature check and the
     /// same mapping as the native table detail route.
-    pub fn code_status(&self, code: &CodeAttachment) -> &'static str {
-        let packed = match bundle_from_files(&code.files).and_then(|b| b.pack()) {
+    /// A valid signature by a trusted key is `SIGNED_VERIFIED` only when the bundle's manifest
+    /// targets `fqn`; otherwise it is `TARGET_MISMATCH` (same rule as the native DAG).
+    pub fn code_status(&self, fqn: &str, code: &CodeAttachment) -> &'static str {
+        let bundle = match bundle_from_files(&code.files) {
+            Ok(b) => b,
+            Err(_) => return "REVOKED_SIGNER",
+        };
+        let targets_table = bundle
+            .manifest()
+            .map(|m| manifest_targets_table(&m, fqn))
+            .unwrap_or(false);
+        let packed = match bundle.pack() {
             Ok(p) => p,
             Err(_) => return "REVOKED_SIGNER",
         };
         match verify_signature_raw(&packed, &code.properties) {
             Ok(signer) => match self.keyring().get_by_pubkey(&signer) {
                 Some(k) if k.status == KeyStatus::Revoked => "REVOKED_SIGNER",
+                Some(_) if !targets_table => "TARGET_MISMATCH",
                 Some(_) => "SIGNED_VERIFIED",
                 None => "UNREGISTERED_SIGNER",
             },

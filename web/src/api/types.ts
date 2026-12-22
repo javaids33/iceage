@@ -4,6 +4,7 @@ export type ExecProtocol = 'arrow' | 'jsonl' | 'tsv';
 export type KeyStatus = 'ACTIVE' | 'HISTORICAL_VERIFY_ONLY' | 'REVOKED';
 export type CodeStatus =
   | 'SIGNED_VERIFIED'
+  | 'TARGET_MISMATCH'
   | 'UNREGISTERED_SIGNER'
   | 'REVOKED_SIGNER'
   | 'COMPACTION_INHERITED'

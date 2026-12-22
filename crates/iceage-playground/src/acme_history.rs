@@ -85,7 +85,7 @@ impl Playground {
                 t.code_status = if s.summary.contains_key("iceage.backport-source-snapshot") {
                     Some("BACKPORT (data only)".to_string())
                 } else {
-                    Some(self.snapshot_code_status(s).to_string())
+                    Some(self.snapshot_code_status(fqn, s).to_string())
                 };
             }
         }

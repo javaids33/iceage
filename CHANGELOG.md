@@ -54,6 +54,10 @@
 
 - A storage route prefix now matches only on a path boundary. A route for `s3://bucket` used to also
   match `s3://bucket-other/...` and hand that bucket the first route's credentials and endpoint.
+- **A signed bundle copied from another table is no longer shown as verified code.** The commit
+  DAG, the asset tree and the lineage view marked any validly signed bundle `SIGNED_VERIFIED`, even
+  when its manifest targets a different table. They now report `TARGET_MISMATCH` (a warning in the
+  UI), and the DAG no longer previews the bundle's first output when none targets the table.
 
 ## 0.1.2 - 2026-12-21
 

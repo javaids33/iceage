@@ -915,3 +915,14 @@ fn other_routes_respond_with_product_shapes() {
     );
     assert_eq!(s, 200, "{body}");
 }
+
+#[test]
+fn a_bundle_signed_for_another_table_is_a_target_mismatch() {
+    let pg = Playground::new_at("acme", T0).unwrap();
+    let fqn = "marts.orders_revenue";
+    let main = pg.state.tables[fqn].main_snapshot().unwrap().snapshot_id;
+    let (_, code) = pg.find_code(fqn, main).unwrap();
+    assert_eq!(pg.code_status(fqn, code), "SIGNED_VERIFIED");
+    // The same validly signed bundle, copied onto a snapshot of a table it does not target.
+    assert_eq!(pg.code_status("exec.kpi_daily", code), "TARGET_MISMATCH");
+}

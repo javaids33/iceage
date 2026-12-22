@@ -330,6 +330,12 @@ pub struct VerifiedBundle {
     pub key_status: KeyStatus,
 }
 
+/// Whether the manifest declares `target` (exact match, as `verify_bundle` requires). Shared by
+/// the DAG and the server so a signed bundle is only shown as verified for the tables it targets.
+pub fn manifest_targets_table(manifest: &crate::bundle::Manifest, target: &str) -> bool {
+    manifest.targets().iter().any(|t| t == target)
+}
+
 /// Verify bundle bytes + Puffin properties against the keyring, enforcing:
 /// 1. SHA-256 matches payload bytes
 /// 2. Key status check (`REVOKED` always rejected; `HISTORICAL_VERIFY_ONLY` rejected when `require_active` is true; unknown -> `UNREGISTERED_SIGNER`)
@@ -437,7 +443,7 @@ pub fn verify_bundle(
         }
     }
     if let Some(target) = target_table {
-        if !manifest.targets().iter().any(|t| t == target) {
+        if !manifest_targets_table(&manifest, target) {
             return Err(IceAgeError::untrusted(
                 "TARGET_MISMATCH",
                 format!("target table {target:?} is not declared in bundle manifest"),

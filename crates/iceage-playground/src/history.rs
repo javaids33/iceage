@@ -181,7 +181,7 @@ impl Playground {
             t.rows = Some(snap.rows.len() as i64);
             t.snapshot_id = Some(snap.snapshot_id.to_string());
             t.version = snap.summary.get(SUMMARY_VERSION).cloned();
-            t.code_status = Some(self.snapshot_code_status(snap).to_string());
+            t.code_status = Some(self.snapshot_code_status(fqn, snap).to_string());
         }
         t
     }
@@ -416,7 +416,7 @@ impl Playground {
                 .snapshot(id)
                 .ok_or_else(|| format!("{fqn}: snapshot {id} missing"))?;
             if let Some(c) = &s.code {
-                if self.code_status(c) != "SIGNED_VERIFIED" {
+                if self.code_status(fqn, c) != "SIGNED_VERIFIED" {
                     return Err(format!(
                         "{fqn} skipped: code is not signed by a trusted key"
                     ));
