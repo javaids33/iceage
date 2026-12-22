@@ -8,7 +8,11 @@
   substituted from the server environment in any field, so an admin-submitted bundle could copy an
   environment secret into a route endpoint or webhook URL. Placeholders are now honoured only in
   `credentials_json`, `auth_config_json`, webhook `secret` and secret-named keys of `config_json`.
-  Anywhere else the plan and the import fail with the field path before anything is written.
+  Placeholders inside `config_json` strings are accepted only where export would have put one (URI
+  password, Bearer token, whole-value PAT or `whsec_`). Anywhere else the plan and the import fail
+  with the field path before anything is written.
+- **GitOps export no longer blanks raw PAT, `whsec_` and PEM values in non-secret keys.** The
+  placeholder was expanded as a regex replacement template and came out empty.
 
 ## 0.1.2 - 2026-12-21
 

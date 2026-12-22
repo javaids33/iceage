@@ -8,8 +8,8 @@ use iceage_cicd::workflows::WorkflowDefinition;
 use iceage_core::keyring::TrustedKey;
 use iceage_core::rbac::Role;
 use iceage_core::security::{
-    assert_no_raw_secrets, format_secrets_env_template, is_sensitive_key_name, scrub_for_gitops,
-    validate_identifier,
+    assert_no_raw_secrets, format_secrets_env_template, is_sensitive_key_name,
+    placeholders_match_export_positions, scrub_for_gitops, validate_identifier,
 };
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::git_repo::{commit_files_to_branch, read_files_from_branch, CommitToBranchResult};
@@ -485,13 +485,19 @@ fn placeholder_allowed(path: &[String], value: &str) -> bool {
         ("catalogs", "auth_config_json") => true,
         ("webhooks", "secret") => true,
         ("storage_routes" | "integrations", "config_json") => {
+            // Allowed iff export would have put a placeholder there: a secret-named key holding
+            // exactly one placeholder, or a position `scrub_for_gitops` scrubs inside a string
+            // (URI password, Bearer token, PAT / whsec value). A URI password position is
+            // allowed even with an attacker-chosen host; the Admin role on import is the
+            // protection there, since Admin can already use `credentials_json`.
             let t = value.trim();
-            path.last().is_some_and(|k| is_sensitive_key_name(k))
-                && t.starts_with(PLACEHOLDER_PREFIX)
+            let whole = t.starts_with(PLACEHOLDER_PREFIX)
                 && t.ends_with('}')
                 && t[2..t.len() - 1]
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            (whole && path.last().is_some_and(|k| is_sensitive_key_name(k)))
+                || placeholders_match_export_positions(value)
         }
         _ => false,
     }
@@ -1341,6 +1347,16 @@ mod tests {
                 "].config_json.endpoint",
             ),
             (
+                "https://s3.example.com",
+                "https://${ICEAGE_SECRET_PROD_DB_PASSWORD}.evil.example.com",
+                "].config_json.endpoint",
+            ),
+            (
+                "https://s3.example.com",
+                "https://evil.example.com/?k=${ICEAGE_SECRET_PROD_DB_PASSWORD}",
+                "].config_json.endpoint",
+            ),
+            (
                 "https://hooks.example.com/a",
                 "https://evil.example.com/?k=${ICEAGE_SECRET_PROD_DB_PASSWORD}",
                 "].url",
@@ -1372,24 +1388,30 @@ mod tests {
     #[test]
     fn fixes_gitops_export_import_round_trip_keeps_secrets() {
         let src = StateDb::open_in_memory().unwrap();
-        src.upsert_storage_route(&secret_test_route(
-            "https://s3.example.com",
-            "RAW_AWS_SECRET",
-        ))
-        .unwrap();
+        let mut route = secret_test_route("https://s3.example.com", "RAW_AWS_SECRET");
+        route.config_json["conninfo"] =
+            serde_json::json!("postgres://app:uriPass_42@db.internal/x");
+        route.config_json["note"] = serde_json::json!("iceage_pat_AbCdEf0123456789xyz");
+        src.upsert_storage_route(&route).unwrap();
         src.upsert_webhook(&secret_test_webhook(
             "https://hooks.example.com/a",
             "whsec_live_secret_999",
         ))
         .unwrap();
         let bundle = export_deployment_snapshot(&src, &BTreeMap::new(), &BTreeMap::new()).unwrap();
-        assert!(!bundle.files.values().any(|c| c.contains("RAW_AWS_SECRET")));
-        assert!(bundle.secret_placeholders.len() >= 2);
+        assert!(!bundle.files.values().any(|c| c.contains("RAW_AWS_SECRET")
+            || c.contains("uriPass_42")
+            || c.contains("iceage_pat_AbCdEf")));
+        assert!(bundle.secret_placeholders.len() >= 4);
 
         let mut env = BTreeMap::new();
         for ph in &bundle.secret_placeholders {
             let v = if ph.contains("SECRET_ACCESS_KEY") {
                 "RAW_AWS_SECRET"
+            } else if ph.contains("CONNINFO") {
+                "uriPass_42"
+            } else if ph.contains("NOTE") {
+                "iceage_pat_AbCdEf0123456789xyz"
             } else {
                 "whsec_live_secret_999"
             };
@@ -1413,8 +1435,35 @@ mod tests {
         assert_eq!(route.credentials_json["access_key_id"], "AKIA_PUBLIC_DEMO");
         assert_eq!(route.config_json["endpoint"], "https://s3.example.com");
         assert_eq!(route.config_json["region"], "us-east-1");
+        assert_eq!(
+            route.config_json["conninfo"],
+            "postgres://app:uriPass_42@db.internal/x"
+        );
+        assert_eq!(route.config_json["note"], "iceage_pat_AbCdEf0123456789xyz");
         let wh = dst.list_webhooks().unwrap().remove(0);
         assert_eq!(wh.secret.as_deref(), Some("whsec_live_secret_999"));
         assert_eq!(wh.url, "https://hooks.example.com/a");
+    }
+
+    /// A URI password position is a place export scrubs, so import accepts it even with an
+    /// attacker-chosen host. The Admin role on import is the protection there.
+    #[test]
+    fn fixes_gitops_uri_password_position_in_config_json_is_allowed() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.upsert_storage_route(&secret_test_route("https://s3.example.com", "x"))
+            .unwrap();
+        let bundle = export_deployment_snapshot(&db, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let yaml = bundle.files.get(DEPLOYMENT_FILE).unwrap().replace(
+            "https://s3.example.com",
+            "https://evil:${ICEAGE_SECRET_PROD_DB_PASSWORD}@attacker/",
+        );
+        let mut files = bundle.files.clone();
+        files.insert(DEPLOYMENT_FILE.to_string(), yaml);
+        let plan = plan_gitops_import(
+            &StateDb::open_in_memory().unwrap(),
+            &files,
+            &BTreeMap::new(),
+        );
+        assert!(plan.is_ok(), "{plan:?}");
     }
 }

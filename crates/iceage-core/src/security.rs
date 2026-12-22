@@ -300,7 +300,7 @@ pub fn scrub_for_gitops(
                     .entry(var_name.clone())
                     .or_insert_with(|| "PEM private key material".to_string());
                 scrubbed = PEM_PRIVATE_KEY_RE
-                    .replace_all(&scrubbed, format!("${{{var_name}}}"))
+                    .replace_all(&scrubbed, regex::NoExpand(&format!("${{{var_name}}}")))
                     .into_owned();
             }
             if URI_CRED_RE.is_match(&scrubbed) {
@@ -334,7 +334,7 @@ pub fn scrub_for_gitops(
                     .entry(var_name.clone())
                     .or_insert_with(|| "IceAge Personal Access Token".to_string());
                 scrubbed = PAT_RAW_RE
-                    .replace_all(&scrubbed, format!("${{{var_name}}}"))
+                    .replace_all(&scrubbed, regex::NoExpand(&format!("${{{var_name}}}")))
                     .into_owned();
             }
             if WHSEC_RAW_RE.is_match(&scrubbed) {
@@ -347,7 +347,7 @@ pub fn scrub_for_gitops(
                     .entry(var_name.clone())
                     .or_insert_with(|| "Webhook HMAC signing secret".to_string());
                 scrubbed = WHSEC_RAW_RE
-                    .replace_all(&scrubbed, format!("${{{var_name}}}"))
+                    .replace_all(&scrubbed, regex::NoExpand(&format!("${{{var_name}}}")))
                     .into_owned();
             }
             if BEARER_RE.is_match(&scrubbed) {
@@ -376,6 +376,50 @@ pub fn scrub_for_gitops(
         }
         other => other.clone(),
     }
+}
+
+/// Whether every `${ICEAGE_SECRET_*}` placeholder in `value` is in a position where
+/// `scrub_for_gitops` would have put one on export. Used by GitOps import for non-secret-keyed
+/// strings, so import accepts exactly what export produces.
+///
+/// Each placeholder is swapped for a high-entropy dummy and the string is run through
+/// `scrub_for_gitops`; the placeholder is allowed only if the dummy does not survive. A plain
+/// dummy covers URI passwords (`scheme://user:<here>@host`) and `Bearer <here>`. PAT-
+/// and `whsec_`-shaped dummies are tried only when the placeholder is the whole value, because
+/// those patterns match anywhere and would otherwise allow a placeholder in any position.
+///
+/// Known limit: a URI password position is allowed even when the host is attacker-chosen
+/// (`https://evil:${ICEAGE_SECRET_X}@attacker/`). Export would scrub the same position, and an
+/// Admin importing a bundle can already put a placeholder in `credentials_json`, so the Admin
+/// role boundary, not this check, is the protection against that.
+pub fn placeholders_match_export_positions(value: &str) -> bool {
+    const OPEN: &str = "${ICEAGE_SECRET_";
+    const DUMMY: &str = "Zq9xK2mP7vL4nR8tW3yBd6HcF5";
+    let mut from = 0;
+    while let Some(rel) = value[from..].find(OPEN) {
+        let start = from + rel;
+        let Some(end_rel) = value[start..].find('}') else {
+            return false;
+        };
+        let end = start + end_rel + 1;
+        let whole = start == 0 && end == value.len();
+        let mut shapes = vec![DUMMY.to_string()];
+        if whole {
+            shapes.push(format!("iceage_pat_{DUMMY}"));
+            shapes.push(format!("whsec_{DUMMY}"));
+        }
+        let ok = shapes.iter().any(|dummy| {
+            let probe = format!("{}{}{}", &value[..start], dummy, &value[end..]);
+            let mut vars = BTreeMap::new();
+            let out = scrub_for_gitops(&serde_json::Value::String(probe), "probe", &mut vars);
+            !out.as_str().unwrap_or_default().contains(dummy.as_str())
+        });
+        if !ok {
+            return false;
+        }
+        from = end;
+    }
+    true
 }
 
 /// Format collected GitOps secret placeholders into a `.env.example` template.
