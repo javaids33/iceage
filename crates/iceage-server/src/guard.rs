@@ -1527,4 +1527,199 @@ mod router_tests {
             .unwrap();
         assert_eq!(resp.status(), S::OK);
     }
+
+    // -------------------------------------------------------------------------------------
+    // Review (review/server-cicd). Tests named `bug_*` reproduce a defect and are ignored so
+    // the suite stays green.
+    // -------------------------------------------------------------------------------------
+
+    async fn dev_server() -> (String, u16, AppState, TempDir) {
+        let tmp = TempDir::new().unwrap();
+        let state = AppState::init(tmp.path().to_path_buf(), None).unwrap();
+        assert_eq!(state.auth_config.mode, AuthMode::DevHeader);
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), addr.port(), state, tmp)
+    }
+
+    /// DNS rebinding: a page on `http://rebind.attacker.example:<port>` whose name now resolves
+    /// to 127.0.0.1 sends `Origin` and `Host` that match each other, so `cross_origin_refusal`
+    /// treats it as same-origin and, in `dev_header` mode, the write runs as the local admin.
+    /// The loopback-only bind does not help: the browser is on the loopback side.
+    #[tokio::test]
+    #[ignore = "bug: cross_origin_refusal trusts Host; a DNS-rebound page writes as local admin"]
+    async fn bug_dns_rebinding_passes_cross_origin_check_in_dev_mode() {
+        let (base, port, state, _tmp) = dev_server().await;
+        let rebound = format!("rebind.attacker.example:{port}");
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/api/scheduler/pause"))
+            .header("host", &rebound)
+            .header("origin", format!("http://{rebound}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        let paused = state.scheduler.is_paused();
+        assert_eq!(
+            resp.status(),
+            S::FORBIDDEN,
+            "foreign Host accepted (scheduler paused: {paused})"
+        );
+        assert!(!paused);
+    }
+
+    /// Webhook URLs are returned verbatim by `GET /api/webhooks`, which any token (Viewer) may
+    /// call. The DTO masks `secret`, and integrations mask URL credentials, but a webhook URL's
+    /// userinfo password is shown in clear.
+    #[tokio::test]
+    #[ignore = "bug: GET /api/webhooks shows URL credentials to viewers"]
+    async fn bug_webhook_url_credentials_visible_to_viewer() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/webhooks",
+                &admin,
+                serde_json::json!({
+                    "name": "ops",
+                    "url": "https://svc:hunter2@hooks.example.invalid/notify",
+                    "secret": "hmac-secret",
+                }),
+            )
+            .await;
+        assert_eq!(s, S::OK);
+        let (s, body) = srv
+            .send("GET", "/api/webhooks", &viewer, serde_json::Value::Null)
+            .await;
+        assert_eq!(s, S::OK);
+        let text = body.to_string();
+        assert!(!text.contains("hmac-secret"), "secret field is masked");
+        assert!(
+            !text.contains("hunter2"),
+            "viewer sees the URL password: {text}"
+        );
+    }
+
+    /// An admin's `expires_in_days` large enough to overflow `DateTime + Duration` panics the
+    /// handler (the connection is dropped) instead of returning 400.
+    #[tokio::test]
+    #[ignore = "bug: create_token_handler panics on an out-of-range expires_in_days"]
+    async fn bug_token_expiry_overflow_panics() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        let resp = srv
+            .client
+            .post(format!("{}/api/auth/tokens", srv.base))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({"name": "ci", "expires_in_days": 100_000_000_i64}))
+            .send()
+            .await;
+        match resp {
+            Ok(r) => assert_eq!(r.status(), S::BAD_REQUEST),
+            Err(e) => panic!("handler panicked and dropped the connection: {e}"),
+        }
+    }
+
+    /// Route × role matrix: every role below a policy's floor is refused by the guard (403,
+    /// role refusal, before the handler), for every listed route and method.
+    #[tokio::test]
+    async fn every_role_below_each_policy_floor_is_refused() {
+        let srv = enforced_server().await;
+        let tokens: Vec<(Role, String)> = [Role::Viewer, Role::Engineer, Role::Approver]
+            .into_iter()
+            .map(|r| {
+                (
+                    r,
+                    token_for(&srv.state, &format!("matrix-{}", r.as_str()), r),
+                )
+            })
+            .collect();
+        let catalogs_before = srv.state.db.list_catalogs().unwrap().len();
+        let paused_before = srv.state.scheduler.is_paused();
+        let mut checked = 0;
+        for p in ROUTE_POLICIES {
+            for (role, tok) in &tokens {
+                if *role >= p.min_role {
+                    continue;
+                }
+                let (s, body) = srv
+                    .send(p.method, &concrete(p.path), tok, serde_json::json!({}))
+                    .await;
+                assert_eq!(s, S::FORBIDDEN, "{} {} as {role}: {body}", p.method, p.path);
+                let reason = body["error"].as_str().unwrap_or_default();
+                assert!(
+                    reason.contains("requires at least"),
+                    "{} {} as {role}: refused for the wrong reason: {body}",
+                    p.method,
+                    p.path
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 60, "only {checked} combinations checked");
+        assert_eq!(srv.state.db.list_catalogs().unwrap().len(), catalogs_before);
+        assert_eq!(srv.state.scheduler.is_paused(), paused_before);
+    }
+
+    /// Path spellings that are not the registered route (trailing slash, double slash, case,
+    /// percent-encoded letters) and unregistered methods on a listed route never reach a
+    /// state-changing handler.
+    #[tokio::test]
+    async fn path_and_method_variants_do_not_reach_state_changing_handlers() {
+        let srv = enforced_server().await;
+        let admin = token_for(&srv.state, "ada", Role::Admin);
+        for path in [
+            "/api/scheduler/pause/",
+            "//api/scheduler/pause",
+            "/api//scheduler/pause",
+            "/API/scheduler/pause",
+            "/api/Scheduler/pause",
+            "/api/scheduler/%70ause",
+        ] {
+            // Non-`/api/` spellings (such as `/API/..`) get the SPA fallback; what matters is
+            // that the pause handler never ran.
+            let (s, body) = srv.send("POST", path, &admin, serde_json::json!({})).await;
+            assert!(body.get("paused").is_none(), "POST {path} -> {s} {body}");
+            assert!(
+                !srv.state.scheduler.is_paused(),
+                "POST {path} paused the scheduler"
+            );
+        }
+        for method in ["PUT", "PATCH", "DELETE", "GET"] {
+            let (s, _) = srv
+                .send(
+                    method,
+                    "/api/scheduler/pause",
+                    &admin,
+                    serde_json::json!({}),
+                )
+                .await;
+            assert!(!s.is_success(), "{method} /api/scheduler/pause -> {s}");
+            assert!(!srv.state.scheduler.is_paused());
+        }
+        // Every listed path refuses state-changing methods it does not register.
+        let listed: std::collections::BTreeSet<(&str, &str)> =
+            ROUTE_POLICIES.iter().map(|p| (p.method, p.path)).collect();
+        for p in ROUTE_POLICIES {
+            for m in ["POST", "PUT", "PATCH", "DELETE"] {
+                if listed.contains(&(m, p.path)) {
+                    continue;
+                }
+                let (s, _) = srv
+                    .send(m, &concrete(p.path), &admin, serde_json::json!({}))
+                    .await;
+                assert!(
+                    s == S::FORBIDDEN || s == S::METHOD_NOT_ALLOWED,
+                    "{m} {} -> {s}",
+                    p.path
+                );
+            }
+        }
+    }
 }

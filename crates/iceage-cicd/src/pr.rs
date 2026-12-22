@@ -3747,4 +3747,389 @@ mod tests {
             }
         );
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Review (review/server-cicd): fixtures and tests for PR state races and merge gating.
+    // Tests named `bug_*` reproduce a defect and are ignored so the suite stays green.
+    // ---------------------------------------------------------------------------------------
+
+    struct ReviewFx {
+        db: Arc<StateDb>,
+        alerts: AlertEngine,
+        hooks: HookEngine,
+        workflows: WorkflowEngine,
+        rest: IcebergRestClient,
+        router: StorageRouter,
+        kr: Keyring,
+        sk: ed25519_dalek::SigningKey,
+    }
+
+    const REVIEW_T: &str = "mart.orders_out";
+
+    impl ReviewFx {
+        /// `raw.orders` and `mart.orders_out` on main, the target carrying signed code v1.
+        async fn new() -> Option<Self> {
+            if !iceage_exec::polyglot::available_runtimes().await.python {
+                return None;
+            }
+            let db = Arc::new(StateDb::open_in_memory().unwrap());
+            let (rest_url, _st) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+            let mut kr = Keyring::default();
+            let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+            let fx = Self {
+                alerts: AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]),
+                hooks: HookEngine::new(db.clone()),
+                workflows: WorkflowEngine::new(db.clone()),
+                db,
+                rest: IcebergRestClient::new(&rest_url, "none", serde_json::json!({})),
+                router: StorageRouter::default()
+                    .with_memory_store("s3://othersite/", Arc::new(InMemory::new())),
+                kr,
+                sk: signing_key_from_hex(&priv_hex).unwrap(),
+            };
+            let in1 = write_arrow_snapshot(
+                &fx.rest,
+                &fx.router,
+                "raw.orders",
+                Some("main"),
+                &[id_val_batch(&[1, 2, 3])],
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            let b1 = make_filter_bundle("1.0.0", REVIEW_T, None);
+            let p1 = sign_bundle(&b1, &fx.sk).unwrap();
+            let main1 = write_arrow_snapshot(
+                &fx.rest,
+                &fx.router,
+                REVIEW_T,
+                Some("main"),
+                &[id_val_batch(&[1, 2, 3])],
+                p1.clone(),
+            )
+            .await
+            .unwrap();
+            let mut blob = p1;
+            blob.insert("inputs".into(), serde_json::json!({"src": in1}).to_string());
+            attach_code(
+                &fx.rest,
+                &fx.router,
+                REVIEW_T,
+                main1,
+                b1.pack().unwrap(),
+                blob,
+            )
+            .await
+            .unwrap();
+            Some(fx)
+        }
+
+        fn ctx(&self) -> CicdContext<'_> {
+            CicdContext {
+                db: self.db.clone(),
+                catalog_id: "site-b",
+                rest: &self.rest,
+                router: &self.router,
+                sail: None,
+                keyring: &self.kr,
+                plugins: None,
+                alerts: &self.alerts,
+                hooks: &self.hooks,
+                workflows: &self.workflows,
+                polyglot: PolyglotConfig::from_env(true),
+            }
+        }
+
+        /// Opens a PR whose code drops order 2.
+        async fn open(&self) -> PrDetails {
+            let b2 = make_filter_bundle("2.0.0", REVIEW_T, Some(2));
+            let p2 = sign_bundle(&b2, &self.sk).unwrap();
+            open_pr(
+                &self.ctx(),
+                OpenPrRequest {
+                    title: "Drop order 2".into(),
+                    description: String::new(),
+                    author: "alice".into(),
+                    payload: b2.pack().unwrap(),
+                    signed_props: p2,
+                    branch_name: None,
+                    git_repo_id: None,
+                    git_ref: None,
+                    git_commit_sha: None,
+                    is_ab_trial: false,
+                    check_reproduces: false,
+                    lineage_override: None,
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn main_of(&self, fqn: &str) -> Option<i64> {
+            self.rest
+                .load_table_fqn(fqn)
+                .await
+                .unwrap()
+                .metadata
+                .current_snapshot()
+                .map(|s| s.snapshot_id)
+        }
+    }
+
+    /// A read of the PR list (`GET /api/prs`, `GET /api/prs/{id}`) calls `refresh_out_of_date`
+    /// with the row it read before awaiting the catalog. If a merge finishes in that window, the
+    /// refresh writes its stale copy back: the MERGED PR becomes OUT_OF_DATE, `merged_at` is
+    /// cleared, and after "Update branch" the same PR merges a second time.
+    #[tokio::test]
+    #[ignore = "bug: refresh_out_of_date blind-upserts a stale PR row and reopens a merged PR"]
+    async fn bug_pr_read_refresh_reopens_merged_pr() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        assert_eq!(opened.pr.status, PR_READY);
+        // The GET handler has read the row and is awaiting the catalog...
+        let read_by_get = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        // ...while the merge completes.
+        let merged = merge_pr(&fx.ctx(), &opened.pr.id).await.unwrap();
+        assert_eq!(merged.status, PR_MERGED);
+        let main_after_merge = fx.main_of(REVIEW_T).await;
+        // The GET finishes with its stale copy.
+        let _ = refresh_out_of_date(&fx.db, &fx.rest, read_by_get)
+            .await
+            .unwrap();
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert_eq!(
+            stored.status, PR_MERGED,
+            "a read-path refresh overwrote a merged PR (now {}, merged_at {:?})",
+            stored.status, stored.merged_at
+        );
+        // Consequence when the above holds: the PR can be rebuilt and merged again.
+        let again = update_pr_branch(&fx.ctx(), &opened.pr.id).await;
+        assert!(again.is_err(), "a merged PR must not be rebuilt");
+        assert_eq!(fx.main_of(REVIEW_T).await, main_after_merge);
+    }
+
+    /// `update_pr_branch` checks that the PR is open, drops its branch, and only then waits for
+    /// the table lock (inside `build_and_evaluate`). Unlike `merge_pr` it does not re-read the PR
+    /// once the lock is held, so a merge that finishes while it waits is overwritten: the PR is
+    /// stored as open again with its approvals.
+    #[tokio::test]
+    #[ignore = "bug: update_pr_branch does not re-check PR status after waiting for the table lock"]
+    async fn bug_update_branch_overwrites_pr_merged_while_it_waited() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        let branch = opened.pr.branch_name.clone();
+        // Someone holds the table (as a merge does).
+        let guard =
+            crate::table_lock::lock_tables(fx.rest.base_url(), &[REVIEW_T.to_string()]).await;
+        let id = opened.pr.id.clone();
+        let update = async {
+            let ctx = fx.ctx();
+            update_pr_branch(&ctx, &id).await
+        };
+        let finish_merge = async {
+            // Wait until the update has read the PR and dropped its branch (it is now blocked
+            // on the lock), then record the merge that the lock holder completed.
+            for _ in 0..200 {
+                let refs = fx
+                    .rest
+                    .load_table_fqn(REVIEW_T)
+                    .await
+                    .unwrap()
+                    .metadata
+                    .refs
+                    .clone();
+                if !refs.contains_key(&branch) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let mut pr = fx.db.get_pull_request(&id).unwrap().unwrap();
+            pr.status = PR_MERGED.to_string();
+            pr.merged_at = Some(Utc::now().to_rfc3339());
+            fx.db.upsert_pull_request(&pr).unwrap();
+            drop(guard);
+        };
+        let (res, ()) = tokio::join!(update, finish_merge);
+        let stored = fx.db.get_pull_request(&opened.pr.id).unwrap().unwrap();
+        assert_eq!(
+            stored.status,
+            PR_MERGED,
+            "update_pr_branch reopened a PR merged while it waited (result ok={})",
+            res.is_ok()
+        );
+    }
+
+    /// A `pull_request` workflow failed, so the PR is CHECKS_FAILING, yet `merge_pr` only checks
+    /// that the status is "open" and re-evaluates guardrails (which do not include workflow
+    /// results). The failing CI run does not block the merge.
+    #[tokio::test]
+    #[ignore = "bug: merge_pr ignores failed pull_request workflows (workflows_passed)"]
+    async fn bug_merge_ignores_failed_pr_workflow() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        // A required CI workflow whose plugin step cannot run (no plugin executor): it fails.
+        fx.workflows
+            .upsert_workflow_yaml(
+                "name: required-ci\non:\n  pull_request: {}\njobs:\n  ci:\n    steps:\n      - name: lint\n        uses: plugin/linter/check\n",
+                Some(".iceage/workflows/ci.yaml"),
+                true,
+            )
+            .unwrap();
+        let opened = fx.open().await;
+        let summary: PrDiffSummary =
+            serde_json::from_value(opened.pr.diff_summary_json.clone()).unwrap();
+        assert!(
+            !summary.workflows_passed,
+            "precondition: the workflow failed"
+        );
+        assert_eq!(opened.pr.status, PR_CHECKS_FAILING);
+        let res = merge_pr(&fx.ctx(), &opened.pr.id).await;
+        assert!(
+            res.is_err(),
+            "a PR whose CI workflow failed was merged: status {:?}",
+            res.map(|p| p.status)
+        );
+    }
+
+    /// The branch-age guardrail says "rebase/recheck required", and `update_pr_branch` rebuilds
+    /// the branch and extends `expires_at`, but `merge_pr` (and `approve_pr`) measure the age from
+    /// `pr.created_at`, which an update never changes. A PR older than `max_branch_age_hours`
+    /// (24h by default) can never merge, even right after "Update branch" reported READY.
+    #[tokio::test]
+    #[ignore = "bug: branch age is measured from PR creation, so update-branch cannot clear it"]
+    async fn bug_branch_age_not_reset_by_update_branch() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        let opened = fx.open().await;
+        // The same PR, opened 30 hours ago (`upsert_pull_request` keeps `created_at` on
+        // conflict, so the aged copy is stored under its own id; it owns the same branch).
+        let mut aged = opened.pr.clone();
+        aged.id = "pr-aged".into();
+        aged.number = 999;
+        aged.created_at = (Utc::now() - Duration::hours(30)).to_rfc3339();
+        fx.db.upsert_pull_request(&aged).unwrap();
+        let updated = update_pr_branch(&fx.ctx(), &aged.id).await.unwrap();
+        assert_eq!(
+            updated.pr.status, PR_READY,
+            "update-branch reports the PR ready"
+        );
+        let res = merge_pr(&fx.ctx(), &aged.id).await;
+        assert!(
+            res.is_ok(),
+            "freshly rebuilt branch refused for age: {:?}",
+            res.err().map(|e| e.to_string())
+        );
+    }
+
+    /// Approval state machine on stored records (no catalog needed): every terminal state
+    /// refuses an approval and leaves the row alone; every open state accepts one; approving
+    /// twice does not add a second approval; self-approval is refused whatever the case or
+    /// surrounding spaces when the policy requires an independent approver.
+    #[test]
+    fn approval_state_machine_on_stored_prs() {
+        let db = StateDb::open_in_memory().unwrap();
+        crate::guardrails::upsert_guardrail(
+            &db,
+            crate::guardrails::UpsertGuardrailRequest {
+                scope: "global".into(),
+                require_signed_bundle: true,
+                require_active_signer: false,
+                require_gates_pass: true,
+                schema_change_policy: "allow".into(),
+                max_row_delta_percent: None,
+                require_git_clean: false,
+                max_branch_age_hours: 24,
+                require_approvals: 1,
+                require_independent_approver: true,
+            },
+        )
+        .unwrap();
+        let now = Utc::now().to_rfc3339();
+        let record = |n: i64, status: &str| PullRequestRecord {
+            id: format!("pr-sm-{n}"),
+            number: n,
+            title: "t".into(),
+            description: "".into(),
+            catalog_id: "site-a".into(),
+            author: "alice".into(),
+            status: status.into(),
+            branch_name: format!("pr_{n}"),
+            targets_json: serde_json::json!(["mart.revenue"]),
+            base_snapshots_json: serde_json::json!({}),
+            head_snapshots_json: serde_json::json!({}),
+            bundle_sha256: "abc".into(),
+            git_repo_id: None,
+            git_ref: None,
+            git_commit_sha: None,
+            diff_summary_json: serde_json::json!({}),
+            blast_radius_json: serde_json::json!({}),
+            approvals_json: serde_json::json!([]),
+            expires_at: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            merged_at: None,
+        };
+        let states = [
+            PR_READY,
+            PR_AWAITING_REVIEW,
+            PR_CHECKS_FAILING,
+            PR_OUT_OF_DATE,
+            PR_MERGED,
+            PR_CLOSED,
+            PR_REJECTED,
+        ];
+        for (i, status) in states.iter().enumerate() {
+            let pr = record(i as i64 + 1, status);
+            db.upsert_pull_request(&pr).unwrap();
+            for me in ["alice", " Alice ", "ALICE"] {
+                let err = approve_pr(&db, &pr.id, me).unwrap_err();
+                if is_open_status(status) {
+                    assert!(
+                        matches!(err, IceAgeError::Forbidden(_)),
+                        "{status} {me:?}: {err:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(err, IceAgeError::Conflict(_)),
+                        "{status} {me:?}: {err:?}"
+                    );
+                }
+            }
+            let res = approve_pr(&db, &pr.id, "bob");
+            let stored = db.get_pull_request(&pr.id).unwrap().unwrap();
+            if is_open_status(status) {
+                res.unwrap();
+                let again = approve_pr(&db, &pr.id, " bob ").unwrap();
+                assert_eq!(
+                    approver_names(&again.approvals_json),
+                    vec!["bob"],
+                    "{status}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(IceAgeError::Conflict(_))),
+                    "{status}: {res:?}"
+                );
+                assert_eq!(stored.status, *status, "a refused approval changed the row");
+                assert!(
+                    approver_names(&stored.approvals_json).is_empty(),
+                    "{status}"
+                );
+            }
+        }
+        assert!(matches!(
+            approve_pr(&db, "pr-sm-1", "  "),
+            Err(IceAgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            approve_pr(&db, "pr-missing", "bob"),
+            Err(IceAgeError::NotFound(_))
+        ));
+    }
 }
