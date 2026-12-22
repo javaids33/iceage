@@ -2039,6 +2039,7 @@ for l in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
                 max_branch_age_hours: 24,
                 require_approvals: 0,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
