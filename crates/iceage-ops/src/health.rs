@@ -1667,4 +1667,223 @@ mod tests {
         assert_eq!(tick3_alerts.len(), tick1_count);
         assert_eq!(deliveries.load(Ordering::SeqCst), tick1_deliveries + 1);
     }
+
+    fn health_ctx<'a>(
+        db: &Arc<StateDb>,
+        rest: &'a IcebergRestClient,
+        router: &'a StorageRouter,
+        kr: &'a Keyring,
+        alerts: &'a AlertEngine,
+        now: DateTime<Utc>,
+    ) -> HealthEvalContext<'a> {
+        HealthEvalContext {
+            db: db.clone(),
+            catalog_id: "site-a",
+            rest,
+            router,
+            sail: None,
+            keyring: kr,
+            alerts,
+            now: Some(now),
+        }
+    }
+
+    /// Release tags (`create_tag`, e.g. `release_v1_0`) are long-lived by design; only branches
+    /// can be "stale".
+    #[tokio::test]
+    #[ignore = "bug: health counts Iceberg tags as stale branches (no ref_type check)"]
+    async fn bug_health_flags_release_tags_as_stale_branches() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://warehouse/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 20, 0).unwrap();
+        let recent_ms = (now - Duration::minutes(2)).timestamp_millis();
+        let tag_ms = (now - Duration::days(30)).timestamp_millis();
+        let mut meta = build_signed_mv_meta(
+            &router,
+            "mart.tagged",
+            &priv_hex,
+            None,
+            None,
+            &[100],
+            &[recent_ms],
+            Some(("release_v1_0", tag_ms)),
+        )
+        .await;
+        meta.refs.get_mut("release_v1_0").unwrap().ref_type = "tag".into();
+        let rest_url =
+            spawn_health_mock_rest(HashMap::from([("mart.tagged".to_string(), meta)])).await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+
+        let summary = evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, now))
+            .await
+            .unwrap();
+        let rec = &summary.assets[0];
+        assert_eq!(rec.stale_branches_count, 0, "a tag is not a stale branch");
+        assert_eq!(rec.maintenance_score, 100);
+    }
+
+    /// The "Asset health degraded" title embeds the score, and dedup keys on the title, so every
+    /// score change opens another alert (and webhook) for the same asset while the first is open.
+    #[tokio::test]
+    #[ignore = "bug: degraded-score alert re-fires on every score change (score is in the dedup title)"]
+    async fn bug_health_degraded_alert_refires_when_score_changes() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://warehouse/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let last = Utc.with_ymd_and_hms(2026, 12, 20, 6, 0, 0).unwrap();
+        let last_ms = last.timestamp_millis();
+        // Hourly schedule + a 90% volume drop keeps the score under 70 on both ticks.
+        let meta = build_signed_mv_meta(
+            &router,
+            "mart.decaying",
+            &priv_hex,
+            Some("0 * * * *"),
+            None,
+            &[1000, 1010, 990, 100],
+            &[last_ms - 3000, last_ms - 2000, last_ms - 1000, last_ms],
+            None,
+        )
+        .await;
+        let rest_url =
+            spawn_health_mock_rest(HashMap::from([("mart.decaying".to_string(), meta)])).await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+
+        let t1 = last + Duration::minutes(130); // lag ratio ~2.2 -> freshness 45
+        let t2 = last + Duration::minutes(250); // lag ratio ~4.2 -> freshness 20
+        let s1 = evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, t1))
+            .await
+            .unwrap();
+        let s2 = evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, t2))
+            .await
+            .unwrap();
+        assert!(s1.assets[0].score < 70 && s2.assets[0].score < 70);
+        assert_ne!(s1.assets[0].score, s2.assets[0].score);
+
+        let degraded: Vec<_> = alerts
+            .list_alerts(Some("OPEN"))
+            .unwrap()
+            .into_iter()
+            .filter(|a| {
+                a.title
+                    .starts_with("Asset health degraded on mart.decaying")
+            })
+            .collect();
+        assert_eq!(
+            degraded.len(),
+            1,
+            "one open degraded alert per asset, got: {:?}",
+            degraded.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
+    }
+
+    /// An unreachable catalog must not read as a perfectly healthy one.
+    #[tokio::test]
+    #[ignore = "bug: catalog listing errors are swallowed; an unreachable catalog scores 100/100"]
+    async fn bug_health_unreachable_catalog_reports_healthy() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone());
+        let router = StorageRouter::default();
+        let kr = Keyring::default();
+        // Bind then drop, so the port refuses connections.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let rest = IcebergRestClient::new(format!("http://{dead}"), "none", serde_json::json!({}));
+        let res =
+            evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, Utc::now()))
+                .await;
+        match res {
+            Err(_) => {}
+            Ok(s) => panic!(
+                "unreachable catalog reported total_assets={} average_score={}",
+                s.total_assets, s.average_score
+            ),
+        }
+    }
+
+    /// Pins the severity contract: a snapshot that claims code but lost its Puffin file is
+    /// critical (and alerts); a code snapshot that was merely expired is a warning.
+    #[tokio::test]
+    async fn stripped_stats_is_critical_and_expired_code_snapshot_is_warning() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let mem = Arc::new(InMemory::new());
+        let router = StorageRouter::default().with_memory_store("s3://warehouse/", mem);
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 20, 0).unwrap();
+        let ts = (now - Duration::minutes(2)).timestamp_millis();
+
+        // Stripped: the main snapshot carries table-code.sha256 but its statistics entry is gone.
+        let mut stripped = build_signed_mv_meta(
+            &router,
+            "mart.stripped",
+            &priv_hex,
+            None,
+            None,
+            &[5],
+            &[ts],
+            None,
+        )
+        .await;
+        stripped.statistics.clear();
+        stripped.snapshots[0]
+            .summary
+            .additional_properties
+            .insert("table-code.sha256".into(), "ab".repeat(32));
+
+        // Expired: main is a `replace` whose code-carrying parent has been expired away.
+        let mut expired = build_signed_mv_meta(
+            &router,
+            "mart.expired",
+            &priv_hex,
+            None,
+            None,
+            &[5],
+            &[ts],
+            None,
+        )
+        .await;
+        expired.statistics.clear();
+        expired.snapshots[0].summary.operation = Some("replace".into());
+        expired.snapshots[0].parent_snapshot_id = Some(42);
+
+        let rest_url = spawn_health_mock_rest(HashMap::from([
+            ("mart.stripped".to_string(), stripped),
+            ("mart.expired".to_string(), expired),
+        ]))
+        .await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let summary = evaluate_catalog_health(&health_ctx(&db, &rest, &router, &kr, &alerts, now))
+            .await
+            .unwrap();
+
+        let issue = |fqn: &str, code: &str| -> Option<String> {
+            let rec = summary.assets.iter().find(|a| a.asset_fqn == fqn)?;
+            rec.issues_json.as_array()?.iter().find_map(|i| {
+                (i["code"] == code).then(|| i["severity"].as_str().unwrap_or("").to_string())
+            })
+        };
+        assert_eq!(
+            issue("mart.stripped", "stripped_stats").as_deref(),
+            Some("critical")
+        );
+        assert_eq!(
+            issue("mart.expired", "expired_code_snapshot").as_deref(),
+            Some("warning")
+        );
+        let open = alerts.list_alerts(Some("OPEN")).unwrap();
+        assert!(open
+            .iter()
+            .any(|a| a.title == "Stripped Puffin statistics on mart.stripped"
+                && a.severity == "critical"));
+    }
 }

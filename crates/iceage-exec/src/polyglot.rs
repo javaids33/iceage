@@ -984,4 +984,279 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             .unwrap_err();
         assert!(matches!(err, IceAgeError::SandboxUnavailable(_)));
     }
+
+    fn exec_bundle(runtime: &str, entry: &str, code: &[u8], schema: &str) -> Bundle {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "manifest.json".into(),
+            format!(
+                r#"{{"name":"t","version":"1.0.0","kind":"exec","runtime":"{runtime}","protocol":"jsonl","entrypoint":"{entry}","target":"iot.out","inputs":{{}},"output_schema":{schema}}}"#
+            )
+            .into_bytes(),
+        );
+        files.insert(entry.into(), code.to_vec());
+        Bundle::new(files).unwrap()
+    }
+
+    /// Writes a fake `docker` that answers `info`/`rm`, records the `run` argv, and prints one
+    /// JSONL row. Returns (program path, argv log path).
+    fn fake_docker(dir: &Path) -> (PathBuf, PathBuf) {
+        let log = dir.join("docker_argv.log");
+        #[cfg(windows)]
+        let prog = {
+            let p = dir.join("fake_docker.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\nif \"%1\"==\"info\" exit /b 0\r\nif \"%1\"==\"rm\" exit /b 0\r\necho %*>>\"{}\"\r\necho {{\"a\":1}}\r\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("fake_docker.sh");
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = info ] && exit 0\n[ \"$1\" = rm ] && exit 0\necho \"$@\" >> '{}'\necho '{{\"a\":1}}'\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        (prog, log)
+    }
+
+    async fn container_argv() -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let (prog, log) = fake_docker(tmp.path());
+        let bundle = exec_bundle("python", "run.py", b"print(1)", r#"{"a":"int64"}"#);
+        let cfg = PolyglotConfig {
+            docker_command: prog.to_string_lossy().into_owned(),
+            allow_dev_fallback: false,
+            force_dev_fallback: false,
+            ..PolyglotConfig::default()
+        };
+        let res = execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(res.sandbox_mode, SandboxMode::ContainerIsolated);
+        assert_eq!(res.batches[0].num_rows(), 1);
+        // cmd.exe quotes some arguments; compare without quotes.
+        std::fs::read_to_string(&log).unwrap().replace('"', "")
+    }
+
+    /// Every hardening flag reaches `docker run`, the only env var is IN_DIR, both mounts are
+    /// read-only, and the command is the fixed interpreter + /code/<entrypoint>.
+    #[tokio::test]
+    async fn container_run_passes_every_hardening_flag() {
+        let argv = container_argv().await;
+        for flag in [
+            "run",
+            "--rm",
+            "--label iceage.exec=1",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--memory=512m",
+            "--cpus=1",
+            "--pids-limit=64",
+            "--tmpfs /tmp:rw,noexec,nosuid,size=64m",
+            ":/in:ro",
+            ":/code:ro",
+            "-e IN_DIR=/in",
+            "-w /code",
+            "python:3.12-slim python -I /code/run.py",
+        ] {
+            assert!(
+                argv.contains(flag),
+                "missing {flag:?} in docker argv: {argv}"
+            );
+        }
+        assert_eq!(
+            argv.matches(" -e ").count(),
+            1,
+            "only IN_DIR may be passed: {argv}"
+        );
+        assert!(!argv.contains("--privileged") && !argv.contains("docker.sock"));
+    }
+
+    /// Without `--user`, the bundle runs as the image's default user: root (uid 0) for the
+    /// default python/node/debian images.
+    #[tokio::test]
+    #[ignore = "bug: container sandbox runs bundle code as root (no --user flag)"]
+    async fn bug_container_runs_as_root_without_user_flag() {
+        let argv = container_argv().await;
+        assert!(
+            argv.contains("--user") || argv.contains(" -u "),
+            "no --user in docker argv: {argv}"
+        );
+    }
+
+    /// The 64 MiB cap is checked only after the child exits and all output is in memory, so a
+    /// child can stream unbounded stdout (and stderr, which has no cap) into the host process
+    /// until the timeout fires.
+    #[tokio::test]
+    #[ignore = "bug: MAX_OUTPUT_BYTES is enforced after buffering everything; stdout/stderr unbounded"]
+    async fn bug_output_cap_not_enforced_while_child_runs() {
+        if find_host_binary(&["python", "python3"]).is_none() {
+            return;
+        }
+        let code = b"import sys, time\nsys.stdout.write('x' * (65 * 1024 * 1024))\nsys.stdout.flush()\ntime.sleep(60)\n";
+        let bundle = exec_bundle("python", "run.py", code, r#"{"a":"string"}"#);
+        let cfg = PolyglotConfig {
+            allow_dev_fallback: true,
+            force_dev_fallback: true,
+            timeout_secs: 10,
+            ..PolyglotConfig::default()
+        };
+        let start = std::time::Instant::now();
+        let err = execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds") && start.elapsed() < Duration::from_secs(8),
+            "cap should stop the run as soon as it is exceeded; got {err:?} after {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A run whose future is dropped (client disconnect, cancelled task) kills only the
+    /// `docker run` client; the container has no timeout of its own and keeps running.
+    /// Needs Docker and the python:3.12-slim image. Cleans up the containers it finds.
+    #[tokio::test]
+    #[ignore = "bug: dropping an in-flight container run orphans the container (no in-container timeout, no label sweep)"]
+    async fn bug_cancelled_container_run_leaves_container_running() {
+        if !docker_available().await {
+            return;
+        }
+        let tag = "iceage-review-exec-py:orphan-test";
+        let ok = std::process::Command::new("docker")
+            .args(["tag", "python:3.12-slim", tag])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let bundle = exec_bundle(
+            "python",
+            "run.py",
+            b"import time\nwhile True: time.sleep(1)\n",
+            r#"{"a":"string"}"#,
+        );
+        let cfg = PolyglotConfig {
+            python_image: tag.into(),
+            timeout_secs: 300,
+            ..PolyglotConfig::from_env(false)
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(8),
+            execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let ps = std::process::Command::new("docker")
+            .args(["ps", "-q", "--filter", &format!("ancestor={tag}")])
+            .output()
+            .unwrap();
+        let ids: Vec<String> = String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        for id in &ids {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", id])
+                .output();
+        }
+        let _ = std::process::Command::new("docker")
+            .args(["rmi", tag])
+            .output();
+        assert!(ids.is_empty(), "orphaned containers still running: {ids:?}");
+    }
+
+    /// int32 columns take `i64 as i32`: 3_000_000_000 is written as -1_294_967_296.
+    #[test]
+    #[ignore = "bug: JSONL int32 coercion truncates out-of-range values silently"]
+    fn bug_jsonl_int32_overflow_wraps_silently() {
+        let mut spec = BTreeMap::new();
+        spec.insert("n".to_string(), "int32".to_string());
+        let schema = parse_output_schema(&spec).unwrap().unwrap();
+        let res = parse_output(b"{\"n\":3000000000}\n", "jsonl", Some(&schema));
+        match res {
+            Err(_) => {}
+            Ok(b) => {
+                let v = b[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .unwrap()
+                    .value(0);
+                panic!("3000000000 accepted into int32 as {v}");
+            }
+        }
+    }
+
+    /// Values that do not fit the declared type become plausible-looking data instead of an
+    /// error: a float epoch becomes 1970-01-01, "maybe"/0.5 become false.
+    #[test]
+    #[ignore = "bug: JSONL timestamp/date/bool coercions map bad values to 0/false silently"]
+    fn bug_jsonl_lossy_coercions_are_silent() {
+        let cases: [(&str, &str, &[u8]); 4] = [
+            ("ts", "timestamp", b"{\"ts\":1.7e15}\n"),
+            ("d", "date", b"{\"d\":19000.5}\n"),
+            ("b", "bool", b"{\"b\":\"maybe\"}\n"),
+            ("b", "bool", b"{\"b\":0.5}\n"),
+        ];
+        let mut accepted = Vec::new();
+        for (col, ty, line) in cases {
+            let spec = BTreeMap::from([(col.to_string(), ty.to_string())]);
+            let schema = parse_output_schema(&spec).unwrap().unwrap();
+            if parse_output(line, "jsonl", Some(&schema)).is_ok() {
+                accepted.push(format!("{ty}: {}", String::from_utf8_lossy(line).trim()));
+            }
+        }
+        assert!(accepted.is_empty(), "silently coerced: {accepted:?}");
+    }
+
+    #[test]
+    fn jsonl_protocol_rejects_malformed_output_and_keeps_declared_types() {
+        let spec = BTreeMap::from([
+            ("id".to_string(), "int64".to_string()),
+            ("name".to_string(), "string".to_string()),
+        ]);
+        let schema = parse_output_schema(&spec).unwrap().unwrap();
+        // Not JSON, not an object, non-UTF-8, wrong type: all errors, never partial output.
+        assert!(parse_output(b"{\"id\":1}\nnot json\n", "jsonl", Some(&schema)).is_err());
+        assert!(parse_output(b"[1,2]\n", "jsonl", Some(&schema)).is_err());
+        assert!(parse_output(b"\xff\xfe\n", "jsonl", Some(&schema)).is_err());
+        assert!(parse_output(b"{\"id\":\"x\"}\n", "jsonl", Some(&schema)).is_err());
+        assert!(parse_output(b"{\"id\":1.5}\n", "jsonl", Some(&schema)).is_err());
+        // Huge single line parses; extra keys are dropped; missing keys are null.
+        let big = format!(
+            "{{\"id\":7,\"name\":\"{}\",\"extra\":1}}\n{{}}\n",
+            "y".repeat(4 << 20)
+        );
+        let b = parse_output(big.as_bytes(), "jsonl", Some(&schema)).unwrap();
+        assert_eq!(b[0].num_rows(), 2);
+        assert_eq!(b[0].num_columns(), 2);
+        assert_eq!(b[0].column_by_name("id").unwrap().null_count(), 1);
+        // Unknown output_schema types are refused up front.
+        let bad = BTreeMap::from([("x".to_string(), "decimal".to_string())]);
+        assert!(parse_output_schema(&bad).is_err());
+        // Empty output without a schema is an error, with a schema an empty batch.
+        assert!(parse_output(b"", "jsonl", None).is_err());
+        assert_eq!(
+            parse_output(b"\n", "jsonl", Some(&schema)).unwrap()[0].num_rows(),
+            0
+        );
+    }
 }

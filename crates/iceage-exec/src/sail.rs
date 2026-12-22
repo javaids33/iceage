@@ -2102,6 +2102,62 @@ mod tests {
         .is_ok());
     }
 
+    /// Spark's lexer ends a `--` comment at `\r` as well as `\n`
+    /// (`SIMPLE_COMMENT: '--' ('\\\n' | ~[\r\n])* '\r'? '\n'?`); the guard only stops at `\n`,
+    /// so a `;` after `\r` is "inside a comment" to the guard but live SQL to the engine.
+    #[test]
+    #[ignore = "bug: multi-statement guard treats CR as part of a -- comment; Spark lexer does not"]
+    fn bug_semicolon_guard_misses_cr_terminated_line_comment() {
+        let inputs = BTreeMap::from([("orders".to_string(), "raw.orders".to_string())]);
+        let pins = BTreeMap::from([("orders".to_string(), 7_i64)]);
+        let res = render_bound_sql(
+            "SELECT * FROM {{orders}} -- note\r; DROP TABLE raw.orders",
+            &inputs,
+            &pins,
+        );
+        assert!(res.is_err(), "rendered: {:?}", res.unwrap());
+    }
+
+    #[test]
+    fn render_bound_sql_fuzz_cases_never_leak_raw_placeholders_or_identifiers() {
+        let inputs = BTreeMap::from([
+            ("orders".to_string(), "raw.orders".to_string()),
+            ("bad".to_string(), "raw.orders; DROP".to_string()),
+            ("tick".to_string(), "raw.`x`".to_string()),
+        ]);
+        let pins = BTreeMap::from([
+            ("orders".to_string(), 7_i64),
+            ("bad".to_string(), 1),
+            ("tick".to_string(), 1),
+        ]);
+        for q in [
+            "SELECT * FROM {{bad}}",
+            "SELECT * FROM {{tick}}",
+            "SELECT * FROM {{{orders}}}",
+            "SELECT * FROM {{ord ers}}",
+            "SELECT * FROM {{../orders}}",
+            "SELECT * FROM {{}}",
+            "SELECT '{{orders}' FROM {{orders}}",
+            "SELECT 1 /* ; */ ; SELECT 2",
+            "SELECT 'it''s' ; DROP TABLE x",
+            "SELECT `a;b` FROM {{orders}};",
+        ] {
+            assert!(
+                render_bound_sql(q, &inputs, &pins).is_err(),
+                "accepted: {q:?}"
+            );
+        }
+        for q in [
+            "SELECT 1 /* ; */ FROM {{orders}}",
+            "SELECT 'a;b', \"c;d\", `e;f` FROM {{orders}}",
+            "SELECT 'it\\'s;' FROM {{ orders }}",
+        ] {
+            let out = render_bound_sql(q, &inputs, &pins).unwrap();
+            assert!(out.contains("raw.orders VERSION AS OF 7"), "{out}");
+            assert!(out.starts_with("SELECT * FROM (\n") && out.ends_with("\n) AS transform"));
+        }
+    }
+
     #[test]
     fn arrow_native_gates_and_sail_not_configured_for_sql_assert() {
         let schema = Arc::new(arrow::datatypes::Schema::new(vec![

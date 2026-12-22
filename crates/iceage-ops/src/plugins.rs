@@ -1264,4 +1264,18 @@ print(json.dumps(resp))
         assert!(err.to_string().contains("timed out"), "err={err}");
         assert!(start.elapsed() < Duration::from_secs(5));
     }
+
+    /// A gate plugin that reports failing checks but omits `status` must not pass the gate:
+    /// `evaluate_all_gates` only fails a plugin gate when `status != "passed"`.
+    #[test]
+    #[ignore = "bug: missing JSON-RPC result.status defaults to \"passed\" even when checks failed"]
+    fn bug_plugin_failed_checks_without_status_pass_gate() {
+        let raw = r#"{"jsonrpc":"2.0","id":"1","result":{"checks":[{"name":"row_count","ok":false,"detail":"0 rows"}]}}"#;
+        let resp = parse_jsonrpc_action_response("p", raw).unwrap();
+        assert!(resp.checks.iter().any(|c| !c.ok));
+        assert_ne!(
+            resp.status, "passed",
+            "failed checks reported as a passing gate"
+        );
+    }
 }
