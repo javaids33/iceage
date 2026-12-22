@@ -1580,7 +1580,10 @@ mod tests {
         let dst = StateDb::open_in_memory().unwrap();
         let res = apply_gitops_import(&dst, &bundle.files, &env, false).unwrap();
         assert!(
-            !res.plan.missing_secrets.iter().any(|m| m.contains("WEBHOOK")),
+            !res.plan
+                .missing_secrets
+                .iter()
+                .any(|m| m.contains("WEBHOOK")),
             "{:?}",
             res.plan.missing_secrets
         );
