@@ -54,7 +54,12 @@ pub struct PolyglotConfig {
     pub allow_dev_fallback: bool,
     pub force_dev_fallback: bool,
     pub timeout_secs: u64,
+    /// `uid:gid` the container runs as. Defaults to 65534:65534 (nobody:nogroup), never root.
+    pub container_user: String,
 }
+
+/// Unprivileged default for `--user`.
+pub const DEFAULT_CONTAINER_USER: &str = "65534:65534";
 
 impl Default for PolyglotConfig {
     fn default() -> Self {
@@ -85,8 +90,36 @@ impl PolyglotConfig {
             allow_dev_fallback: allow_dev_fallback_arg || force_dev,
             force_dev_fallback: force_dev,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            container_user: std::env::var("ICEAGE_CONTAINER_USER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CONTAINER_USER.to_string()),
         }
     }
+}
+
+/// Makes the staged dirs and files readable by a container user that is not the host owner.
+/// `tempdir` creates mode 0700, which an unprivileged container uid could not traverse.
+/// Everything is mounted read-only, so world-read (no write) is enough. No-op off unix: Docker
+/// Desktop bind mounts on Windows/macOS are permissive.
+#[cfg(unix)]
+fn make_world_readable(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(root)?;
+    if meta.is_dir() {
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))?;
+        for entry in std::fs::read_dir(root)? {
+            make_world_readable(&entry?.path())?;
+        }
+    } else {
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o644))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_world_readable(_root: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +258,7 @@ pub async fn execute_polyglot(
     };
 
     let (sandbox_mode, warning, stdout, stderr) = if use_container {
+        make_world_readable(temp_root.path())?;
         let (out, err) = run_in_container(runtime, entry_name, &in_dir, &code_dir, config).await?;
         (SandboxMode::ContainerIsolated, None, out, err)
     } else {
@@ -313,6 +347,8 @@ async fn run_in_container(
         &deadline_label,
         "--network=none",
         "--read-only",
+        "--user",
+        &config.container_user,
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--memory=512m",
@@ -326,6 +362,10 @@ async fn run_in_container(
         &code_mount,
         "-e",
         "IN_DIR=/in",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
         "-w",
         "/code",
         image,
@@ -1317,6 +1357,9 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             "--label iceage.exec=1",
             "--network=none",
             "--read-only",
+            "--user 65534:65534",
+            "-e HOME=/tmp",
+            "-e PYTHONDONTWRITEBYTECODE=1",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--memory=512m",
@@ -1336,8 +1379,8 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
         }
         assert_eq!(
             argv.matches(" -e ").count(),
-            1,
-            "only IN_DIR may be passed: {argv}"
+            3,
+            "only IN_DIR, HOME and PYTHONDONTWRITEBYTECODE may be passed: {argv}"
         );
         assert!(!argv.contains("--privileged") && !argv.contains("docker.sock"));
     }
@@ -1345,13 +1388,57 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
     /// Without `--user`, the bundle runs as the image's default user: root (uid 0) for the
     /// default python/node/debian images.
     #[tokio::test]
-    #[ignore = "bug: container sandbox runs bundle code as root (no --user flag)"]
     async fn bug_container_runs_as_root_without_user_flag() {
         let argv = container_argv().await;
         assert!(
             argv.contains("--user") || argv.contains(" -u "),
             "no --user in docker argv: {argv}"
         );
+    }
+
+    /// `container_user` reaches `--user`, and the default is never root.
+    #[tokio::test]
+    async fn fixes_container_user_is_configurable() {
+        assert_eq!(DEFAULT_CONTAINER_USER, "65534:65534");
+        let tmp = tempfile::tempdir().unwrap();
+        let (prog, log) = fake_docker(tmp.path());
+        let bundle = exec_bundle("python", "run.py", b"print(1)", r#"{"a":"int64"}"#);
+        let cfg = PolyglotConfig {
+            docker_command: prog.to_string_lossy().into_owned(),
+            container_user: "1234:5678".into(),
+            ..PolyglotConfig::default()
+        };
+        execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap();
+        let argv = std::fs::read_to_string(&log).unwrap().replace('"', "");
+        assert!(argv.contains("--user 1234:5678"), "argv: {argv}");
+    }
+
+    /// Real Docker: the bundle runs as a non-root uid and its normal output still arrives.
+    #[tokio::test]
+    async fn fixes_container_bundle_runs_as_non_root_and_can_write_output() {
+        let cfg = PolyglotConfig::default();
+        if !docker_available_with(&cfg.docker_command).await {
+            return;
+        }
+        let code = b"import os, json\nprint(json.dumps({'uid': os.getuid()}))\n";
+        let bundle = exec_bundle("python", "run.py", code, r#"{"uid":"int64"}"#);
+        let cfg = PolyglotConfig {
+            allow_dev_fallback: false,
+            force_dev_fallback: false,
+            ..cfg
+        };
+        let res = execute_polyglot(&bundle, None, &BTreeMap::new(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(res.sandbox_mode, SandboxMode::ContainerIsolated);
+        let col = res.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("int64 column");
+        assert_ne!(col.value(0), 0, "bundle ran as root");
     }
 
     /// The 64 MiB cap is checked only after the child exits and all output is in memory, so a
