@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The JSONL output protocol no longer wraps out-of-range int32 values or turns bad boolean, date and timestamp values into 0, false or 1970-01-01. Such values now fail the run with an error naming the column, row and value.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

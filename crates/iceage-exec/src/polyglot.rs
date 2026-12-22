@@ -677,111 +677,70 @@ fn build_batch_from_json_rows(
             }
             DataType::Int64 => {
                 let mut b = Int64Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_i64_val(v)?),
+                        Some(v) => b.append_value(with_ctx(parse_i64_val_raw(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Int32 => {
                 let mut b = Int32Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_i64_val(v)? as i32),
+                        Some(v) => b.append_value(with_ctx(parse_i32_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Float64 => {
                 let mut b = Float64Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_f64_val(v)?),
+                        Some(v) => b.append_value(with_ctx(parse_f64_val_raw(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Float32 => {
                 let mut b = Float32Builder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(v) => b.append_value(parse_f64_val(v)? as f32),
+                        Some(v) => b.append_value(with_ctx(parse_f32_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Boolean => {
                 let mut b = BooleanBuilder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(serde_json::Value::Bool(v)) => b.append_value(*v),
-                        Some(serde_json::Value::String(s)) => {
-                            let lower = s.to_lowercase();
-                            b.append_value(matches!(lower.as_str(), "true" | "1" | "yes"));
-                        }
-                        Some(serde_json::Value::Number(n)) => {
-                            b.append_value(n.as_i64().unwrap_or(0) != 0);
-                        }
-                        Some(other) => {
-                            return Err(IceAgeError::TransformFailed(format!(
-                                "cannot parse boolean from {other:?}"
-                            )))
-                        }
+                        Some(v) => b.append_value(with_ctx(parse_bool_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Date32 => {
                 let mut b = Date32Builder::new();
-                let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(serde_json::Value::Number(n)) => {
-                            b.append_value(n.as_i64().unwrap_or(0) as i32)
-                        }
-                        Some(serde_json::Value::String(s)) => {
-                            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| {
-                                IceAgeError::TransformFailed(format!("invalid date {s:?}: {e}"))
-                            })?;
-                            b.append_value((d - epoch).num_days() as i32);
-                        }
-                        Some(other) => {
-                            return Err(IceAgeError::TransformFailed(format!(
-                                "invalid date value {other:?}"
-                            )))
-                        }
+                        Some(v) => b.append_value(with_ctx(parse_date_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
             }
             DataType::Timestamp(_, _) => {
                 let mut b = TimestampMicrosecondBuilder::new();
-                for r in rows {
+                for (ri, r) in rows.iter().enumerate() {
                     match r.get(name) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
-                        Some(serde_json::Value::Number(n)) => {
-                            b.append_value(n.as_i64().unwrap_or(0))
-                        }
-                        Some(serde_json::Value::String(s)) => {
-                            let dt = DateTime::parse_from_rfc3339(s).map_err(|e| {
-                                IceAgeError::TransformFailed(format!(
-                                    "invalid timestamp {s:?}: {e}"
-                                ))
-                            })?;
-                            b.append_value(dt.timestamp_micros());
-                        }
-                        Some(other) => {
-                            return Err(IceAgeError::TransformFailed(format!(
-                                "invalid timestamp value {other:?}"
-                            )))
-                        }
+                        Some(v) => b.append_value(with_ctx(parse_timestamp_val(v), name, ri, v)?),
                     }
                 }
                 Arc::new(b.finish()) as arrow::array::ArrayRef
@@ -813,33 +772,104 @@ fn build_batch_from_json_rows(
         .map_err(|e| IceAgeError::TransformFailed(format!("output batch build failed: {e}")))
 }
 
-fn parse_i64_val(v: &serde_json::Value) -> Result<i64> {
+/// Attach column, 1-based row number and the (truncated) offending value to a conversion error.
+fn with_ctx<T>(
+    r: std::result::Result<T, String>,
+    col: &str,
+    row: usize,
+    v: &serde_json::Value,
+) -> Result<T> {
+    r.map_err(|msg| {
+        let mut shown = v.to_string();
+        if shown.chars().count() > 64 {
+            shown = shown.chars().take(64).collect::<String>() + "...";
+        }
+        IceAgeError::TransformFailed(format!(
+            "column {col:?} row {}: {msg} (value {shown})",
+            row + 1
+        ))
+    })
+}
+
+fn parse_i32_val(v: &serde_json::Value) -> std::result::Result<i32, String> {
+    let n = parse_i64_val_raw(v)?;
+    i32::try_from(n).map_err(|_| format!("{n} is out of range for int32"))
+}
+
+fn parse_f32_val(v: &serde_json::Value) -> std::result::Result<f32, String> {
+    let n = parse_f64_val_raw(v)?;
+    let f = n as f32;
+    if n.is_finite() && f.is_infinite() {
+        return Err(format!("{n} is out of range for float32"));
+    }
+    Ok(f)
+}
+
+fn parse_bool_val(v: &serde_json::Value) -> std::result::Result<bool, String> {
     match v {
+        serde_json::Value::Bool(b) => Ok(*b),
+        serde_json::Value::String(s) => match s.to_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err("cannot parse boolean from string".to_string()),
+        },
         serde_json::Value::Number(n) => n
             .as_i64()
-            .ok_or_else(|| IceAgeError::TransformFailed(format!("invalid int64 {n}"))),
-        serde_json::Value::String(s) => s
-            .trim()
-            .parse::<i64>()
-            .map_err(|e| IceAgeError::TransformFailed(format!("invalid int64 {s:?}: {e}"))),
-        other => Err(IceAgeError::TransformFailed(format!(
-            "expected int64, got {other:?}"
-        ))),
+            .map(|i| i != 0)
+            .ok_or_else(|| "cannot parse boolean from non-integer number".to_string()),
+        _ => Err("cannot parse boolean".to_string()),
     }
 }
 
-fn parse_f64_val(v: &serde_json::Value) -> Result<f64> {
+fn parse_date_val(v: &serde_json::Value) -> std::result::Result<i32, String> {
+    match v {
+        serde_json::Value::Number(n) => {
+            let d = n
+                .as_i64()
+                .ok_or_else(|| "date day count must be an integer".to_string())?;
+            i32::try_from(d).map_err(|_| format!("{d} is out of range for date"))
+        }
+        serde_json::Value::String(s) => {
+            let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|e| format!("invalid date: {e}"))?;
+            i32::try_from((d - epoch).num_days()).map_err(|_| "date out of range".to_string())
+        }
+        _ => Err("invalid date value".to_string()),
+    }
+}
+
+fn parse_timestamp_val(v: &serde_json::Value) -> std::result::Result<i64, String> {
     match v {
         serde_json::Value::Number(n) => n
-            .as_f64()
-            .ok_or_else(|| IceAgeError::TransformFailed(format!("invalid float64 {n}"))),
+            .as_i64()
+            .ok_or_else(|| "timestamp micros must be an integer".to_string()),
+        serde_json::Value::String(s) => DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.timestamp_micros())
+            .map_err(|e| format!("invalid timestamp: {e}")),
+        _ => Err("invalid timestamp value".to_string()),
+    }
+}
+
+fn parse_i64_val_raw(v: &serde_json::Value) -> std::result::Result<i64, String> {
+    match v {
+        serde_json::Value::Number(n) => n.as_i64().ok_or_else(|| format!("invalid int64 {n}")),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|e| format!("invalid int64: {e}")),
+        _ => Err("expected integer".to_string()),
+    }
+}
+
+fn parse_f64_val_raw(v: &serde_json::Value) -> std::result::Result<f64, String> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| format!("invalid float64 {n}")),
         serde_json::Value::String(s) => s
             .trim()
             .parse::<f64>()
-            .map_err(|e| IceAgeError::TransformFailed(format!("invalid float64 {s:?}: {e}"))),
-        other => Err(IceAgeError::TransformFailed(format!(
-            "expected float64, got {other:?}"
-        ))),
+            .map_err(|e| format!("invalid float64: {e}")),
+        _ => Err("expected number".to_string()),
     }
 }
 
@@ -1185,7 +1215,6 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
 
     /// int32 columns take `i64 as i32`: 3_000_000_000 is written as -1_294_967_296.
     #[test]
-    #[ignore = "bug: JSONL int32 coercion truncates out-of-range values silently"]
     fn bug_jsonl_int32_overflow_wraps_silently() {
         let mut spec = BTreeMap::new();
         spec.insert("n".to_string(), "int32".to_string());
@@ -1208,7 +1237,6 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
     /// Values that do not fit the declared type become plausible-looking data instead of an
     /// error: a float epoch becomes 1970-01-01, "maybe"/0.5 become false.
     #[test]
-    #[ignore = "bug: JSONL timestamp/date/bool coercions map bad values to 0/false silently"]
     fn bug_jsonl_lossy_coercions_are_silent() {
         let cases: [(&str, &str, &[u8]); 4] = [
             ("ts", "timestamp", b"{\"ts\":1.7e15}\n"),
