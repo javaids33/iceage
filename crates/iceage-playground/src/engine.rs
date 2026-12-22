@@ -1775,6 +1775,13 @@ impl Playground {
                 pr.number
             )));
         }
+        if !is_open_status(&pr.status) {
+            return Err(IceAgeError::Conflict(format!(
+                "PR #{} is already {}",
+                pr.number,
+                pr.status.to_ascii_lowercase()
+            )));
+        }
         for t in &pr.targets {
             let _ = self.drop_branch(t, &pr.branch_name);
         }

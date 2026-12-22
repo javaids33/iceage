@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The in-browser playground now applies the server's rule for closing PRs: an Engineer may close or reject only PRs they opened (403 `FORBIDDEN`, recorded as a denial), Approver and Admin may close any, and closing a PR that is already closed or rejected is refused with 409. Before, the playground let an Engineer close anyone's PR.
 - Native writes now fail, naming the column, when a value does not fit the table's column type (for example an int64 that overflows an int, or text going into a long). Before, such values were stored as NULL.
 - Native writes to a table with a struct, list or map column (at any depth) are now refused with `UNSUPPORTED_TABLE` before anything is written. Before, a string was written under the nested column's field id, which no engine could read.
 - Reading a position delete file with a NULL `file_path` or `pos`, or a `pos` that does not fit int64, is now an error. Before, such rows were skipped or cast to NULL.
