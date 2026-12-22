@@ -270,7 +270,7 @@ fn restore_masked_url_credentials(prev_str: &str, new_str: &str) -> String {
         }
     }
     // Also support libpq-style key=value DSN strings containing `password=***`
-    let pw_re = regex::Regex::new(r"(?i)\b(password\s*=\s*)([^\s]+)").unwrap();
+    let pw_re = regex::Regex::new(r"(?i)\b(password\s*=\s*)('(?:\\.|[^'\\])*'|[^\s]+)").unwrap();
     if new_str.contains("password=***") || new_str.contains("PASSWORD=***") {
         if let Some(caps) = pw_re.captures(prev_str) {
             if let Some(prev_pw) = caps.get(2).map(|m| m.as_str()) {
@@ -3296,6 +3296,9 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         use std::str::FromStr;
         for pw in [
             "a b",
+            "a+b",
+            "café",
+            "p a'ss\\w\"d",
             "it's",
             "back\\slash",
             "x@y",
@@ -3336,12 +3339,59 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         }
     }
 
+    #[test]
+    fn fixes_dsn_redaction_handles_quoted_values() {
+        let pw = "p a'ss\\w\"d";
+        let cfg = serde_json::json!({"host": "db.internal", "database": "app"});
+        let creds = serde_json::json!({"user": "svc", "password": pw});
+        let dsn = build_postgres_conn_str(&cfg, &creds).unwrap();
+        let frags = ["p a", "\\'ss", "w\"d"];
+        let clean = |out: &str| {
+            for f in frags {
+                assert!(!out.contains(f), "fragment {f:?} leaked: {out}");
+            }
+        };
+
+        let masked = redact_secrets(&dsn);
+        clean(&masked);
+        assert!(masked.contains("password=***"), "{masked}");
+        assert_eq!(restore_masked_url_credentials(&dsn, &masked), dsn);
+
+        let j = mask_url_creds_in_json(&serde_json::json!({"dsn": dsn}));
+        let m = j["dsn"].as_str().unwrap();
+        clean(m);
+        assert_eq!(restore_masked_url_credentials(&dsn, m), dsn);
+
+        let mut vars = std::collections::BTreeMap::new();
+        let scrubbed = iceage_core::security::scrub_for_gitops(
+            &serde_json::json!({"config": {"dsn": dsn}}),
+            "",
+            &mut vars,
+        );
+        clean(&scrubbed.to_string());
+
+        let url = build_mysql_url(&cfg, &creds).unwrap();
+        clean(&redact_secrets(&url));
+        // The consumer: mysql_async percent-decodes userinfo.
+        let opts = mysql_async::Opts::from_url(&url).unwrap();
+        assert_eq!(opts.pass(), Some(pw));
+        assert_eq!(opts.user(), Some("svc"));
+    }
+
     fn percent_encoding_decode(s: &str) -> String {
-        // Decode with Url's own form decoder: "k=<value>" yields the value, '+' kept literal.
-        let input = format!("k={}", s.replace('+', "%2B"));
-        url::form_urlencoded::parse(input.as_bytes())
-            .next()
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default()
+        // Plain %XX decoding, as MySQL clients do for userinfo: '+' stays literal.
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
     }
 }
