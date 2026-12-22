@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-#[cfg(not(windows))]
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -147,11 +146,12 @@ impl StorageRouter {
         &self.routes
     }
 
-    /// Find longest matching route prefix for a URI.
+    /// Find longest matching route prefix for a URI. A prefix matches only on a path boundary,
+    /// so `s3://bucket` does not match `s3://bucket-other/...`.
     pub fn match_route(&self, uri: &str) -> Option<&StorageRouteConfig> {
         self.routes
             .iter()
-            .filter(|r| uri.starts_with(&r.prefix))
+            .filter(|r| prefix_matches(uri, &r.prefix))
             .max_by_key(|r| r.prefix.len())
     }
 
@@ -162,7 +162,7 @@ impl StorageRouter {
         if let Some((_, store)) = self
             .memory_stores
             .iter()
-            .filter(|(prefix, _)| uri.starts_with(prefix.as_str()))
+            .filter(|(prefix, _)| prefix_matches(uri, prefix.as_str()))
             .max_by_key(|(prefix, _)| prefix.len())
         {
             let obj_path = uri_to_object_path(uri)?;
@@ -179,45 +179,19 @@ impl StorageRouter {
             return Ok((store, obj_path));
         }
 
-        // Built-in fallbacks for file:// and memory:// when no explicit route is configured
+        // `file://` is never resolved implicitly: table locations come from catalog metadata that
+        // any catalog writer controls. Local files need a `local` route whose prefix is a
+        // `file://` path; access is confined to that route's root.
         if uri.starts_with("file://") {
-            let url = Url::parse(uri)
-                .map_err(|e| IceAgeError::Storage(format!("invalid file URI {uri:?}: {e}")))?;
-            let fs_path = url
-                .to_file_path()
-                .map_err(|_| IceAgeError::Storage(format!("cannot map file URI {uri:?}")))?;
-            #[cfg(windows)]
-            let (store_root, rel_str) = {
-                // On Windows, root at drive/parent so ObjectPath never contains ':'
-                if let Some(parent) = fs_path.parent() {
-                    let name = fs_path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    (parent.to_path_buf(), name)
-                } else {
-                    (fs_path.clone(), String::new())
-                }
-            };
-            #[cfg(not(windows))]
-            let (store_root, rel_str) = {
-                let root = PathBuf::from("/");
-                let rel = fs_path
-                    .strip_prefix(&root)
-                    .unwrap_or(&fs_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                (root, rel)
-            };
-
-            let store = LocalFileSystem::new_with_prefix(store_root)
-                .map_err(|e| IceAgeError::Storage(format!("local store init failed: {e}")))?;
-            let obj_path = ObjectPath::from(rel_str);
-            return Ok((Arc::new(store), obj_path));
+            return Err(IceAgeError::Storage(format!(
+                "no storage route matches {uri:?}: local files are not served by default. \
+                 To allow them, add a storage route with provider \"local\" and a \
+                 file:// prefix covering this path (for example prefix \"file:///data/warehouse\", \
+                 config {{\"root_path\": \"/data/warehouse\"}})"
+            )));
         }
-
         Err(IceAgeError::Storage(format!(
-            "no storage_route configured matching URI {uri:?}"
+            "no storage route matches {uri:?}: configure one whose prefix covers this URI"
         )))
     }
 
@@ -257,7 +231,7 @@ impl StorageRouter {
         let base_prefix = if !self
             .memory_stores
             .iter()
-            .any(|(prefix, _)| prefix_uri.starts_with(prefix.as_str()))
+            .any(|(prefix, _)| prefix_matches(prefix_uri, prefix.as_str()))
         {
             if let Some(route) = self.match_route(prefix_uri) {
                 if matches!(route.provider, StorageProvider::Local) {
@@ -307,13 +281,73 @@ fn uri_to_object_path(uri: &str) -> Result<ObjectPath> {
         .map_err(|e| IceAgeError::Storage(format!("invalid object path in {uri:?}: {e}")))
 }
 
+/// True when `uri` is under `prefix` on a path boundary: equal to it, or the prefix ends with `/`,
+/// or the next character is `/`.
+fn prefix_matches(uri: &str, prefix: &str) -> bool {
+    uri.starts_with(prefix)
+        && (uri.len() == prefix.len()
+            || prefix.ends_with('/')
+            || uri[prefix.len()..].starts_with('/'))
+}
+
+/// Root directory of a local route: `config_json.root_path`, else the path in its `file://` prefix.
+fn local_root(route: &StorageRouteConfig) -> Result<PathBuf> {
+    if let Some(root) = cfg_str(&route.config_json, "root_path") {
+        return Ok(PathBuf::from(root));
+    }
+    if route.prefix.starts_with("file://") {
+        if let Ok(path) = Url::parse(&route.prefix).and_then(|u| {
+            u.to_file_path()
+                .map_err(|_| url::ParseError::InvalidDomainCharacter)
+        }) {
+            return Ok(path);
+        }
+    }
+    Err(IceAgeError::Storage(format!(
+        "local storage route {:?} needs config_json.root_path or a file:// prefix",
+        route.name
+    )))
+}
+
 fn local_rel_path(route: &StorageRouteConfig, uri: &str) -> Result<ObjectPath> {
     let stripped = uri
         .strip_prefix(&route.prefix)
         .unwrap_or(uri)
         .trim_start_matches('/');
-    ObjectPath::parse(stripped)
-        .map_err(|e| IceAgeError::Storage(format!("invalid local object path in {uri:?}: {e}")))
+    // `ObjectPath::parse` rejects `.`, `..` and empty segments, so the path cannot climb out.
+    let rel = ObjectPath::parse(stripped)
+        .map_err(|e| IceAgeError::Storage(format!("invalid local object path in {uri:?}: {e}")))?;
+    ensure_within_root(&local_root(route)?, &rel, uri)?;
+    Ok(rel)
+}
+
+/// Refuse a path whose nearest existing ancestor resolves (through symlinks) outside `root`.
+fn ensure_within_root(root: &FsPath, rel: &ObjectPath, uri: &str) -> Result<()> {
+    let root = std::fs::canonicalize(root).map_err(|e| {
+        IceAgeError::Storage(format!("local root {} unusable: {e}", root.display()))
+    })?;
+    let mut probe = root.clone();
+    for part in rel.parts() {
+        probe.push(part.as_ref());
+    }
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(_) => break,
+            Err(_) => {
+                if !probe.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    let real = std::fs::canonicalize(&probe).unwrap_or(probe);
+    if real.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(IceAgeError::Storage(format!(
+            "{uri:?} resolves outside the local route root"
+        )))
+    }
 }
 
 fn cfg_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -440,12 +474,7 @@ pub fn build_store_from_route(
             Ok(Arc::new(store))
         }
         StorageProvider::Local => {
-            let root_path = cfg_str(&route.config_json, "root_path").ok_or_else(|| {
-                IceAgeError::Storage(format!(
-                    "local storage route {:?} missing config_json.root_path",
-                    route.name
-                ))
-            })?;
+            let root_path = local_root(route)?;
             let store = LocalFileSystem::new_with_prefix(root_path)
                 .map_err(|e| IceAgeError::Storage(format!("local store init failed: {e}")))?;
             Ok(Arc::new(store))

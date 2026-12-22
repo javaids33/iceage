@@ -39,6 +39,21 @@
   multi-memory is turned off. WASI plugins in `iceage-ops` now share the same limiter, plus a
   wall-clock limit (the plugin timeout) and the `poll_oneoff` denial; before, they had only fuel.
 - A plugin gate now passes only when the plugin returns `status: "passed"`. A missing or unknown status, a malformed result or checks list, or any failed check now fails the gate with the reason in the plugin logs. Before, a missing status counted as passed.
+### Security
+
+- **The storage router no longer reads or writes the server's own files for `file://` URIs.** With no
+  storage route configured, any `file://` URI, including a table location, manifest path or
+  statistics path taken from catalog metadata, resolved to the server's filesystem rooted at `/`.
+  Now an unrouted `file://` URI is refused with an error that says how to configure a route. **Upgrading:**
+  if you keep a warehouse on local disk, add a storage route with provider `local` and a `file://`
+  prefix, for example prefix `file:///data/warehouse` and config `{"root_path": "/data/warehouse"}`
+  (`root_path` defaults to the prefix path). Access is confined to that root: `..` segments and
+  symlinks that lead outside it are refused. `memory://` is unchanged.
+
+### Fixed
+
+- A storage route prefix now matches only on a path boundary. A route for `s3://bucket` used to also
+  match `s3://bucket-other/...` and hand that bucket the first route's credentials and endpoint.
 
 ## 0.1.2 - 2026-12-21
 

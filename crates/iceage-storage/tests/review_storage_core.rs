@@ -506,7 +506,6 @@ async fn fixes_create_tag_asserts_absent() {
 /// come from catalog metadata that any catalog writer controls (`LOCATION 'file:///...'` in
 /// Spark), so a native write, `attach_code` or a scan touches the server host's files.
 #[tokio::test]
-#[ignore = "bug: file:// URIs from catalog metadata reach the server's filesystem with no route configured"]
 async fn bug_router_writes_local_files_without_a_configured_route() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("written-by-iceage.parquet");
@@ -745,4 +744,137 @@ fn code_blob_stays_in_the_footer_but_not_in_blob_metadata() {
         &bytes[bytes.len() - footer..bytes.len() - footer + 4],
         puffin::MAGIC
     );
+}
+
+fn test_route(
+    id: &str,
+    prefix: &str,
+    provider: iceage_storage::routes::StorageProvider,
+    config: Value,
+) -> iceage_storage::routes::StorageRouteConfig {
+    iceage_storage::routes::StorageRouteConfig {
+        id: id.into(),
+        name: id.into(),
+        scheme: prefix.split("://").next().unwrap().into(),
+        prefix: prefix.into(),
+        provider,
+        config_json: config,
+        credentials_json: json!({}),
+        created_at: "2026-12-21T00:00:00Z".into(),
+    }
+}
+
+#[test]
+fn fixes_route_prefix_respects_path_boundary() {
+    use iceage_storage::routes::StorageProvider::Minio;
+    let router = StorageRouter::new(vec![
+        test_route("a", "s3://bucket", Minio, json!({})),
+        test_route("deep", "s3://bucket/deep", Minio, json!({})),
+        test_route("slash", "s3://trail/", Minio, json!({})),
+    ]);
+    let id = |uri: &str| router.match_route(uri).map(|r| r.id.clone());
+    assert_eq!(id("s3://bucket"), Some("a".into()));
+    assert_eq!(id("s3://bucket/key"), Some("a".into()));
+    assert_eq!(id("s3://bucket-other/key"), None);
+    assert_eq!(id("s3://bucketx"), None);
+    // Longest prefix still wins, and also only on a boundary.
+    assert_eq!(id("s3://bucket/deep/x"), Some("deep".into()));
+    assert_eq!(id("s3://bucket/deeper/x"), Some("a".into()));
+    assert_eq!(id("s3://trail/x"), Some("slash".into()));
+    assert_eq!(id("s3://trailing/x"), None);
+    assert!(router.resolve("s3://bucket-other/key").is_err());
+}
+
+#[tokio::test]
+async fn fixes_file_route_confines_to_root() {
+    use iceage_storage::routes::StorageProvider::Local;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("wh");
+    std::fs::create_dir_all(&root).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let prefix = url::Url::from_file_path(&root).unwrap().to_string();
+    let prefix = prefix.trim_end_matches('/').to_string();
+    let router = StorageRouter::new(vec![test_route(
+        "local",
+        &prefix,
+        Local,
+        json!({"root_path": root.to_str().unwrap()}),
+    )]);
+
+    // Inside the root works.
+    router
+        .put_bytes(&format!("{prefix}/ns/t/a.txt"), b"ok".to_vec())
+        .await
+        .unwrap();
+    assert!(root.join("ns/t/a.txt").exists());
+    assert_eq!(
+        router
+            .get_bytes(&format!("{prefix}/ns/t/a.txt"))
+            .await
+            .unwrap()
+            .as_ref(),
+        b"ok"
+    );
+
+    // `..` is refused, for writes and reads.
+    let escape = format!("{prefix}/../outside/pwned.txt");
+    assert!(router.put_bytes(&escape, b"x".to_vec()).await.is_err());
+    assert!(!outside.join("pwned.txt").exists());
+    assert!(router.get_bytes(&escape).await.is_err());
+    let mid = format!("{prefix}/ns/../../outside/pwned.txt");
+    assert!(router.put_bytes(&mid, b"x".to_vec()).await.is_err());
+    assert!(!outside.join("pwned.txt").exists());
+
+    // A file:// URI outside the route prefix has no route.
+    let other = url::Url::from_file_path(outside.join("f.txt"))
+        .unwrap()
+        .to_string();
+    let err = router.put_bytes(&other, b"x".to_vec()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("no storage route matches"),
+        "{err}"
+    );
+    assert!(!outside.join("f.txt").exists());
+
+    // A sibling directory sharing the prefix text is not covered.
+    let sibling = format!("{prefix}-sibling/f.txt");
+    assert!(router.put_bytes(&sibling, b"x".to_vec()).await.is_err());
+
+    // A symlinked directory pointing out of the root is not followed.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let via = format!("{prefix}/link/pwned.txt");
+        assert!(router.put_bytes(&via, b"x".to_vec()).await.is_err());
+        assert!(!outside.join("pwned.txt").exists());
+    }
+}
+
+#[tokio::test]
+async fn fixes_memory_scheme_still_works_without_route() {
+    // memory:// is served from an in-process InMemory store and cannot reach the filesystem.
+    let mem = Arc::new(InMemory::new());
+    let router = StorageRouter::default().with_memory_store("memory://playground", mem);
+    router
+        .put_bytes("memory://playground/ns/t/a.bin", b"m".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        router
+            .get_bytes("memory://playground/ns/t/a.bin")
+            .await
+            .unwrap()
+            .as_ref(),
+        b"m"
+    );
+    assert!(router
+        .exists("memory://playground/ns/t/a.bin")
+        .await
+        .unwrap());
+    // No route and no registered store: an error, never a filesystem write.
+    assert!(router
+        .put_bytes("memory://other/x", b"m".to_vec())
+        .await
+        .is_err());
 }
