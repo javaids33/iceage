@@ -51,7 +51,15 @@ def upstream_now(cell_id: str) -> None:
         if opened.get("status") not in PASSED:
             print(json.dumps({"cell": cell_id, "step": step, "not_merged": opened.get("status")}))
             return
-        run("merge-upstream", cell_id, "--step", str(step), "--reason", "A0/A1 rule: checks passed")
+        # The feed can move main between building and merging (409). merge-upstream runs
+        # update-branch when the PR is OUT_OF_DATE, so a retry is enough.
+        for attempt in range(4):
+            reason = "A0/A1 rule: checks passed" + (f" (retry {attempt} after 409)" if attempt else "")
+            run("merge-upstream", cell_id, "--step", str(step), "--reason", reason)
+            merges = [e for e in events(cell, "upstream_merge") if e.get("step") == step]
+            if merges and merges[-1].get("status") == "MERGED":
+                break
+            time.sleep(5)
 
 
 def alerts(cell: Cell) -> list[dict]:
