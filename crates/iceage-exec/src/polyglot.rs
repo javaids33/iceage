@@ -98,9 +98,10 @@ impl PolyglotConfig {
     }
 }
 
-/// Makes the staged dirs and files readable by a container user that is not the host owner.
-/// `tempdir` creates mode 0700, which an unprivileged container uid could not traverse.
-/// Everything is mounted read-only, so world-read (no write) is enough. No-op off unix: Docker
+/// Makes a mounted dir and its files readable by a container user that is not the host owner.
+/// Call it on the mounted dirs only, never on the 0700 wrapper from `tempdir`: the Docker daemon
+/// (root) resolves the bind-mount source path, so parents need no access for the container uid and
+/// other local users cannot reach the staged data. Mounts are read-only, so world-read is enough. No-op off unix: Docker
 /// Desktop bind mounts on Windows/macOS are permissive.
 #[cfg(unix)]
 fn make_world_readable(root: &Path) -> std::io::Result<()> {
@@ -258,7 +259,9 @@ pub async fn execute_polyglot(
     };
 
     let (sandbox_mode, warning, stdout, stderr) = if use_container {
-        make_world_readable(temp_root.path())?;
+        // Only the mounted dirs are opened up; `temp_root` stays private (0700).
+        make_world_readable(&in_dir)?;
+        make_world_readable(&code_dir)?;
         let (out, err) = run_in_container(runtime, entry_name, &in_dir, &code_dir, config).await?;
         (SandboxMode::ContainerIsolated, None, out, err)
     } else {
@@ -267,7 +270,7 @@ pub async fn execute_polyglot(
                 "Docker sandbox is unavailable and allow_dev_fallback is false (set ICEAGE_POLYGLOT_SANDBOX=dev_fallback or enable dev fallback explicitly)".into(),
             ));
         }
-        let warn = "Unisolated dev fallback — enable Docker socket for --network=none --read-only --cap-drop=ALL".to_string();
+        let warn = "Unisolated dev fallback — enable Docker socket for --network=none --read-only --user <uid:gid> --cap-drop=ALL --security-opt=no-new-privileges".to_string();
         tracing::warn!(runtime = runtime, "{warn}");
         let (out, err) = run_dev_fallback(
             runtime,
@@ -1394,6 +1397,22 @@ with open(os.path.join(os.environ["IN_DIR"], "readings.jsonl")) as f:
             argv.contains("--user") || argv.contains(" -u "),
             "no --user in docker argv: {argv}"
         );
+    }
+
+    /// The private wrapper stays 0700; only the mounted dirs and their files are opened up.
+    #[cfg(unix)]
+    #[test]
+    fn fixes_container_staging_wrapper_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = tempfile::tempdir().unwrap();
+        let mounted = wrapper.path().join("in");
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::write(mounted.join("t.jsonl"), b"{}").unwrap();
+        make_world_readable(&mounted).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(wrapper.path()), 0o700);
+        assert_eq!(mode(&mounted), 0o755);
+        assert_eq!(mode(&mounted.join("t.jsonl")), 0o644);
     }
 
     /// `container_user` reaches `--user`, and the default is never root.

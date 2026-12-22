@@ -141,7 +141,6 @@ execution:
     sandbox_mode: "container" # container | dev_fallback
     allow_dev_fallback: true  # explicitly flagged in logs & UI when used
     timeout_sec: 30
-    container_user: "65534:65534" # uid:gid inside the container; never root (env ICEAGE_CONTAINER_USER)
     images:
       python: "python:3.12-slim"
       node: "node:20-slim"

@@ -217,6 +217,9 @@ To run Python, Node and Bash transforms in the container sandbox (`--network=non
 volume mounts in the compose file and set `ICEAGE_SHARED_TMP_DIR`. Mounting the Docker socket
 gives the IceAge container control of the host's Docker daemon.
 
+Sandboxed code runs as `65534:65534` (nobody) by default, never root. Set `ICEAGE_CONTAINER_USER` to a
+`uid:gid` to change it.
+
 > **Advanced / development:** `docker-compose.yml` runs IceAge alone and joins an external Docker
 > network named `exectable_default` (a legacy name, kept for compatibility) where it expects MinIO,
 > the two Iceberg REST catalogs and LakeSail to be running already. It is not needed to evaluate
