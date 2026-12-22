@@ -58,6 +58,7 @@
   DAG, the asset tree and the lineage view marked any validly signed bundle `SIGNED_VERIFIED`, even
   when its manifest targets a different table. They now report `TARGET_MISMATCH` (a warning in the
   UI), and the DAG no longer previews the bundle's first output when none targets the table.
+- The Postgres and MySQL integration builders now quote and percent-encode the user, password, host and database they put in a connection string. A password containing a space, quote, backslash, `@`, `#`, `/`, `:`, `?` or `%` no longer breaks the connection or changes the host or parameters it points to.
 
 ## 0.1.2 - 2026-12-21
 

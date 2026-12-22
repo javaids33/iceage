@@ -16,7 +16,7 @@ static URI_CRED_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(token|access_token|sas_token|sas|sig|api_key|private_key|password|passwd|secret|sa_key_json|[A-Za-z0-9_]*_(?:secret|token|key|password|passwd))\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;&]+)"#,
+        r#"(?i)\b(token|access_token|sas_token|sas|sig|api_key|private_key|password|passwd|secret|sa_key_json|[A-Za-z0-9_]*_(?:secret|token|key|password|passwd))\s*([=:])\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)"#,
     )
     .expect("valid kv secret regex")
 });
