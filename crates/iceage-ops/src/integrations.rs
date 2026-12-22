@@ -3224,4 +3224,33 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
             .count();
         assert_eq!(ingest_alerts, 1);
     }
+
+    /// libpq key=value values containing spaces or quotes must be quoted; the DSN is built with
+    /// a bare `password={password}`.
+    #[test]
+    #[ignore = "bug: postgres DSN does not quote/escape password (space or quote breaks it)"]
+    fn bug_postgres_dsn_password_with_space_is_not_quoted() {
+        use std::str::FromStr;
+        let dsn = build_postgres_conn_str(
+            &serde_json::json!({"host": "db.internal", "database": "app"}),
+            &serde_json::json!({"password": "correct horse"}),
+        )
+        .unwrap();
+        let cfg = tokio_postgres::Config::from_str(&dsn).expect("DSN must parse");
+        assert_eq!(cfg.get_password(), Some(&b"correct horse"[..]));
+    }
+
+    /// Reserved URL characters in the password must be percent-encoded, or the URL parses to a
+    /// different host and the credentials go there.
+    #[test]
+    #[ignore = "bug: mysql URL does not percent-encode user/password; '@' or '#' moves the host"]
+    fn bug_mysql_url_password_with_reserved_chars_changes_host() {
+        let u = build_mysql_url(
+            &serde_json::json!({"host": "db.internal", "database": "app"}),
+            &serde_json::json!({"user": "svc", "password": "x@other.example:3306/app#"}),
+        )
+        .unwrap();
+        let parsed = url::Url::parse(&u).expect("valid URL");
+        assert_eq!(parsed.host_str(), Some("db.internal"), "url={u}");
+    }
 }

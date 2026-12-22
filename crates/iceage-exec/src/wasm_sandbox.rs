@@ -401,4 +401,57 @@ mod tests {
             "expected non-zero errno exit on /in write attempt, got: {ro_err}"
         );
     }
+
+    /// The limiter checks each memory against 512 MiB on its own; with multi-memory a module
+    /// declares several and commits more than the cap in total (3 x 256 MiB here).
+    #[test]
+    #[ignore = "bug: WASM memory cap is per linear memory; multi-memory modules exceed 512 MiB total"]
+    fn bug_wasm_multi_memory_exceeds_total_memory_cap() {
+        let wat = br#"(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory $m0 (export "memory") 4096)
+            (memory $m1 4096)
+            (memory $m2 4096)
+            (func (export "_start")
+                (memory.fill $m0 (i32.const 0) (i32.const 1) (i32.const 0x0FFFFFFF))
+                (memory.fill $m1 (i32.const 0) (i32.const 1) (i32.const 0x0FFFFFFF))
+                (memory.fill $m2 (i32.const 0) (i32.const 1) (i32.const 0x0FFFFFFF))
+                (call $proc_exit (i32.const 42))))"#;
+        let err = execute_wasm(wat, &BTreeMap::new(), Some(1_000_000))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("exited with code 42"),
+            "module committed 768 MiB under a 512 MiB cap: {err}"
+        );
+    }
+
+    /// Fuel counts instructions, not time: a WASI `poll_oneoff` clock sleep uses no fuel, so a
+    /// module can hold the sandbox thread for as long as it likes (here 3 s on 10k fuel; with
+    /// u64::MAX ns it never returns). There is no wall-clock limit around execute_wasm.
+    #[test]
+    #[ignore = "bug: no wall-clock limit on WASM; poll_oneoff sleeps bypass the fuel limit"]
+    fn bug_wasm_poll_oneoff_sleep_escapes_fuel_limit() {
+        let wat = br#"(module
+            (import "wasi_snapshot_preview1" "poll_oneoff"
+                (func $poll (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (i64.store (i32.const 0) (i64.const 0))
+                (i32.store8 (i32.const 8) (i32.const 0))
+                (i32.store (i32.const 16) (i32.const 1))
+                (i64.store (i32.const 24) (i64.const 3000000000))
+                (i64.store (i32.const 32) (i64.const 0))
+                (i32.store16 (i32.const 40) (i32.const 0))
+                (drop (call $poll (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128)))
+                (call $proc_exit (i32.const 7))))"#;
+        let start = std::time::Instant::now();
+        let _ = execute_wasm(wat, &BTreeMap::new(), Some(10_000));
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(1500),
+            "10k fuel bought {took:?} of wall-clock time"
+        );
+    }
 }
