@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A native write (an integration run, a check-in, a backport) whose branch name is the name of an existing tag is now refused with a conflict. Before, the commit turned the tag into a branch and moved it to the new snapshot, so a release tag could silently change.
 - The in-browser playground now applies the server's rule for closing PRs: an Engineer may close or reject only PRs they opened (403 `FORBIDDEN`, recorded as a denial), Approver and Admin may close any, and closing a PR that is already closed or rejected is refused with 409. Before, the playground let an Engineer close anyone's PR.
 - The `block_breaking` schema policy now follows the Iceberg spec's type promotions for format v2: `int` to `long`, `float` to `double`, and `decimal(P,S)` to a wider `decimal(P',S)` with the same scale are non-breaking. Before, `date` to `timestamp`, `date` to `timestamptz` and `timestamp` to `timestamptz` were let through (none is a valid v2 promotion) and decimal widening was blocked.
 - A column that a transform stopped writing and later writes again now gets a new field id. Before, it got its old id back, so data files written before the column was dropped showed their old values again. Field ids are now reused by name only from the current schema and from schemas added after it (for branch writes), as the Iceberg spec's schema evolution rules require.

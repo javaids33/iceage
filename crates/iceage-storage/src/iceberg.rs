@@ -2959,6 +2959,21 @@ pub async fn commit_arrow_snapshot(
 /// that part after a sequence-number collision. `schema_id` is the schema `aligned` matches
 /// (recorded as the snapshot's `schema-id`); `meta` is the table as last read.
 #[allow(clippy::too_many_arguments)]
+/// Refuse a write whose target ref is a tag. Iceberg commit requirements can assert where a ref
+/// points but not its type, and a `set-snapshot-ref` of type `branch` on a tag's name would turn
+/// the tag into a branch and move it. Tags are fixed points (for example releases), so IceAge
+/// writes only to branches.
+fn refuse_write_to_tag(meta: &TableMetadata, fqn: &str, branch_name: &str) -> Result<()> {
+    match meta.refs.get(branch_name) {
+        Some(r) if !r.ref_type.eq_ignore_ascii_case("branch") => Err(IceAgeError::Conflict(format!(
+            "{branch_name} on {fqn} is a {}, not a branch; IceAge writes only to branches, so the {} \
+             was left where it is and nothing was committed",
+            r.ref_type, r.ref_type
+        ))),
+        _ => Ok(()),
+    }
+}
+
 async fn commit_aligned_snapshot(
     rest: &IcebergRestClient,
     router: &StorageRouter,
@@ -2972,6 +2987,7 @@ async fn commit_aligned_snapshot(
 ) -> Result<i64> {
     check_native_format_version(&meta, "writer")?;
     check_native_write_format_v2(&meta)?;
+    refuse_write_to_tag(&meta, fqn, branch_name)?;
     let location = meta.location.trim_end_matches('/').to_string();
     let snapshot_id = generate_snapshot_id();
 
@@ -3104,6 +3120,8 @@ async fn commit_aligned_snapshot(
                 )));
             }
         }
+        // A tag of that name may have appeared while the data files were written.
+        refuse_write_to_tag(&meta, fqn, branch_name)?;
         let ref_snapshot = meta.refs.get(branch_name).map(|r| r.snapshot_id);
         if ref_snapshot != base {
             return Err(IceAgeError::Conflict(format!(
@@ -4270,6 +4288,34 @@ mod tests {
         meta.snapshots[0].schema_id = Some(current);
         meta.schemas = schemas;
         meta
+    }
+
+    #[test]
+    fn fixes_native_write_to_a_tag_name_is_refused() {
+        let meta: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "00000000-0000-0000-0000-000000000001",
+            "location": "s3://warehouse/mart/t",
+            "last-sequence-number": 1,
+            "last-updated-ms": 0,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "current-snapshot-id": 1,
+            "snapshots": [],
+            "refs": {
+                "main": {"snapshot-id": 1, "type": "branch"},
+                "release_v1_0": {"snapshot-id": 1, "type": "tag"}
+            }
+        }))
+        .unwrap();
+        let err = refuse_write_to_tag(&meta, "mart.t", "release_v1_0").unwrap_err();
+        assert!(matches!(err, IceAgeError::Conflict(_)), "{err:?}");
+        assert!(err.to_string().contains("is a tag, not a branch"), "{err}");
+        assert!(refuse_write_to_tag(&meta, "mart.t", "main").is_ok());
+        assert!(refuse_write_to_tag(&meta, "mart.t", "new_branch").is_ok());
     }
 
     fn schema_of(id: i32, fields: Vec<IcebergField>) -> IcebergSchema {
