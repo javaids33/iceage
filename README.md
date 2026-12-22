@@ -255,7 +255,7 @@ Default host endpoints (overridable via `ICEAGE_CATALOG_A_URI`, `ICEAGE_CATALOG_
 
 ## CLI Reference
 
-Global flags: `--catalog <id>`, `--json`, `--state-db <path>`, `--api-url <url>` (`ICEAGE_API_URL`).
+Global flags: `--catalog <id>`, `--json`, `--state-db <path>`, `--api-url <url>` (`ICEAGE_API_URL`; `diff`, `run`, `pr ab`, `pr open --bundle`, `guardrails check` and `hooks test` have no remote form and fail with an error when it is set).
 
 | Command | Purpose |
 | --- | --- |

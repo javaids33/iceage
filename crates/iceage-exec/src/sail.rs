@@ -702,6 +702,12 @@ impl SailClient {
                         IceAgeError::InvalidInput("sql_assert gate missing 'sql'".into())
                     })?;
                     let rendered = raw_sql.replace("{{table}}", table_or_branch_ref);
+                    if has_unquoted_semicolon(&rendered) {
+                        return Err(IceAgeError::Security(
+                            "unquoted ';' (multi-statement SQL) is not allowed in sql_assert gates"
+                                .into(),
+                        ));
+                    }
                     let trimmed = rendered.trim();
                     let query = if trimmed.to_ascii_uppercase().starts_with("SELECT ") {
                         format!("SELECT * FROM ({trimmed}) AS gate_q")
@@ -842,7 +848,9 @@ fn has_unquoted_semicolon(sql: &str) -> bool {
             b'"' => {
                 i += 1;
                 while i < bytes.len() {
-                    if bytes[i] == b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
                         if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
                             i += 2;
                         } else {
@@ -871,16 +879,26 @@ fn has_unquoted_semicolon(sql: &str) -> bool {
             }
             b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                // Spark's SIMPLE_COMMENT stops at `\r` as well as `\n`.
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                // Spark bracketed comments nest.
                 i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
-                i = (i + 2).min(bytes.len());
             }
             b';' => return true,
             _ => {
@@ -2106,7 +2124,6 @@ mod tests {
     /// (`SIMPLE_COMMENT: '--' ('\\\n' | ~[\r\n])* '\r'? '\n'?`); the guard only stops at `\n`,
     /// so a `;` after `\r` is "inside a comment" to the guard but live SQL to the engine.
     #[test]
-    #[ignore = "bug: multi-statement guard treats CR as part of a -- comment; Spark lexer does not"]
     fn bug_semicolon_guard_misses_cr_terminated_line_comment() {
         let inputs = BTreeMap::from([("orders".to_string(), "raw.orders".to_string())]);
         let pins = BTreeMap::from([("orders".to_string(), 7_i64)]);
@@ -2116,6 +2133,31 @@ mod tests {
             &pins,
         );
         assert!(res.is_err(), "rendered: {:?}", res.unwrap());
+    }
+
+    #[test]
+    fn fixes_guard_nested_block_comments() {
+        // Nested comment: the `;` after the inner close is still inside the outer comment.
+        assert!(!has_unquoted_semicolon("SELECT 1 /* a /* b */ ; c */"));
+        // Comment closes only after both levels: this `;` is live.
+        assert!(has_unquoted_semicolon("SELECT 1 /* a /* b */ c */ ; DROP"));
+        // Backslash-escaped double quote keeps the string open (Spark lexer).
+        assert!(!has_unquoted_semicolon(r#"SELECT "a\";b""#));
+        assert!(has_unquoted_semicolon(r#"SELECT "a\""; DROP"#));
+        // Backtick identifiers and '' escapes hide `;`.
+        assert!(!has_unquoted_semicolon("SELECT `a;b`, 'it''s;'"));
+        assert!(!has_unquoted_semicolon(r"SELECT 'it\'s;'"));
+    }
+
+    #[tokio::test]
+    async fn fixes_sql_assert_refuses_multi_statement() {
+        let sail = SailClient::connect_lazy("sc://127.0.0.1:1").unwrap();
+        let gates = [serde_json::json!({"check": "sql_assert", "sql": "true; DROP TABLE t"})];
+        let err = sail
+            .check_gates("db.t", &gates)
+            .await
+            .expect_err("multi-statement must be refused");
+        assert!(matches!(err, IceAgeError::Security(_)), "{err:?}");
     }
 
     #[test]

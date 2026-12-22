@@ -122,6 +122,19 @@ fn parse_git_spec(spec: &str) -> Result<(String, String)> {
         .ok_or_else(|| anyhow!("--from-git must have format <repo_id_or_name>:<git_ref>"))
 }
 
+/// Percent-encodes one URL path segment or query value (everything but RFC 3986 unreserved).
+fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 struct ApiClient {
     base: String,
     token: Option<String>,
@@ -207,10 +220,32 @@ async fn run_cli(cli: Cli) -> Result<()> {
         if run_remote(&api, &cli).await? {
             return Ok(());
         }
+        bail!(
+            "`iceage {}` is not supported with --api-url; run it on the server or unset --api-url",
+            remote_unsupported_label(&cli.command)
+        );
     }
 
     let state = AppState::init(data_dir, cli.state_db.clone())?;
     run_local(&state, &cli).await
+}
+
+/// Command name shown when a command has no remote implementation under `--api-url`.
+fn remote_unsupported_label(command: &Commands) -> &'static str {
+    match command {
+        Commands::Diff(_) => "diff",
+        Commands::Run(_) => "run",
+        Commands::Pr { action } => match action {
+            PrCommands::Ab(_) => "pr ab",
+            _ => "pr open --bundle",
+        },
+        Commands::Guardrails { action } => match action {
+            GuardrailCommands::Check { .. } => "guardrails check",
+            _ => "guardrails",
+        },
+        Commands::Hooks { .. } => "hooks test",
+        _ => "this command",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,8 +343,13 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             let routes = api.get("/api/storage-routes").await?;
             let prs = api.get("/api/prs").await?;
             let alerts = api.get("/api/alerts?status=OPEN").await?;
-            let health = api.get(&format!("/api/asset-health?catalog={cat}")).await?;
-            let tree = api.get(&format!("/api/catalogs/{cat}/tree")).await.ok();
+            let health = api
+                .get(&format!("/api/asset-health?catalog={}", enc(&cat)))
+                .await?;
+            let tree = api
+                .get(&format!("/api/catalogs/{}/tree", enc(&cat)))
+                .await
+                .ok();
 
             let mut tables_count = 0usize;
             let mut held_tables = Vec::new();
@@ -465,7 +505,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             PrCommands::Show { id } => {
-                let pr = api.get(&format!("/api/prs/{id}")).await?;
+                let pr = api.get(&format!("/api/prs/{}", enc(&id))).await?;
                 print_out(cli.json, &pr, || {
                     println!(
                         "PR #{} [{}] {}\nBranch: {} | Targets: {}\nApprovals: {}",
@@ -486,7 +526,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     Some(name) => json!({ "approver": name }),
                     None => json!({}),
                 };
-                let pr = api.post(&format!("/api/prs/{id}/approve"), body).await?;
+                let pr = api
+                    .post(&format!("/api/prs/{}/approve", enc(&id)), body)
+                    .await?;
                 print_out(cli.json, &pr, || {
                     println!(
                         "Approved PR #{} [{}]",
@@ -497,7 +539,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             PrCommands::Merge { id } => {
-                let pr = api.post(&format!("/api/prs/{id}/merge"), json!({})).await?;
+                let pr = api
+                    .post(&format!("/api/prs/{}/merge", enc(&id)), json!({}))
+                    .await?;
                 print_out(cli.json, &pr, || {
                     println!("Merged PR #{} -> main", pr["number"]);
                 });
@@ -510,7 +554,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     "update-branch"
                 };
                 let pr = api
-                    .post(&format!("/api/prs/{id}/{action}"), json!({}))
+                    .post(
+                        &format!("/api/prs/{}/{}", enc(&id), enc(&action)),
+                        json!({}),
+                    )
                     .await?;
                 print_out(cli.json, &pr, || {
                     println!(
@@ -523,7 +570,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             PrCommands::Close { id, reject } => {
                 let pr = api
-                    .post(&format!("/api/prs/{id}/close"), json!({ "reject": reject }))
+                    .post(
+                        &format!("/api/prs/{}/close", enc(&id)),
+                        json!({ "reject": reject }),
+                    )
                     .await?;
                 print_out(cli.json, &pr, || {
                     println!(
@@ -550,7 +600,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     });
                     with_named_author(&mut body, args.author.as_deref());
                     let pr = api
-                        .post(&format!("/api/git-repos/{repo}/open-pr"), body)
+                        .post(&format!("/api/git-repos/{}/open-pr", enc(&repo)), body)
                         .await?;
                     print_out(cli.json, &pr, || {
                         println!("Opened PR #{} from Git", pr["number"]);
@@ -605,7 +655,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     .map(|s| format!("?snapshot_id={s}"))
                     .unwrap_or_default();
                 let plan = match api
-                    .get(&format!("/api/catalogs/{cat}/tables/{fqn}/revert-plan{q}"))
+                    .get(&format!(
+                        "/api/catalogs/{}/tables/{}/revert-plan{q}",
+                        enc(&cat),
+                        enc(&fqn)
+                    ))
                     .await
                 {
                     Ok(p) => p,
@@ -622,7 +676,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             let res = api
                 .post(
-                    &format!("/api/catalogs/{cat}/tables/{fqn}/revert"),
+                    &format!("/api/catalogs/{}/tables/{}/revert", enc(&cat), enc(&fqn)),
                     json!({
                         "snapshot_id": args.snapshot.map(|s| s.to_string()),
                         "run_id": args.run,
@@ -700,7 +754,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             MigrateCommands::Advance { id, status } => {
                 let m = api
                     .post(
-                        &format!("/api/migrations/{id}/advance"),
+                        &format!("/api/migrations/{}/advance", enc(&id)),
                         json!({ "status": status }),
                     )
                     .await?;
@@ -715,7 +769,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             MigrateCommands::Retire { id } => {
                 let m = api
-                    .post(&format!("/api/migrations/{id}/retire"), json!({}))
+                    .post(&format!("/api/migrations/{}/retire", enc(&id)), json!({}))
                     .await?;
                 print_out(cli.json, &m, || {
                     println!(
@@ -781,7 +835,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             IntegrationCommands::Run { id } => {
                 let run = api
-                    .post(&format!("/api/integrations/{id}/run"), json!({}))
+                    .post(&format!("/api/integrations/{}/run", enc(&id)), json!({}))
                     .await?;
                 print_out(cli.json, &run, || {
                     println!(
@@ -794,7 +848,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             IntegrationCommands::History { id } => {
-                let runs = api.get(&format!("/api/integrations/{id}/runs")).await?;
+                let runs = api
+                    .get(&format!("/api/integrations/{}/runs", enc(&id)))
+                    .await?;
                 print_out(cli.json, &runs, || {
                     for r in runs.as_array().into_iter().flatten() {
                         println!(
@@ -812,7 +868,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
         Commands::Sync(args) => {
             if let Some(ref id) = args.integration {
                 let run = api
-                    .post(&format!("/api/integrations/{id}/run"), json!({}))
+                    .post(&format!("/api/integrations/{}/run", enc(&id)), json!({}))
                     .await?;
                 print_out(cli.json, &run, || {
                     println!(
@@ -829,7 +885,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                     if i["enabled"].as_bool().unwrap_or(true) {
                         if let Some(id) = i["id"].as_str() {
                             results.push(
-                                api.post(&format!("/api/integrations/{id}/run"), json!({}))
+                                api.post(&format!("/api/integrations/{}/run", enc(&id)), json!({}))
                                     .await?,
                             );
                         }
@@ -850,9 +906,10 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 api.post("/api/asset-health/evaluate", json!({ "catalog_id": cat }))
                     .await?
             } else if let Some(ref fqn) = args.table_fqn {
-                api.get(&format!("/api/asset-health/{fqn}")).await?
+                api.get(&format!("/api/asset-health/{}", enc(&fqn))).await?
             } else {
-                api.get(&format!("/api/asset-health?catalog={cat}")).await?
+                api.get(&format!("/api/asset-health?catalog={}", enc(&cat)))
+                    .await?
             };
             print_out(cli.json, &res, || {
                 if let Some(score) = res.get("overall_score").and_then(|v| v.as_i64()) {
@@ -940,7 +997,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             HookCommands::List { point } => {
                 let q = point
                     .as_deref()
-                    .map(|p| format!("?point={p}"))
+                    .map(|p| format!("?point={}", enc(&p)))
                     .unwrap_or_default();
                 let list = api.get(&format!("/api/hooks{q}")).await?;
                 print_out(cli.json, &list, || {
@@ -991,7 +1048,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             HookCommands::Remove { id } => {
-                let res = api.del(&format!("/api/hooks/{id}")).await?;
+                let res = api.del(&format!("/api/hooks/{}", enc(&id))).await?;
                 print_out(cli.json, &res, || {
                     println!("Removed hook {id}");
                 });
@@ -1003,7 +1060,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             AlertCommands::List { status } => {
                 let q = status
                     .as_deref()
-                    .map(|s| format!("?status={s}"))
+                    .map(|s| format!("?status={}", enc(&s)))
                     .unwrap_or_default();
                 let list = api.get(&format!("/api/alerts{q}")).await?;
                 print_out(cli.json, &list, || {
@@ -1022,14 +1079,14 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             AlertCommands::Ack { id } => {
                 let a = api
-                    .post(&format!("/api/alerts/{id}/ack"), json!({}))
+                    .post(&format!("/api/alerts/{}/ack", enc(&id)), json!({}))
                     .await?;
                 print_out(cli.json, &a, || println!("Alert {id} ACKED"));
                 Ok(true)
             }
             AlertCommands::Resolve { id } => {
                 let a = api
-                    .post(&format!("/api/alerts/{id}/resolve"), json!({}))
+                    .post(&format!("/api/alerts/{}/resolve", enc(&id)), json!({}))
                     .await?;
                 print_out(cli.json, &a, || println!("Alert {id} RESOLVED"));
                 Ok(true)
@@ -1042,7 +1099,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 remove_id,
             } => {
                 if let Some(rem) = remove_id {
-                    let res = api.del(&format!("/api/webhooks/{rem}")).await?;
+                    let res = api.del(&format!("/api/webhooks/{}", enc(&rem))).await?;
                     print_out(cli.json, &res, || println!("Removed webhook {rem}"));
                 } else if let (Some(name), Some(url)) = (add_name, add_url) {
                     let wh = api
@@ -1077,7 +1134,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             AlertCommands::TestWebhook { id } => {
                 let res = api
-                    .post(&format!("/api/webhooks/{id}/test"), json!({}))
+                    .post(&format!("/api/webhooks/{}/test", enc(&id)), json!({}))
                     .await?;
                 print_out(cli.json, &res, || {
                     println!(
@@ -1155,7 +1212,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             } => {
                 let k = api
                     .post(
-                        &format!("/api/keys/{id_or_pubkey}/trust"),
+                        &format!("/api/keys/{}/trust", enc(&id_or_pubkey)),
                         json!({
                             "public_key_hex": id_or_pubkey,
                             "label": label,
@@ -1175,7 +1232,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             }
             KeyCommands::Rotate { key_id } => {
                 let k = api
-                    .post(&format!("/api/keys/{key_id}/rotate"), json!({}))
+                    .post(&format!("/api/keys/{}/rotate", enc(&key_id)), json!({}))
                     .await?;
                 print_out(cli.json, &k, || {
                     println!(
@@ -1188,7 +1245,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             KeyCommands::Revoke { key_id, reason } => {
                 let k = api
                     .post(
-                        &format!("/api/keys/{key_id}/revoke"),
+                        &format!("/api/keys/{}/revoke", enc(&key_id)),
                         json!({ "reason": reason }),
                     )
                     .await?;
@@ -1241,7 +1298,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             PluginCommands::Enable { id } => {
                 let p = api
                     .post(
-                        &format!("/api/plugins/{id}/toggle"),
+                        &format!("/api/plugins/{}/toggle", enc(&id)),
                         json!({ "enabled": true }),
                     )
                     .await?;
@@ -1251,7 +1308,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             PluginCommands::Disable { id } => {
                 let p = api
                     .post(
-                        &format!("/api/plugins/{id}/toggle"),
+                        &format!("/api/plugins/{}/toggle", enc(&id)),
                         json!({ "enabled": false }),
                     )
                     .await?;
@@ -1272,7 +1329,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 }
                 let res = api
                     .post(
-                        &format!("/api/plugins/{id}/execute"),
+                        &format!("/api/plugins/{}/execute", enc(&id)),
                         json!({
                             "action": action,
                             "inputs": inp_val,
@@ -1296,9 +1353,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
         },
         Commands::Channels { action } => match action {
             ChannelCommands::List { asset } => {
-                let mut qs = vec![format!("catalog_id={cat}")];
+                let mut qs = vec![format!("catalog_id={}", enc(&cat))];
                 if let Some(a) = asset {
-                    qs.push(format!("logical_asset={a}"));
+                    qs.push(format!("logical_asset={}", enc(&a)));
                 }
                 let list = api.get(&format!("/api/channels?{}", qs.join("&"))).await?;
                 print_out(cli.json, &list, || {
@@ -1363,7 +1420,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             ChannelCommands::Show { id } => {
-                let detail = api.get(&format!("/api/channels/{id}")).await?;
+                let detail = api.get(&format!("/api/channels/{}", enc(&id))).await?;
                 print_out(cli.json, &detail, || {
                     let ch = &detail["channel"];
                     println!(
@@ -1382,7 +1439,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             ChannelCommands::Backport { id, source } => {
                 let bp = api
                     .post(
-                        &format!("/api/channels/{id}/backport"),
+                        &format!("/api/channels/{}/backport", enc(&id)),
                         json!({ "source_channel_id": source, "trigger_kind": "cli" }),
                     )
                     .await?;
@@ -1404,7 +1461,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             } => {
                 let ch = api
                     .post(
-                        &format!("/api/channels/{id}/promote"),
+                        &format!("/api/channels/{}/promote", enc(&id)),
                         json!({ "tier": tier, "schema_version": schema_version }),
                     )
                     .await?;
@@ -1420,7 +1477,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             ChannelCommands::Retire { id, force } => {
                 let ch = api
                     .post(
-                        &format!("/api/channels/{id}/retire"),
+                        &format!("/api/channels/{}/retire", enc(&id)),
                         json!({ "force": force }),
                     )
                     .await?;
@@ -1434,7 +1491,9 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
                 Ok(true)
             }
             ChannelCommands::Consumers { id } => {
-                let list = api.get(&format!("/api/channels/{id}/consumers")).await?;
+                let list = api
+                    .get(&format!("/api/channels/{}/consumers", enc(&id)))
+                    .await?;
                 print_out(cli.json, &list, || {
                     for c in list.as_array().into_iter().flatten() {
                         println!(
@@ -1460,7 +1519,7 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             } => {
                 let rec = api
                     .post(
-                        &format!("/api/channels/{id}/consumers/heartbeat"),
+                        &format!("/api/channels/{}/consumers/heartbeat", enc(&id)),
                         json!({
                             "consumer_name": consumer,
                             "consumer_kind": kind,
@@ -1487,7 +1546,11 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             } => {
                 let rec = api
                     .post(
-                        &format!("/api/channels/{id}/consumers/{consumer}/status"),
+                        &format!(
+                            "/api/channels/{}/consumers/{}/status",
+                            enc(&id),
+                            enc(&consumer)
+                        ),
                         json!({ "status": status }),
                     )
                     .await?;
@@ -1615,13 +1678,13 @@ async fn run_remote(api: &ApiClient, cli: &Cli) -> Result<bool> {
             } => {
                 let mut qs = vec![format!("limit={limit}")];
                 if let Some(a) = actor {
-                    qs.push(format!("actor={a}"));
+                    qs.push(format!("actor={}", enc(&a)));
                 }
                 if let Some(ac) = act {
-                    qs.push(format!("action={ac}"));
+                    qs.push(format!("action={}", enc(&ac)));
                 }
                 if let Some(rt) = resource_type {
-                    qs.push(format!("resource_type={rt}"));
+                    qs.push(format!("resource_type={}", enc(&rt)));
                 }
                 let list = api
                     .get(&format!("/api/audit-events?{}", qs.join("&")))
@@ -3642,6 +3705,23 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn fixes_cli_remote_paths_encode_ids() {
+        assert_eq!(enc("plain-id_1.~"), "plain-id_1.~");
+        assert_eq!(enc("a/b?c#d%e f"), "a%2Fb%3Fc%23d%25e%20f");
+        assert_eq!(enc("caf\u{e9}"), "caf%C3%A9");
+        // Built paths keep the id inside one segment / one query value.
+        let cat = "my/cat?x#y";
+        assert_eq!(
+            format!("/api/catalogs/{}/tree", enc(cat)),
+            "/api/catalogs/my%2Fcat%3Fx%23y/tree"
+        );
+        assert_eq!(
+            format!("/api/asset-health?catalog={}", enc("a&b=c")),
+            "/api/asset-health?catalog=a%26b%3Dc"
+        );
+    }
 
     #[test]
     fn clap_debug_assert_passes() {
