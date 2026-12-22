@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **WASM bundles now have a wall-clock limit.** Fuel only counted instructions, so a guest sleeping
+  in WASI `poll_oneoff` could hang the build forever. Runs now stop at the transform timeout
+  (`timeout_secs`, default 30 s) with an error naming the bundle and the limit, and `poll_oneoff`
+  returns `ENOSYS` to guests.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

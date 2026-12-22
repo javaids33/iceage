@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::compute::cast;
@@ -8,7 +9,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use tempfile::TempDir;
-use wasmtime::{Config, Engine, Linker, Module, ResourceLimiter, Store, Trap};
+use wasmtime::{Caller, Config, Engine, Linker, Module, ResourceLimiter, Store, Trap};
 use wasmtime_wasi::pipe::MemoryOutputPipe;
 use wasmtime_wasi::preview1::{add_to_linker_sync, WasiP1Ctx};
 use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
@@ -21,6 +22,10 @@ pub const MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 pub const TABLE_ELEMENTS_LIMIT: usize = 100_000;
 pub const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Default wall-clock limit for one WASM run. Fuel only bounds computation; this bounds time.
+pub const DEFAULT_WASM_TIMEOUT_SECS: u64 = 30;
+/// WASI errno `ENOSYS`, returned for the denied `poll_oneoff` call.
+const WASI_ENOSYS: i32 = 52;
 
 struct WasmResourceLimiter {
     max_memory_bytes: usize,
@@ -96,6 +101,9 @@ pub fn normalize_large_strings(batch: &RecordBatch) -> Result<RecordBatch> {
 /// - No network, no host env vars, no CLI args
 /// - `/in` preopened strictly read-only (`DirPerms::READ` & `FilePerms::READ`)
 /// - Fuel limit (`5_000_000_000` default)
+/// - Wall-clock limit (`DEFAULT_WASM_TIMEOUT_SECS`): epoch interruption stops guest code, and
+///   the WASI `poll_oneoff` call (clock sleeps run on the host and cannot be preempted by an
+///   epoch) is denied with `ENOSYS`
 /// - `ResourceLimiter` (`512 MiB` memory cap, `100_000` table elements)
 /// - Captured stdout (`64 MiB` cap) decoded as Arrow IPC stream, stderr (`64 KiB` cap)
 pub fn execute_wasm(
@@ -103,28 +111,52 @@ pub fn execute_wasm(
     inputs: &BTreeMap<String, Vec<RecordBatch>>,
     fuel: Option<u64>,
 ) -> Result<Vec<RecordBatch>> {
+    execute_wasm_with_timeout(wasm_bytes, inputs, fuel, DEFAULT_WASM_TIMEOUT_SECS)
+}
+
+/// Like [`execute_wasm`] with an explicit wall-clock limit in seconds.
+pub fn execute_wasm_with_timeout(
+    wasm_bytes: &[u8],
+    inputs: &BTreeMap<String, Vec<RecordBatch>>,
+    fuel: Option<u64>,
+    timeout_secs: u64,
+) -> Result<Vec<RecordBatch>> {
+    let timeout = Duration::from_secs(timeout_secs.max(1));
     // `wasmtime-wasi` 29 internally drives WASI futures with Tokio (`block_on`), which panics
-    // if invoked directly on a Tokio runtime thread. Offload to a fresh OS thread whenever an
-    // ambient Tokio runtime is active so both sync and async callers work safely.
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let wasm_owned = wasm_bytes.to_vec();
-        let inputs_owned = inputs.clone();
-        let handle =
-            std::thread::spawn(move || execute_wasm_inner(&wasm_owned, &inputs_owned, fuel));
-        return handle
-            .join()
-            .map_err(|_| IceAgeError::Execution("WASM sandbox thread panicked".into()))?;
+    // if invoked directly on a Tokio runtime thread. Always run on a dedicated OS thread so both
+    // sync and async callers work, and so the caller can stop waiting if a host call blocks
+    // past the epoch deadline (defence in depth; the thread is then abandoned).
+    let wasm_owned = wasm_bytes.to_vec();
+    let inputs_owned = inputs.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(execute_wasm_inner(
+            &wasm_owned,
+            &inputs_owned,
+            fuel,
+            timeout,
+        ));
+    });
+    match rx.recv_timeout(timeout + Duration::from_secs(5)) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(IceAgeError::Execution(format!(
+            "WASM exceeded the {timeout_secs}s wall-clock limit and did not stop"
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(IceAgeError::Execution(
+            "WASM sandbox thread panicked".into(),
+        )),
     }
-    execute_wasm_inner(wasm_bytes, inputs, fuel)
 }
 
 fn execute_wasm_inner(
     wasm_bytes: &[u8],
     inputs: &BTreeMap<String, Vec<RecordBatch>>,
     fuel: Option<u64>,
+    timeout: Duration,
 ) -> Result<Vec<RecordBatch>> {
     let mut config = Config::new();
     config.consume_fuel(true);
+    config.epoch_interruption(true);
     let engine = Engine::new(&config)
         .map_err(|e| IceAgeError::Execution(format!("wasmtime engine init failed: {e}")))?;
 
@@ -179,10 +211,22 @@ fn execute_wasm_inner(
         .set_fuel(fuel.unwrap_or(DEFAULT_FUEL))
         .map_err(|e| IceAgeError::Execution(format!("set_fuel failed: {e}")))?;
     store.limiter(|s| &mut s.limiter);
+    // Trap once the ticker below advances the epoch past the deadline.
+    store.set_epoch_deadline(1);
 
     let mut linker: Linker<WasmStoreState> = Linker::new(&engine);
     add_to_linker_sync(&mut linker, |s: &mut WasmStoreState| &mut s.wasi)
         .map_err(|e| IceAgeError::Execution(format!("WASI linker setup failed: {e}")))?;
+    // A clock sleep inside poll_oneoff runs on the host, uses no fuel and is not interrupted by
+    // epochs, so a guest could hold the thread indefinitely. Deny it instead.
+    linker.allow_shadowing(true);
+    linker
+        .func_wrap(
+            "wasi_snapshot_preview1",
+            "poll_oneoff",
+            |_caller: Caller<'_, WasmStoreState>, _a: i32, _b: i32, _c: i32, _d: i32| WASI_ENOSYS,
+        )
+        .map_err(|e| IceAgeError::Execution(format!("WASI poll_oneoff override failed: {e}")))?;
 
     let instance = linker
         .instantiate(&mut store, &module)
@@ -191,6 +235,15 @@ fn execute_wasm_inner(
     let start = instance
         .get_typed_func::<(), ()>(&mut store, "_start")
         .map_err(|e| IceAgeError::Execution(format!("WASM missing _start export: {e}")))?;
+
+    // Ticker: advance the epoch when the deadline passes; dropping `_stop` cancels it.
+    let (_stop, stop_rx) = std::sync::mpsc::channel::<()>();
+    let ticker_engine = engine.clone();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(timeout) {
+            ticker_engine.increment_epoch();
+        }
+    });
 
     let call_res = start.call(&mut store, ());
     drop(store);
@@ -220,6 +273,10 @@ fn execute_wasm_inner(
         } else if let Some(trap) = err.downcast_ref::<Trap>() {
             let reason = match trap {
                 Trap::OutOfFuel => "fuel exhausted (runaway computation stopped)".to_string(),
+                Trap::Interrupt => format!(
+                    "exceeded the {}s wall-clock limit (stopped)",
+                    timeout.as_secs()
+                ),
                 other => format!("WASM trap ({other:?})"),
             };
             return Err(IceAgeError::Execution(if stderr_tail.is_empty() {
@@ -430,7 +487,6 @@ mod tests {
     /// module can hold the sandbox thread for as long as it likes (here 3 s on 10k fuel; with
     /// u64::MAX ns it never returns). There is no wall-clock limit around execute_wasm.
     #[test]
-    #[ignore = "bug: no wall-clock limit on WASM; poll_oneoff sleeps bypass the fuel limit"]
     fn bug_wasm_poll_oneoff_sleep_escapes_fuel_limit() {
         let wat = br#"(module
             (import "wasi_snapshot_preview1" "poll_oneoff"
@@ -453,5 +509,16 @@ mod tests {
             took < std::time::Duration::from_millis(1500),
             "10k fuel bought {took:?} of wall-clock time"
         );
+    }
+
+    #[test]
+    fn fixes_wasm_wall_clock_epoch_stops_compute_loop() {
+        let wat = br#"(module (func (export "_start") (loop $l br $l)))"#;
+        let start = std::time::Instant::now();
+        let err = execute_wasm_with_timeout(wat, &BTreeMap::new(), Some(u64::MAX), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wall-clock"), "got: {err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
