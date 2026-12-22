@@ -547,25 +547,28 @@ async fn evaluate_table_asset(
         } else {
             AlertCategory::Freshness
         };
-        alerts_to_emit.push(NewAlert {
-            severity: sev,
-            category: cat,
-            catalog_id: Some(ctx.catalog_id.to_string()),
-            asset_fqn: Some(fqn.to_string()),
-            title: format!("Asset health degraded on {fqn} (score {score}/100)"),
-            message: issues
-                .iter()
-                .map(|i| i.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; "),
-            details_json: serde_json::json!({
-                "score": score,
-                "freshness_score": freshness_score,
-                "quality_score": quality_score,
-                "contract_score": contract_score,
-                "maintenance_score": maintenance_score,
-            }),
-        });
+        alerts_to_emit.push(
+            NewAlert {
+                severity: sev,
+                category: cat,
+                catalog_id: Some(ctx.catalog_id.to_string()),
+                asset_fqn: Some(fqn.to_string()),
+                title: format!("Asset health degraded on {fqn}"),
+                message: issues
+                    .iter()
+                    .map(|i| i.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                details_json: serde_json::json!({
+                    "score": score,
+                    "freshness_score": freshness_score,
+                    "quality_score": quality_score,
+                    "contract_score": contract_score,
+                    "maintenance_score": maintenance_score,
+                }),
+            }
+            .with_dedup_key(format!("health_degraded:{fqn}")),
+        );
     }
 
     for alert in alerts_to_emit {
@@ -1767,7 +1770,6 @@ mod tests {
     /// The "Asset health degraded" title embeds the score, and dedup keys on the title, so every
     /// score change opens another alert (and webhook) for the same asset while the first is open.
     #[tokio::test]
-    #[ignore = "bug: degraded-score alert re-fires on every score change (score is in the dedup title)"]
     async fn bug_health_degraded_alert_refires_when_score_changes() {
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
