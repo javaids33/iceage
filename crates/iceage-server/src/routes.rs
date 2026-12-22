@@ -4179,7 +4179,8 @@ async fn evaluate_asset_health(
 
     let combined = summarize_health("all", all_records);
     let mut dto = map_health_summary(combined);
-    let all_unreachable = evaluated_catalogs > 0 && unreachable_catalogs.len() == evaluated_catalogs;
+    let all_unreachable =
+        evaluated_catalogs > 0 && unreachable_catalogs.len() == evaluated_catalogs;
     dto.status = if all_unreachable {
         "unreachable"
     } else if !unreachable_catalogs.is_empty() || !all_errors.is_empty() {

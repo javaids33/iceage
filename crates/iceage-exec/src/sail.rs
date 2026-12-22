@@ -1071,14 +1071,8 @@ pub fn arrow_diff_rows(
 
     let union_cols: Vec<String> = left_cols.union(&right_cols).cloned().collect();
 
-    let mut left_counts: HashMap<
-        Vec<(String, CanonicalCell)>,
-        (i64, serde_json::Map<String, serde_json::Value>),
-    > = HashMap::new();
-    let mut right_counts: HashMap<
-        Vec<(String, CanonicalCell)>,
-        (i64, serde_json::Map<String, serde_json::Value>),
-    > = HashMap::new();
+    let mut left_counts: RowCounts = HashMap::new();
+    let mut right_counts: RowCounts = HashMap::new();
 
     for b in left {
         for r in 0..b.num_rows() {
@@ -1735,6 +1729,10 @@ enum CanonicalCell {
     Str(String),
     Bytes(Vec<u8>),
 }
+
+/// Row key (column, canonical value) pairs mapped to (count, one sample row).
+type RowCounts =
+    HashMap<Vec<(String, CanonicalCell)>, (i64, serde_json::Map<String, serde_json::Value>)>;
 
 fn cell_value(arr: &dyn Array, row: usize) -> CanonicalCell {
     if arr.is_null(row) {

@@ -144,10 +144,9 @@ pub async fn reconstruct_table_dag(
         }
 
         let has_puffin_stats = metadata.statistics_for(snap.snapshot_id).is_some();
-        let blobs = match read_blobs_for_snapshot(router, metadata, snap.snapshot_id).await {
-            Ok(b) => b,
-            Err(_) => Vec::new(),
-        };
+        let blobs = read_blobs_for_snapshot(router, metadata, snap.snapshot_id)
+            .await
+            .unwrap_or_default();
 
         let mut code_status;
         let mut signer: Option<String> = None;
@@ -394,13 +393,13 @@ mod tests {
 
         let props1 = sign_bundle(&bundle, &sk_unknown).unwrap();
         let blob1 = Blob::new_table_code(10, 1, packed.clone(), props1);
-        let (p1, f1) = puffin::write(&[blob1.clone()], "exectable 0.1").unwrap();
+        let (p1, f1) = puffin::write(std::slice::from_ref(&blob1), "exectable 0.1").unwrap();
         let sp1 = "s3://warehouse/story/anomalies/metadata/10.stats";
         router.put_bytes(sp1, p1.clone()).await.unwrap();
 
         let props2 = sign_bundle(&bundle, &sk_known).unwrap();
         let blob2 = Blob::new_table_code(20, 2, packed, props2);
-        let (p2, f2) = puffin::write(&[blob2.clone()], "iceage 0.1").unwrap();
+        let (p2, f2) = puffin::write(std::slice::from_ref(&blob2), "iceage 0.1").unwrap();
         let sp2 = "s3://warehouse/story/anomalies/metadata/20.stats";
         router.put_bytes(sp2, p2.clone()).await.unwrap();
 

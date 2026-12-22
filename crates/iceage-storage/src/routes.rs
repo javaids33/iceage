@@ -366,11 +366,11 @@ pub fn build_store_from_route(
 ) -> Result<Arc<dyn ObjectStore>> {
     let url =
         Url::parse(uri).map_err(|e| IceAgeError::Storage(format!("invalid URI {uri:?}: {e}")))?;
-    let bucket_or_container = url
-        .username()
-        .is_empty()
-        .then(|| url.host_str().unwrap_or(""))
-        .unwrap_or_else(|| url.username());
+    let bucket_or_container = if url.username().is_empty() {
+        url.host_str().unwrap_or("")
+    } else {
+        url.username()
+    };
 
     match route.provider {
         StorageProvider::Minio | StorageProvider::AwsS3 => {

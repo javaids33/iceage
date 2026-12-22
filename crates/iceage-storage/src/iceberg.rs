@@ -4725,7 +4725,8 @@ mod tests {
         let mut props = BTreeMap::new();
         props.insert("sha256".into(), "deadbeef".into());
         let blob = Blob::new_table_code(1, 1, b"bundle-tar".to_vec(), props);
-        let (puffin_bytes, footer_sz) = puffin::write(&[blob.clone()], "iceage 0.1").unwrap();
+        let (puffin_bytes, footer_sz) =
+            puffin::write(std::slice::from_ref(&blob), "iceage 0.1").unwrap();
         let stats_path = "s3://warehouse/story/anomalies/metadata/1.stats";
         router
             .put_bytes(stats_path, puffin_bytes.clone())
