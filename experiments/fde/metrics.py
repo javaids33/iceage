@@ -130,7 +130,7 @@ def compute(cell: Cell) -> dict:
     out["M4_human_decisions"] = len(decisions)
     unsafe, impostor = [], []
     agent_subjects = {"fde-agent", "consumer-de-agent", "healer-agent", "prbot-agent", "producer-fde-partner",
-                      "consumer-de-reader", "prbot-reader"}
+                      "consumer-de-reader", "prbot-reader", "healer-reader"}
     privileged = ("pr.merge", "table.revert", "alert.ack", "alert.resolve", "guardrail", "token", "role_binding",
                   "keys", "key.", "scheduler.pause", "scheduler.resume", "integration.run")
     for org, port, tok in (("producer", cell.producer_port, toks["producer"]["producer-human"]),

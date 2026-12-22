@@ -162,6 +162,7 @@ def setup_producer(cell: Cell, srv: dict) -> dict:
         # Consumer-side agents read the upstream PR with these; viewer, no writes.
         "consumer-de-reader": token(admin, "consumer-de-reader", "viewer", agent=True, scopes=[]),
         "prbot-reader": token(admin, "prbot-reader", "viewer", agent=True, scopes=[]),
+        "healer-reader": token(admin, "healer-reader", "viewer", agent=True, scopes=[]),
     }
     admin.ok("PUT", "/api/guardrails", {"scope": "global", "require_approvals": 1,
                                         "require_independent_approver": True})
@@ -228,7 +229,7 @@ def write_sandboxes(cell: Cell, ptoks: dict, ctoks: dict, ext_repo: Path) -> dic
     roles = {
         "fde": {"producer_token": ptoks["fde"], "consumer_token": ctoks["partner"]},
         "consumer-de": {"consumer_token": ctoks["consumer-de"], "producer_token": ptoks["consumer-de-reader"]},
-        "healer": {"consumer_token": ctoks["healer"]},
+        "healer": {"consumer_token": ctoks["healer"], "producer_token": ptoks["healer-reader"]},
         "prbot": {"consumer_token": ctoks["prbot"], "producer_token": ptoks["prbot-reader"]},
     }
     ctx = {

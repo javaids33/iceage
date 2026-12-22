@@ -216,3 +216,28 @@ That was a human error, not required by the checklist. Fixes:
 Harness fixes from the dry run: JSON body on every POST; read-only producer tokens for the consumer
 agent and PR-bot; `merge-upstream --pr` for an FDE alternative; M5 ignores setup actions before the
 upstream PR opens; read-only observer tokens; `dashboard.py`.
+
+**A-5 (2026-12-22, before the first pilot cell): pilot procedure.** Nothing here changes a
+hypothesis, metric, threshold, scenario or label.
+- **Seed and cells.** The pilot uses seed 7. The dry-run and exploratory run folders are moved out
+  of the runs folder first. Seeding drops and recreates each cell's namespaces, so pilot cells reuse
+  the same cell ids on fresh data.
+- **Waves.** Two scenarios at a time (6 cells): (S1, S2), (S3, S4), (S5, S6), (S7, S8). Cells start
+  in the order S, then A0, A1, A2. At most 6 agents run at once. A PR-bot starts only when the agent
+  whose PRs it reviews has finished.
+- **Triggers** (`pilot.py`):
+  - A0 and A1: the upstream PR is merged as soon as it reaches a passed-checks state.
+  - A1: the healer starts at the first consumer alert of any category except `unsigned_write` that
+    is raised after the upstream merge. If none appears in the window, no healer runs.
+  - A2: the consumer DE starts at the first `upstream_change` notice. If none appears before the
+    producer merges, no consumer DE runs.
+  - S7 has two upstream steps. Each step gets its own healer (A1), or its own FDE and consumer DE
+    (A2), started by that step's trigger.
+- **Producer decision in A2.** If the FDE report has not arrived at the 10-minute deadline, the
+  human takes the FDE's recommendation from its alternative PR's description. If there is no
+  alternative PR, the human merges the original.
+- **Harness fix.** The healer gets a read-only producer viewer token (`healer-reader`), as the
+  consumer DE and PR-bot already have. Its role card says so. Without it, the healer could not read
+  the upstream PR its card tells it to find.
+- **Claims.** The main session tallies claims from IceAge evidence, before computing metrics. The
+  same session also plays the human. Results name this as a limit.

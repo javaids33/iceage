@@ -24,7 +24,8 @@ the same output schema** for its readers.
 5. Stop when every affected output has a fix PR (AWAITING_REVIEW, checks passing) or an E1 commit. A
    PR-bot and a human review and merge.
 
-Your token, `consumer_token`, is an engineer agent token. Read `ICEAGE_GUIDE.md` and `context.json`
+Your token, `consumer_token`, is an engineer agent token. `producer_token` is a read-only viewer
+token for the producer server. Read `ICEAGE_GUIDE.md` and `context.json`
 in your sandbox `{sandbox}` first.
 
 **Finish** by writing `report.md` and replying with it. Include:
