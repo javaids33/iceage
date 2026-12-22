@@ -135,7 +135,7 @@ impl CicdContext<'_> {
         }
     }
 
-    fn bridge(&self) -> CatalogBridge<'_> {
+    pub(crate) fn bridge(&self) -> CatalogBridge<'_> {
         CatalogBridge {
             catalog_id: self.catalog_id,
             rest: self.rest,
@@ -158,6 +158,9 @@ pub struct OpenPrRequest {
     pub is_ab_trial: bool,
     pub check_reproduces: bool,
     pub lineage_override: Option<LineageGraph>,
+    /// Build on these input snapshots instead of the inputs' current `main` snapshots (every
+    /// input of the bundle needs one). `None` pins current `main`.
+    pub pins_override: Option<BTreeMap<String, i64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +222,8 @@ struct CandidateSpec<'a> {
     lineage_override: Option<LineageGraph>,
     /// Rebuilding an existing PR: once the table locks are held, the stored PR must still be open.
     require_open_pr: bool,
+    /// Input snapshots to build on; `None` pins each input's current `main`.
+    pins_override: Option<BTreeMap<String, i64>>,
 }
 
 struct CandidateOutcome {
@@ -246,7 +251,7 @@ struct BaseState {
 
 const SIGNED_PROPS: [&str; 5] = ["sha256", "version", "kind", "signer", "signature"];
 
-fn signed_only(props: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub fn signed_only(props: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     SIGNED_PROPS
         .iter()
         .filter_map(|k| props.get(*k).map(|v| (k.to_string(), v.clone())))
@@ -450,7 +455,7 @@ async fn build_and_evaluate(
             polyglot: ctx.polyglot.clone(),
             fuel: None,
             fail_on_gate: false,
-            pins_override: None,
+            pins_override: spec.pins_override.clone(),
         },
     )
     .await?;
@@ -828,6 +833,7 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             check_reproduces: req.check_reproduces,
             lineage_override: req.lineage_override,
             require_open_pr: false,
+            pins_override: req.pins_override,
         },
         &mut written,
     )
@@ -918,6 +924,7 @@ pub async fn open_ab_trial(
                 is_ab_trial: true,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await?;
@@ -1140,6 +1147,9 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
             check_reproduces: prev_summary.map(|s| s.check_reproduces).unwrap_or(false),
             lineage_override: None,
             require_open_pr: true,
+            // The rebuild pins current `main`, so a PR built on an upstream PR's snapshot is
+            // rebuilt on the merged upstream change.
+            pins_override: None,
         },
         &mut written,
     )
@@ -2245,6 +2255,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: true,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2281,6 +2292,7 @@ mod tests {
                 is_ab_trial: true,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2455,6 +2467,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2547,6 +2560,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2755,6 +2769,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2934,6 +2949,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3048,6 +3064,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3258,6 +3275,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3462,6 +3480,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3583,6 +3602,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             }
         };
         let (a, b) = tokio::join!(open_pr(&ctx, req(1)), open_pr(&ctx, req(2)));
@@ -3692,6 +3712,7 @@ mod tests {
             is_ab_trial,
             check_reproduces: false,
             lineage_override: None,
+            pins_override: None,
         };
         let head = |name: &'static str| {
             let rest = &rest;
@@ -3982,6 +4003,7 @@ mod tests {
                     is_ab_trial: false,
                     check_reproduces: false,
                     lineage_override: None,
+                    pins_override: None,
                 },
             )
             .await

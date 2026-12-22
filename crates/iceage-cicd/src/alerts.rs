@@ -64,6 +64,7 @@ pub enum AlertCategory {
     BranchAge,
     Integration,
     Migration,
+    UpstreamChange,
 }
 
 impl AlertCategory {
@@ -77,6 +78,7 @@ impl AlertCategory {
             Self::BranchAge => "branch_age",
             Self::Integration => "integration",
             Self::Migration => "migration",
+            Self::UpstreamChange => "upstream_change",
         }
     }
 
@@ -90,6 +92,7 @@ impl AlertCategory {
             "branch_age" => Ok(Self::BranchAge),
             "integration" => Ok(Self::Integration),
             "migration" => Ok(Self::Migration),
+            "upstream_change" => Ok(Self::UpstreamChange),
             other => Err(IceAgeError::InvalidInput(format!(
                 "unknown alert category {other:?}"
             ))),

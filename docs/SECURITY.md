@@ -98,6 +98,7 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | GET | `/api/catalogs/{id}/tables/{fqn}/revert-plan` | Approver | refusals only (read-only) | `table.revert_plan` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/hold` | Approver | yes (handler; refusals by guard) | `table.hold` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/sql` | Viewer | yes (handler) | `table.sql` |
+| POST | `/api/catalogs/{id}/tables/{fqn}/canary` | Viewer | yes (guard) | `table.canary` |
 | POST | `/api/migrations` | Engineer | yes (guard) | `migration.create` |
 | POST | `/api/migrations/{id}/advance` | Engineer | yes (guard) | `migration.advance` |
 | POST | `/api/migrations/{id}/retire` | Approver | yes (guard) | `migration.retire` |
@@ -125,6 +126,7 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/keys/{id}/trust` | Admin | yes (handler; refusals by guard) | `key.trust` |
 | POST | `/api/alerts/{id}/ack` | Engineer | yes (guard) | `alert.ack` |
 | POST | `/api/alerts/{id}/resolve` | Engineer | yes (guard) | `alert.resolve` |
+| POST | `/api/notices` | Viewer | yes (guard) | `notice.create` |
 | POST | `/api/webhooks` | Admin | yes (guard) | `webhook.upsert` |
 | DELETE | `/api/webhooks/{id}` | Admin | yes (guard) | `webhook.delete` |
 | POST | `/api/webhooks/{id}/test` | Admin | yes (guard) | `webhook.test` |
