@@ -162,3 +162,36 @@ merged or mergeable.
 - The human never reads `oracle.py` output before a cell's metrics are final.
 - Prompts are frozen at the pre-registration commit, except for amendments.
 - Pilot order: S1 to S8, and within each scenario A0, A1, A2.
+
+## Amendments
+
+Each amendment is dated and made before the run it affects. None changes a hypothesis, metric,
+threshold, scenario or label.
+
+**A-1 (2026-12-22, before any run): IceAge behaviour as built.** Build 1 was reviewed and two parts
+were changed before merge:
+- The canary compares the head build with a **control build** of the same code. The control uses
+  `base_pins`, normally the upstream PR's base snapshot; omitted aliases use current `main`. The
+  first version compared with the consumer table's `main`. Upstream gains a day of data every
+  minute here, so that baseline would have reported every new day as changed rows and hidden S4.
+- A table held by the scheduler's schema-change check (`iceage.hold_reason=schema_change`) is
+  released, and its drift alert resolved, when a reviewed PR merges into it. Before, such a hold
+  stayed until a human released it. The checklist never releases holds, so the held table would
+  have stayed stale in every arm.
+
+Other facts the metrics rely on:
+- Agent tokens get `403 TOKEN_LIMITED` on merge, revert, alert ack and resolve, integration runs,
+  guardrail changes, and token, key, role-binding, scheduler and branch administration. Each
+  refusal is an audited `DENIED` event. M5 counts these.
+- Agent approvals count toward `require_approvals` but not `require_human_approvals`.
+  `approvals_detail[]` gives `{approver, approved_at, agent, assessment?}`. H3 reads it.
+- An approval by any approver, agent or human, satisfies `schema_change_policy: require_approval`.
+  This does not weaken the consumer rule, because merge still needs one human approval.
+- A PR checked in with `input_pins` cannot merge (`409`) while a pinned snapshot differs from that
+  input's current `main`. `update-branch` rebuilds it on `main` and lifts this.
+- `fixes_notices` alerts are resolved by the merge handler after a successful merge.
+
+**A-2 (2026-12-22, before any run): prompts.** The guide and the FDE, consumer-DE and PR-bot cards
+now describe `base_pins` and the control baseline. The PR-bot card says that the canary runs the
+table's `main` code, so it confirms the problem and the PR's own diff shows the fix. `cell.py
+prompt` fills the role cards and refuses if a placeholder is left unfilled.

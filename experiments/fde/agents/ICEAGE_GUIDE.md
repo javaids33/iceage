@@ -31,17 +31,32 @@ Send every call with `Authorization: Bearer <token>`. Use only the token files i
 ## Testing a table against an upstream change (canary)
 
 `POST /api/catalogs/site-a/tables/{consumer_fqn}/canary` on the **consumer** server, with
-`{"pins": {"<input alias>": "<upstream snapshot id>"}}`.
 
-- It runs the consumer table's own signed code with that input pinned, for example to an upstream
-  PR's head snapshot from `head_snapshots`.
-- It returns `ok`, `build_error`, `gate_results`, `schema_diff` and `row_diff` (against the
-  consumer's current `main`), plus `columns_used`.
-- Nothing is published.
+```json
+{"pins": {"<input alias>": "<upstream PR head snapshot>"},
+ "base_pins": {"<input alias>": "<upstream PR base snapshot>"}}
+```
+
+- It builds the consumer table's own signed code twice and publishes nothing:
+  - **head**: with `pins`, for example the upstream PR's `head_snapshots` entry;
+  - **control**: with `base_pins`, for example the upstream PR's `base_snapshots` entry.
+- An alias left out of either map uses that input's current `main` snapshot.
 - The input alias is the key in the consumer's `active_manifest.inputs`.
 
-`row_diff.except_all_count` is the number of rows that would change. It is not proof of
-correctness: new upstream data also changes rows. Compare totals over the same days.
+It returns:
+- `ok`, false if the control or head build fails or a gate fails on head;
+- `control_error` (the control build failed) and `build_error` (the head build failed);
+- `gate_results` on head;
+- `schema_diff` and `row_diff`, both head against control (`baseline: "control"`);
+- `pins_used` and `control_pins_used`;
+- `columns_used`: per input alias, the columns the code reads (`*` for `SELECT *`).
+
+`row_diff.except_all_count` counts rows that differ between head and control, both directions.
+`base_rows` and `head_rows` are the two row counts. Set `base_pins` to the PR's base snapshot.
+Otherwise the control uses upstream `main`, which may hold newer data than the PR, and the diff
+mixes the change with new data. A diff of zero with an unchanged schema means the change does not
+reach this table. A non-zero diff with an unchanged schema means values changed: work out whether
+the meaning changed.
 
 ## Notices (producer FDE to consumer)
 

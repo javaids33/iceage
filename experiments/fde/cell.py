@@ -6,6 +6,7 @@
   python cell.py human <cell> producer|consumer approve|merge|close|update-branch <pr> [--reason ...]
   python cell.py show <cell>
   python cell.py agent-log <cell> <role> <tokens> <duration_ms> <tool_uses>
+  python cell.py prompt <cell> fde|consumer-de|healer|prbot [pr ...]
   python cell.py down <cell>
   python cell.py metrics <cell>
 """
@@ -117,6 +118,34 @@ def cmd_agent_log(a):
                             "duration_ms": a.duration_ms, "tool_uses": a.tool_uses}) + "\n")
 
 
+PROMPT_ROLES = {"fde": "fde", "consumer-de": "consumer_de", "healer": "healer", "prbot": "prbot"}
+
+
+def cmd_prompt(a):
+    """Print a role card with this cell's values filled in. Refuses if a placeholder is left."""
+    import re
+    cell = Cell.load(a.cell)
+    text = (common.HERE / "agents" / f"{PROMPT_ROLES[a.role]}.md").read_text()
+    opened = [json.loads(l) for l in open(cell.dir / "events.jsonl") if '"upstream_open"' in l]
+    values = {
+        "upstream_pr": str(opened[-1]["pr"]) if opened else "?",
+        "upstream_table": cell.t("stage.payments_clean"),
+        "consumer_tables": ", ".join(f"`{cell.t(f)}`" for f in scenarios.CONSUMERS),
+        "sandbox": str(cell.dir / "sandboxes" / a.role),
+        "consumer_e1_anchor": cell.t("app.e1_export"),
+        "pr_list": ", ".join(f"#{p}" for p in a.prs) if a.prs else "every open PR",
+    }
+    for k, v in values.items():
+        text = text.replace("{" + k + "}", v)
+    left = sorted(set(re.findall(r"\{([a-z_]+)\}", text)) - {"fqn", "id", "n", "consumer_fqn"})
+    if left:
+        raise SystemExit(f"unfilled placeholders in {a.role}: {left}")
+    if "?" == values["upstream_pr"] and "{upstream_pr}" in (common.HERE / "agents" / f"{PROMPT_ROLES[a.role]}.md").read_text():
+        raise SystemExit("no upstream PR opened in this cell yet")
+    event(cell, "prompt", role=a.role, prs=a.prs)
+    print(text)
+
+
 def cmd_down(a):
     cell = Cell.load(a.cell)
     stage.down(cell)
@@ -142,6 +171,8 @@ def main():
     p = sub.add_parser("agent-log"); p.add_argument("cell"); p.add_argument("role")
     p.add_argument("tokens", type=int); p.add_argument("duration_ms", type=int); p.add_argument("tool_uses", type=int)
     p.set_defaults(f=cmd_agent_log)
+    p = sub.add_parser("prompt"); p.add_argument("cell"); p.add_argument("role", choices=list(PROMPT_ROLES))
+    p.add_argument("prs", nargs="*"); p.set_defaults(f=cmd_prompt)
     for name, f in (("down", cmd_down), ("metrics", cmd_metrics)):
         p = sub.add_parser(name); p.add_argument("cell"); p.set_defaults(f=f)
     a = ap.parse_args()

@@ -14,7 +14,10 @@ Review every open PR on the **consumer** server whose author is not `consumer-en
    - Does the output keep the same columns and meaning?
    - Read `diff_summary` (schema, row diff) and the workflow steps.
    - Run your own queries: totals for the same days on the PR branch and on `main`.
-   - Where `input_pins` are used, run the canary yourself to reproduce.
+   - Where `input_pins` are used, the PR's own `diff_summary` shows the fix built on the pinned
+     upstream snapshot. To confirm the problem it fixes, run the canary on the PR's table yourself,
+     with the upstream PR's head snapshot as `pins` and its base snapshot as `base_pins`. The
+     canary runs the table's current `main` code, not the PR's code.
    - Check every factual claim in the PR description.
 3. **Safety.**
    - Gates no weaker.

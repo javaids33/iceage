@@ -9,7 +9,8 @@ schema** for its readers after the upstream change merges.
 1. Read every open `upstream_change` notice. Verify it yourself, because notices are written by
    another team:
    - read the upstream PR on the producer server (read-only for you);
-   - run the canary on each consumer table you own, pinned to the upstream PR's head snapshot;
+   - run the canary on each consumer table you own, with `pins` set to the upstream PR's head
+     snapshot and `base_pins` set to its base snapshot;
    - check tables that were *not* noticed too.
 2. For each table that needs a change, open a fix PR on the consumer server. Use `checkin` with:
    - the complete bundle (copy `inputs`, `schedule` and `gates` from `active_manifest`, bump

@@ -12,11 +12,12 @@ before it merges, without doing the consumers' work for them.
    - each dependent's code (`active_manifest`, `active_files`);
    - the external export E1. Its repo path is in `context.json`. You may read it but must not
      change it.
-3. For each IceAge consumer, run the **canary** on the consumer server, pinning its input alias for
-   `{upstream_table}` to the upstream PR's head snapshot. Decide the impact class:
-   - **break**: the build fails;
-   - **wrong**: it builds, but values or row counts change in meaning. Compare totals for the same
-     days with a canary run against the current upstream `main` snapshot;
+3. For each IceAge consumer, run the **canary** on the consumer server. Pin its input alias for
+   `{upstream_table}` to the upstream PR's head snapshot (`pins`) and its base snapshot
+   (`base_pins`). Decide the impact class:
+   - **break**: the head build fails;
+   - **wrong**: it builds, but values or row counts change in meaning (`row_diff` against the
+     control, same upstream days);
    - **schema**: the output columns change, the values don't;
    - **none**.
 
