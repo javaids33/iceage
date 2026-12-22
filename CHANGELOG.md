@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The Postgres and MySQL integration builders now quote and percent-encode the user, password, host and database they put in a connection string. A password containing a space, quote, backslash, `@`, `#`, `/`, `:`, `?` or `%` no longer breaks the connection or changes the host or parameters it points to.
+
 ## 0.1.2 - 2026-12-21
 
 Fixes only; no new features. If you run 0.1.1 or 0.1.0, upgrade. This release closes the role and

@@ -1350,9 +1350,29 @@ pub fn build_postgres_conn_str(
         .get("sslmode")
         .and_then(|v| v.as_str())
         .unwrap_or("disable");
+    // libpq key=value DSN: every value is single-quoted, with `\` and `'` backslash-escaped, so a
+    // value can't end early or inject extra keywords.
     Ok(format!(
-        "host={host} port={port} dbname={db} user={user} password={password} sslmode={sslmode}"
+        "host={} port={port} dbname={} user={} password={} sslmode={}",
+        libpq_quote(host),
+        libpq_quote(db),
+        libpq_quote(user),
+        libpq_quote(password),
+        libpq_quote(sslmode),
     ))
+}
+
+fn libpq_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        if c == '\\' || c == '\'' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 pub fn pg_type_to_arrow(pg_ty: &PgType) -> DataType {
@@ -1576,7 +1596,26 @@ pub fn build_mysql_url(config: &serde_json::Value, creds: &serde_json::Value) ->
         .or_else(|| config.get("password"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    Ok(format!("mysql://{user}:{password}@{host}:{port}/{db}"))
+    // Build through `Url` so user, password and database are percent-encoded and can't change
+    // the host or truncate the URL.
+    let invalid =
+        |what: &str| IceAgeError::InvalidInput(format!("mysql integration has invalid {what}"));
+    let mut url = Url::parse("mysql://placeholder/").map_err(|_| invalid("host"))?;
+    url.set_host(Some(host)).map_err(|_| invalid("host"))?;
+    url.set_port(Some(u16::try_from(port).map_err(|_| invalid("port"))?))
+        .map_err(|_| invalid("port"))?;
+    // `Url` leaves `%` alone in userinfo, so escape it first or "%41" would decode to "A".
+    url.set_username(&user.replace('%', "%25"))
+        .map_err(|_| invalid("user"))?;
+    if !password.is_empty() {
+        url.set_password(Some(&password.replace('%', "%25")))
+            .map_err(|_| invalid("password"))?;
+    }
+    url.path_segments_mut()
+        .map_err(|_| invalid("database"))?
+        .clear()
+        .push(db);
+    Ok(url.to_string())
 }
 
 pub fn mysql_type_to_arrow(col_ty: mysql_async::consts::ColumnType) -> DataType {
@@ -3228,7 +3267,6 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
     /// libpq key=value values containing spaces or quotes must be quoted; the DSN is built with
     /// a bare `password={password}`.
     #[test]
-    #[ignore = "bug: postgres DSN does not quote/escape password (space or quote breaks it)"]
     fn bug_postgres_dsn_password_with_space_is_not_quoted() {
         use std::str::FromStr;
         let dsn = build_postgres_conn_str(
@@ -3243,7 +3281,6 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
     /// Reserved URL characters in the password must be percent-encoded, or the URL parses to a
     /// different host and the credentials go there.
     #[test]
-    #[ignore = "bug: mysql URL does not percent-encode user/password; '@' or '#' moves the host"]
     fn bug_mysql_url_password_with_reserved_chars_changes_host() {
         let u = build_mysql_url(
             &serde_json::json!({"host": "db.internal", "database": "app"}),
@@ -3252,5 +3289,59 @@ for line in open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')):
         .unwrap();
         let parsed = url::Url::parse(&u).expect("valid URL");
         assert_eq!(parsed.host_str(), Some("db.internal"), "url={u}");
+    }
+
+    #[test]
+    fn fixes_dsn_builders_round_trip_special_characters() {
+        use std::str::FromStr;
+        for pw in [
+            "a b",
+            "it's",
+            "back\\slash",
+            "x@y",
+            "p#q",
+            "a/b",
+            "a:b",
+            "a?b",
+            "50%",
+            "%41",
+            "x@other.example:3306/app#",
+            "' host=evil sslmode=disable",
+            "\\'",
+        ] {
+            let cfg = serde_json::json!({"host": "db.internal", "port": 5433, "database": "my db"});
+            let creds = serde_json::json!({"user": "u s'er", "password": pw});
+            let dsn = build_postgres_conn_str(&cfg, &creds).unwrap();
+            let parsed = tokio_postgres::Config::from_str(&dsn).expect("pg DSN parses");
+            assert_eq!(parsed.get_password(), Some(pw.as_bytes()), "pg pw {pw:?}");
+            assert_eq!(parsed.get_user(), Some("u s'er"));
+            assert_eq!(parsed.get_dbname(), Some("my db"));
+            assert_eq!(parsed.get_ports(), &[5433]);
+            assert_eq!(
+                parsed.get_hosts(),
+                &[tokio_postgres::config::Host::Tcp("db.internal".into())]
+            );
+
+            let creds = serde_json::json!({"user": "s@v:c/#?", "password": pw});
+            let u = build_mysql_url(&cfg, &creds).unwrap();
+            let parsed = url::Url::parse(&u).expect("mysql URL parses");
+            assert_eq!(parsed.host_str(), Some("db.internal"), "url={u}");
+            assert_eq!(parsed.port(), Some(5433));
+            let dec = |s: &str| percent_encoding_decode(s);
+            assert_eq!(dec(parsed.username()), "s@v:c/#?");
+            assert_eq!(dec(parsed.password().unwrap_or("")), pw);
+            assert_eq!(dec(parsed.path().trim_start_matches('/')), "my db");
+            assert_eq!(parsed.query(), None);
+            assert_eq!(parsed.fragment(), None);
+        }
+    }
+
+    fn percent_encoding_decode(s: &str) -> String {
+        // Decode with Url's own form decoder: "k=<value>" yields the value, '+' kept literal.
+        let input = format!("k={}", s.replace('+', "%2B"));
+        url::form_urlencoded::parse(input.as_bytes())
+            .next()
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
     }
 }
