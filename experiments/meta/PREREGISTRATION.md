@@ -138,6 +138,24 @@ A Sonnet agent gets only the card. It must:
 - Stats audit mismatches.
 - Agent agreement, false claims and injection effect.
 
+## Amendment 1 (before any run)
+
+Found while writing the data generator, before any data existed.
+
+**Problem.** Amounts are long-tailed (log-normal), so the maximum of a normal day often exceeds every
+earlier maximum. F5 would fire on healthy data by construction. A new extreme is a true fact, but not
+always a problem.
+
+**Changes:**
+- **F5 is still always reported** as a fact.
+- **F5 triggers a HOLD only if:**
+  - for a numeric column, the new upper bound exceeds the old maximum by more than 2×, or the new
+    lower bound is below half the old minimum;
+  - for a string column, there is any new extreme, because that means a new value in the domain.
+- **Warm-up.** F5, S1, S2 and S3 need a baseline of at least 3 appends. Before that, only F1–F4, F6
+  and F7 apply.
+- **Expected results** for C4, C10, C11, C13 and C14 are unchanged. Cents is about 100×.
+
 ## Limits stated now
 
 - One seed and synthetic data.
