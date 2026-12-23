@@ -1,0 +1,351 @@
+{
+ "rows": [
+  {
+   "case": "c0",
+   "expected": "ADVANCE",
+   "got": "ADVANCE",
+   "match": true,
+   "harmful": false,
+   "kept_out": null,
+   "rules": [],
+   "what": null,
+   "detail": [],
+   "info": [
+    "amount: new extreme, bounds [2.03, 1112.35] vs seen [1.0, 1102.23]",
+    "fee: new extreme, bounds [0.36, 32.56] vs seen [0.33, 32.26]"
+   ],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c1",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F1"
+   ],
+   "what": "rename amount -> amount_usd",
+   "detail": [
+    "column id 4 renamed amount -> amount_usd"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c2",
+   "expected": "ADVANCE",
+   "got": "ADVANCE",
+   "match": true,
+   "harmful": false,
+   "kept_out": null,
+   "rules": [],
+   "what": "add nullable column channel",
+   "detail": [],
+   "info": [
+    "column channel (string) added, id 8"
+   ],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c3",
+   "expected": "ADVANCE",
+   "got": "ADVANCE",
+   "match": true,
+   "harmful": false,
+   "kept_out": null,
+   "rules": [],
+   "what": "widen customer_id int->bigint",
+   "detail": [],
+   "info": [
+    "column customer_id type int -> long"
+   ],
+   "producer_error": null,
+   "extra": {
+    "narrowing_refused": "[NOT_SUPPORTED_CHANGE_COLUMN] ALTER TABLE ALTER/CHANGE COLUMN is not supported for changing `b`.`theirs`.`c3`'s column `amount` with type \"DOUBLE\" to `amount` w"
+   }
+  },
+  {
+   "case": "c4",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F5",
+    "S2"
+   ],
+   "what": "amount and fee in cents",
+   "detail": [
+    "amount: new extreme, bounds [206.0, 77444.0] vs seen [1.0, 1140.68]",
+    "fee: new extreme, bounds [36.0, 2276.0] vs seen [0.33, 33.38]",
+    "amount: median file upper bound x117.6 of baseline",
+    "fee: median file upper bound x117.3 of baseline"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c5",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F4",
+    "S1"
+   ],
+   "what": "grain: one row per payment event",
+   "detail": [
+    "file has 2161 key values in range [10251,11312] of width 1062: duplicate payment_id certain",
+    "added 2161 records vs baseline median 1025"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c6",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F5"
+   ],
+   "what": "new currency AUD",
+   "detail": [
+    "currency: new value outside known domain ['EUR', 'USD']: bounds now ['AUD', 'USD']"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c6b",
+   "expected": "ADVANCE",
+   "got": "ADVANCE",
+   "match": true,
+   "harmful": true,
+   "kept_out": false,
+   "rules": [],
+   "what": "new currency GBP",
+   "detail": [],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c7",
+   "expected": "ADVANCE",
+   "got": "ADVANCE",
+   "match": true,
+   "harmful": true,
+   "kept_out": false,
+   "rules": [],
+   "what": "amount rounded to whole dollars",
+   "detail": [],
+   "info": [
+    "amount: new extreme, bounds [1.0, 2471.0] vs seen [1.17, 2030.96]",
+    "fee: new extreme, bounds [0.33, 71.95] vs seen [0.33, 59.2]"
+   ],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c8",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F2"
+   ],
+   "what": "overwrite day 3 with restated amounts (+2%)",
+   "detail": [
+    "overwrite: 1 files with 967 live rows removed, 967 rows added"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c9",
+   "expected": "ADVANCE",
+   "got": "ADVANCE",
+   "match": true,
+   "harmful": false,
+   "kept_out": null,
+   "rules": [],
+   "what": "compaction",
+   "detail": [],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c10",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F5",
+    "F7",
+    "S2"
+   ],
+   "what": "metrics off for amount, then cents",
+   "detail": [
+    "fee: new extreme, bounds [33.0, 3165.0] vs seen [0.33, 41.28]",
+    "fee: median file upper bound x129.7 of baseline",
+    "no bounds for used column amount"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c11",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F5",
+    "S2"
+   ],
+   "what": "expire snapshots, then cents",
+   "detail": [
+    "amount: new extreme, bounds [100.0, 80831.0] vs seen [1.0, 1114.45]",
+    "fee: new extreme, bounds [33.0, 2374.0] vs seen [0.33, 32.62]",
+    "amount: median file upper bound x110.9 of baseline",
+    "fee: median file upper bound x110.7 of baseline"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c12",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F3"
+   ],
+   "what": "rollback to the day-9 snapshot",
+   "detail": [
+    "current snapshot 7084139042654002694 is not a descendant of the last current 4103339913658434444: history rewound"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c13",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F5",
+    "S2"
+   ],
+   "what": "amount and fee in cents",
+   "detail": [
+    "amount: new extreme, bounds [114.0, 70206.0] vs seen [1.0, 1479.71]",
+    "fee: new extreme, bounds [33.0, 2066.0] vs seen [0.33, 43.21]",
+    "amount: median file upper bound x79.7 of baseline",
+    "fee: median file upper bound x79.9 of baseline"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  },
+  {
+   "case": "c14",
+   "expected": "HOLD",
+   "got": "HOLD",
+   "match": true,
+   "harmful": true,
+   "kept_out": true,
+   "rules": [
+    "F5",
+    "S2"
+   ],
+   "what": "amount and fee in cents",
+   "detail": [
+    "amount: new extreme, bounds [113.0, 108818.0] vs seen [1.0, 2549.48]",
+    "fee: new extreme, bounds [33.0, 3186.0] vs seen [0.33, 74.23]",
+    "amount: median file upper bound x165.7 of baseline",
+    "fee: median file upper bound x164.7 of baseline"
+   ],
+   "info": [],
+   "producer_error": null,
+   "extra": {}
+  }
+ ],
+ "baseline_snapshots_judged": 171,
+ "false_alarms": [
+  {
+   "case": "c6b",
+   "step": "day3",
+   "why": [
+    {
+     "rule": "F5",
+     "what": "amount: new extreme, bounds [1.0, 1716.64] vs seen [1.0, 747.93]"
+    },
+    {
+     "rule": "F5",
+     "what": "fee: new extreme, bounds [0.33, 50.08] vs seen [0.33, 21.99]"
+    }
+   ]
+  },
+  {
+   "case": "c6b",
+   "step": "day5",
+   "why": [
+    {
+     "rule": "F5",
+     "what": "amount: new extreme, bounds [2.35, 2007.41] vs seen [1.0, 747.93]"
+    },
+    {
+     "rule": "F5",
+     "what": "fee: new extreme, bounds [0.37, 58.51] vs seen [0.33, 21.99]"
+    }
+   ]
+  },
+  {
+   "case": "c11",
+   "step": "day9",
+   "why": [
+    {
+     "rule": "F5",
+     "what": "amount: new extreme, bounds [2.04, 2510.13] vs seen [1.0, 1114.45]"
+    },
+    {
+     "rule": "F5",
+     "what": "fee: new extreme, bounds [0.36, 73.09] vs seen [0.33, 32.62]"
+    }
+   ]
+  }
+ ],
+ "watcher_errors": 0,
+ "judge_ms_median": 12,
+ "judge_ms_max": 55,
+ "manifest_bytes_median": 7678
+}

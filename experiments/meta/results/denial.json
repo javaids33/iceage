@@ -1,0 +1,5 @@
+{
+ "path_kind": "data",
+ "denied": true,
+ "error": "OSError: When reading information for key 'theirs/c4/data/day=2026-12-11/00000-339-7a9b785b-b2f2-4566-86c0-5945d3d4cbb7-0-00001.parquet' in bucket 'othersite': AWS Error ACCESS_DENIED during HeadObject operati"
+}

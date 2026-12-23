@@ -1,0 +1,407 @@
+{
+ "table": "theirs.c4",
+ "format_version": 2,
+ "properties": {
+  "owner": "spark",
+  "write.parquet.compression-codec": "zstd"
+ },
+ "current_snapshot_id": 4791879224402322497,
+ "consumer_pinned_snapshot_id": 6556021800638153615,
+ "snapshot_to_judge": 4791879224402322497,
+ "schemas": [
+  {
+   "schema_id": 0,
+   "fields": [
+    {
+     "id": 1,
+     "name": "payment_id",
+     "type": "long",
+     "required": false
+    },
+    {
+     "id": 2,
+     "name": "day",
+     "type": "date",
+     "required": false
+    },
+    {
+     "id": 3,
+     "name": "customer_id",
+     "type": "int",
+     "required": false
+    },
+    {
+     "id": 4,
+     "name": "amount",
+     "type": "double",
+     "required": false
+    },
+    {
+     "id": 5,
+     "name": "fee",
+     "type": "double",
+     "required": false
+    },
+    {
+     "id": 6,
+     "name": "currency",
+     "type": "string",
+     "required": false
+    },
+    {
+     "id": 7,
+     "name": "status",
+     "type": "string",
+     "required": false
+    }
+   ]
+  }
+ ],
+ "current_schema_id": 0,
+ "snapshots_oldest_first": [
+  {
+   "snapshot_id": 4532159118240269094,
+   "parent": null,
+   "timestamp_ms": 1797988758997,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "0",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "942",
+    "total-records": "942",
+    "total-data-files": "1",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 2462660359981985889,
+   "parent": 4532159118240269094,
+   "timestamp_ms": 1797988762305,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "1",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "969",
+    "total-records": "1911",
+    "total-data-files": "2",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 6730175381392762832,
+   "parent": 2462660359981985889,
+   "timestamp_ms": 1797988765607,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "2",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "942",
+    "total-records": "2853",
+    "total-data-files": "3",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 5758220253358632650,
+   "parent": 6730175381392762832,
+   "timestamp_ms": 1797988770777,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "3",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "1085",
+    "total-records": "3938",
+    "total-data-files": "4",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 5814116126182737591,
+   "parent": 5758220253358632650,
+   "timestamp_ms": 1797988774167,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "4",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "1002",
+    "total-records": "4940",
+    "total-data-files": "5",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 8419564693697277063,
+   "parent": 5814116126182737591,
+   "timestamp_ms": 1797988777530,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "5",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "904",
+    "total-records": "5844",
+    "total-data-files": "6",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 8196247361904682695,
+   "parent": 8419564693697277063,
+   "timestamp_ms": 1797988780844,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "6",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "979",
+    "total-records": "6823",
+    "total-data-files": "7",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 6409270009983761913,
+   "parent": 8196247361904682695,
+   "timestamp_ms": 1797988784303,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "7",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "1034",
+    "total-records": "7857",
+    "total-data-files": "8",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 8563436172325231447,
+   "parent": 6409270009983761913,
+   "timestamp_ms": 1797988787604,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "8",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "1078",
+    "total-records": "8935",
+    "total-data-files": "9",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 6556021800638153615,
+   "parent": 8563436172325231447,
+   "timestamp_ms": 1797988790890,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "9",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "957",
+    "total-records": "9892",
+    "total-data-files": "10",
+    "app-name": "producer.py"
+   }
+  },
+  {
+   "snapshot_id": 4791879224402322497,
+   "parent": 6556021800638153615,
+   "timestamp_ms": 1797988794190,
+   "operation": "append",
+   "schema_id": 0,
+   "summary": {
+    "manifests-created": "1",
+    "manifests-kept": "10",
+    "manifests-replaced": "0",
+    "added-data-files": "1",
+    "added-records": "1011",
+    "total-records": "10903",
+    "total-data-files": "11",
+    "app-name": "producer.py"
+   }
+  }
+ ],
+ "snapshots_retained_in_metadata": 11,
+ "consumer_contract": {
+  "used_columns": [
+   "payment_id",
+   "day",
+   "amount",
+   "fee",
+   "currency",
+   "status"
+  ],
+  "key": "payment_id",
+  "note": "Written by the consumer. Describes what the consumer's own tables read from this table."
+ },
+ "profile": {
+  "baseline": {
+   "appends": 10,
+   "median_added_records": 974.0,
+   "columns": {
+    "payment_id": {
+     "min_lower": 1,
+     "max_upper": 9892,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 5392.0
+    },
+    "day": {
+     "min_lower": 20788,
+     "max_upper": 20797,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 20792.5
+    },
+    "customer_id": {
+     "min_lower": 1,
+     "max_upper": 5000,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 4998.0
+    },
+    "amount": {
+     "min_lower": 1.0,
+     "max_upper": 1140.68,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 658.4649999999999
+    },
+    "fee": {
+     "min_lower": 0.33,
+     "max_upper": 33.38,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 19.395
+    },
+    "currency": {
+     "min_lower": "EUR",
+     "max_upper": "USD",
+     "files_without_bounds": 0,
+     "null_fraction": 0.0
+    },
+    "status": {
+     "min_lower": "refunded",
+     "max_upper": "settled",
+     "files_without_bounds": 0,
+     "null_fraction": 0.0
+    }
+   }
+  },
+  "snapshot_to_judge": {
+   "operation": "append",
+   "added_files": 1,
+   "added_records": 1011,
+   "deleted_files": 0,
+   "deleted_rows": 0,
+   "columns": {
+    "payment_id": {
+     "min_lower": 9893,
+     "max_upper": 10903,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 10903
+    },
+    "day": {
+     "min_lower": 20798,
+     "max_upper": 20798,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 20798
+    },
+    "customer_id": {
+     "min_lower": 5,
+     "max_upper": 4999,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 4999
+    },
+    "amount": {
+     "min_lower": 206.0,
+     "max_upper": 77444.0,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 77444.0
+    },
+    "fee": {
+     "min_lower": 36.0,
+     "max_upper": 2276.0,
+     "files_without_bounds": 0,
+     "null_fraction": 0.0,
+     "median_file_upper": 2276.0
+    },
+    "currency": {
+     "min_lower": "EUR",
+     "max_upper": "USD",
+     "files_without_bounds": 0,
+     "null_fraction": 0.0
+    },
+    "status": {
+     "min_lower": "refunded",
+     "max_upper": "settled",
+     "files_without_bounds": 0,
+     "null_fraction": 0.0
+    }
+   },
+   "per_file_key_check": [
+    {
+     "records": 1011,
+     "payment_id_lower": 9893,
+     "payment_id_upper": 10903
+    }
+   ]
+  }
+ },
+ "watcher_verdict": {
+  "decision": "HOLD",
+  "facts": [
+   {
+    "rule": "F5",
+    "what": "amount: new extreme, bounds [206.0, 77444.0] vs seen [1.0, 1140.68]"
+   },
+   {
+    "rule": "F5",
+    "what": "fee: new extreme, bounds [36.0, 2276.0] vs seen [0.33, 33.38]"
+   }
+  ],
+  "signals": [
+   {
+    "rule": "S2",
+    "what": "amount: median file upper bound x117.6 of baseline"
+   },
+   {
+    "rule": "S2",
+    "what": "fee: median file upper bound x117.3 of baseline"
+   }
+  ],
+  "blind": [],
+  "info": [],
+  "notes": []
+ }
+}

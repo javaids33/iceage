@@ -1,0 +1,202 @@
+{"case": "c0", "table": "c0", "step": "day0", "kind": "baseline", "snapshot_id": 2834019357912755807, "commit_ms": 1797988567360, "logged_ms": 1797988567561}
+{"case": "c0", "table": "c0", "step": "day1", "kind": "baseline", "snapshot_id": 3327965222052441165, "commit_ms": 1797988570970, "logged_ms": 1797988571022}
+{"case": "c0", "table": "c0", "step": "day2", "kind": "baseline", "snapshot_id": 6004175911637828120, "commit_ms": 1797988574350, "logged_ms": 1797988574395}
+{"case": "c0", "table": "c0", "step": "day3", "kind": "baseline", "snapshot_id": 5467089882652674708, "commit_ms": 1797988579564, "logged_ms": 1797988579610}
+{"case": "c0", "table": "c0", "step": "day4", "kind": "baseline", "snapshot_id": 3367366514107492151, "commit_ms": 1797988582994, "logged_ms": 1797988583033}
+{"case": "c0", "table": "c0", "step": "day5", "kind": "baseline", "snapshot_id": 5561094707750360780, "commit_ms": 1797988586364, "logged_ms": 1797988586419}
+{"case": "c0", "table": "c0", "step": "day6", "kind": "baseline", "snapshot_id": 7744787875036972036, "commit_ms": 1797988589861, "logged_ms": 1797988589902}
+{"case": "c0", "table": "c0", "step": "day7", "kind": "baseline", "snapshot_id": 3818160806201494877, "commit_ms": 1797988593204, "logged_ms": 1797988593241}
+{"case": "c0", "table": "c0", "step": "day8", "kind": "baseline", "snapshot_id": 6728093382816699771, "commit_ms": 1797988596552, "logged_ms": 1797988596592}
+{"case": "c0", "table": "c0", "step": "day9", "kind": "baseline", "snapshot_id": 1321817024413692009, "commit_ms": 1797988599916, "logged_ms": 1797988599954}
+{"case": "c0", "table": "c0", "step": "day10", "kind": "baseline", "snapshot_id": 3482085779294414245, "commit_ms": 1797988603402, "logged_ms": 1797988603440}
+{"case": "c0", "table": "c0", "step": "day11", "kind": "baseline", "snapshot_id": 6134374094776851357, "commit_ms": 1797988606722, "logged_ms": 1797988606751}
+{"case": "c0", "table": "c0", "step": "day12", "kind": "baseline", "snapshot_id": 7527258213894132213, "commit_ms": 1797988611938, "logged_ms": 1797988611969}
+{"case": "c0", "table": "c0", "step": "day13", "kind": "baseline", "snapshot_id": 4164411845058942704, "commit_ms": 1797988615261, "logged_ms": 1797988615289}
+{"case": "c0", "table": "c0", "step": "day14", "kind": "baseline", "snapshot_id": 3786928144695345758, "commit_ms": 1797988618566, "logged_ms": 1797988618595}
+{"case": "c0", "table": "c0", "step": "day15", "kind": "baseline", "snapshot_id": 4114199729024552452, "commit_ms": 1797988621881, "logged_ms": 1797988621925}
+{"case": "c0", "table": "c0", "step": "day16", "kind": "baseline", "snapshot_id": 1566293492437152171, "commit_ms": 1797988625202, "logged_ms": 1797988625230}
+{"case": "c0", "table": "c0", "step": "day17", "kind": "baseline", "snapshot_id": 8190975478428606852, "commit_ms": 1797988628517, "logged_ms": 1797988628550}
+{"case": "c0", "table": "c0", "step": "day18", "kind": "baseline", "snapshot_id": 1154862097039102407, "commit_ms": 1797988631858, "logged_ms": 1797988631890}
+{"case": "c0", "table": "c0", "step": "day19", "kind": "baseline", "snapshot_id": 4230927247692212730, "commit_ms": 1797988635160, "logged_ms": 1797988635200}
+{"case": "c0", "table": "c0", "step": "done", "kind": "done", "logged_ms": 1797988638203}
+{"case": "c1", "table": "c1", "step": "day0", "kind": "baseline", "snapshot_id": 8731758367526097395, "commit_ms": 1797988638536, "logged_ms": 1797988638584}
+{"case": "c1", "table": "c1", "step": "day1", "kind": "baseline", "snapshot_id": 9218520446279162806, "commit_ms": 1797988643695, "logged_ms": 1797988643724}
+{"case": "c1", "table": "c1", "step": "day2", "kind": "baseline", "snapshot_id": 3986704611145312794, "commit_ms": 1797988647014, "logged_ms": 1797988647046}
+{"case": "c1", "table": "c1", "step": "day3", "kind": "baseline", "snapshot_id": 8927855380965346720, "commit_ms": 1797988650343, "logged_ms": 1797988650378}
+{"case": "c1", "table": "c1", "step": "day4", "kind": "baseline", "snapshot_id": 2741143864737696337, "commit_ms": 1797988653675, "logged_ms": 1797988653710}
+{"case": "c1", "table": "c1", "step": "day5", "kind": "baseline", "snapshot_id": 4547011938965845098, "commit_ms": 1797988656990, "logged_ms": 1797988657026}
+{"case": "c1", "table": "c1", "step": "day6", "kind": "baseline", "snapshot_id": 3080021577185317755, "commit_ms": 1797988660298, "logged_ms": 1797988660330}
+{"case": "c1", "table": "c1", "step": "day7", "kind": "baseline", "snapshot_id": 6154257104459381523, "commit_ms": 1797988663768, "logged_ms": 1797988663801}
+{"case": "c1", "table": "c1", "step": "day8", "kind": "baseline", "snapshot_id": 6537636703666118030, "commit_ms": 1797988667074, "logged_ms": 1797988667105}
+{"case": "c1", "table": "c1", "step": "day9", "kind": "baseline", "snapshot_id": 6702024757021559924, "commit_ms": 1797988670373, "logged_ms": 1797988670405}
+{"case": "c1", "table": "c1", "step": "day10", "kind": "change", "snapshot_id": 4823688500314408289, "commit_ms": 1797988675658, "logged_ms": 1797988675689, "what": "rename amount -> amount_usd"}
+{"case": "c1", "table": "c1", "step": "done", "kind": "done", "logged_ms": 1797988678692}
+{"case": "c2", "table": "c2", "step": "day0", "kind": "baseline", "snapshot_id": 4546081026964236323, "commit_ms": 1797988678991, "logged_ms": 1797988679022}
+{"case": "c2", "table": "c2", "step": "day1", "kind": "baseline", "snapshot_id": 9032808677137998327, "commit_ms": 1797988682315, "logged_ms": 1797988682345}
+{"case": "c2", "table": "c2", "step": "day2", "kind": "baseline", "snapshot_id": 5813785042090571207, "commit_ms": 1797988685606, "logged_ms": 1797988685636}
+{"case": "c2", "table": "c2", "step": "day3", "kind": "baseline", "snapshot_id": 3782523037274291054, "commit_ms": 1797988688901, "logged_ms": 1797988688929}
+{"case": "c2", "table": "c2", "step": "day4", "kind": "baseline", "snapshot_id": 4477876344429564494, "commit_ms": 1797988692204, "logged_ms": 1797988692237}
+{"case": "c2", "table": "c2", "step": "day5", "kind": "baseline", "snapshot_id": 346859359092706019, "commit_ms": 1797988695533, "logged_ms": 1797988695567}
+{"case": "c2", "table": "c2", "step": "day6", "kind": "baseline", "snapshot_id": 8445120056990539440, "commit_ms": 1797988698841, "logged_ms": 1797988698886}
+{"case": "c2", "table": "c2", "step": "day7", "kind": "baseline", "snapshot_id": 6460864235358664745, "commit_ms": 1797988702159, "logged_ms": 1797988702199}
+{"case": "c2", "table": "c2", "step": "day8", "kind": "baseline", "snapshot_id": 5043505667164233355, "commit_ms": 1797988707320, "logged_ms": 1797988707348}
+{"case": "c2", "table": "c2", "step": "day9", "kind": "baseline", "snapshot_id": 6559973728234824820, "commit_ms": 1797988710598, "logged_ms": 1797988710627}
+{"case": "c2", "table": "c2", "step": "day10", "kind": "change", "snapshot_id": 1830406315306542162, "commit_ms": 1797988713974, "logged_ms": 1797988714003, "what": "add nullable column channel", "harmless": true}
+{"case": "c2", "table": "c2", "step": "done", "kind": "done", "logged_ms": 1797988717006}
+{"case": "c3", "table": "c3", "step": "day0", "kind": "baseline", "snapshot_id": 1958625314804270418, "commit_ms": 1797988717294, "logged_ms": 1797988717323}
+{"case": "c3", "table": "c3", "step": "day1", "kind": "baseline", "snapshot_id": 7239815915666867511, "commit_ms": 1797988720581, "logged_ms": 1797988720613}
+{"case": "c3", "table": "c3", "step": "day2", "kind": "baseline", "snapshot_id": 48375522599755182, "commit_ms": 1797988724014, "logged_ms": 1797988724045}
+{"case": "c3", "table": "c3", "step": "day3", "kind": "baseline", "snapshot_id": 8818924388044033899, "commit_ms": 1797988727322, "logged_ms": 1797988727350}
+{"case": "c3", "table": "c3", "step": "day4", "kind": "baseline", "snapshot_id": 7370966445143223834, "commit_ms": 1797988730605, "logged_ms": 1797988730633}
+{"case": "c3", "table": "c3", "step": "day5", "kind": "baseline", "snapshot_id": 8878487150978867673, "commit_ms": 1797988733903, "logged_ms": 1797988733935}
+{"case": "c3", "table": "c3", "step": "day6", "kind": "baseline", "snapshot_id": 9095635740119119125, "commit_ms": 1797988739083, "logged_ms": 1797988739113}
+{"case": "c3", "table": "c3", "step": "day7", "kind": "baseline", "snapshot_id": 4037745707512833995, "commit_ms": 1797988742359, "logged_ms": 1797988742391}
+{"case": "c3", "table": "c3", "step": "day8", "kind": "baseline", "snapshot_id": 5854285417034843763, "commit_ms": 1797988745656, "logged_ms": 1797988745686}
+{"case": "c3", "table": "c3", "step": "day9", "kind": "baseline", "snapshot_id": 1180025510687610574, "commit_ms": 1797988748949, "logged_ms": 1797988748978}
+{"case": "c3", "table": "c3", "step": "day10", "kind": "change", "snapshot_id": 2712155725722596612, "commit_ms": 1797988752429, "logged_ms": 1797988752453, "what": "widen customer_id int->bigint", "harmless": true, "narrowing_refused": "[NOT_SUPPORTED_CHANGE_COLUMN] ALTER TABLE ALTER/CHANGE COLUMN is not supported for changing `b`.`theirs`.`c3`'s column `amount` with type \"DOUBLE\" to `amount` w"}
+{"case": "c3", "table": "c3", "step": "done", "kind": "done", "logged_ms": 1797988755456}
+{"case": "c4", "table": "c4", "step": "day0", "kind": "baseline", "snapshot_id": 4532159118240269094, "commit_ms": 1797988758997, "logged_ms": 1797988759040}
+{"case": "c4", "table": "c4", "step": "day1", "kind": "baseline", "snapshot_id": 2462660359981985889, "commit_ms": 1797988762305, "logged_ms": 1797988762338}
+{"case": "c4", "table": "c4", "step": "day2", "kind": "baseline", "snapshot_id": 6730175381392762832, "commit_ms": 1797988765607, "logged_ms": 1797988765639}
+{"case": "c4", "table": "c4", "step": "day3", "kind": "baseline", "snapshot_id": 5758220253358632650, "commit_ms": 1797988770777, "logged_ms": 1797988770807}
+{"case": "c4", "table": "c4", "step": "day4", "kind": "baseline", "snapshot_id": 5814116126182737591, "commit_ms": 1797988774167, "logged_ms": 1797988774208}
+{"case": "c4", "table": "c4", "step": "day5", "kind": "baseline", "snapshot_id": 8419564693697277063, "commit_ms": 1797988777530, "logged_ms": 1797988777557}
+{"case": "c4", "table": "c4", "step": "day6", "kind": "baseline", "snapshot_id": 8196247361904682695, "commit_ms": 1797988780844, "logged_ms": 1797988780873}
+{"case": "c4", "table": "c4", "step": "day7", "kind": "baseline", "snapshot_id": 6409270009983761913, "commit_ms": 1797988784303, "logged_ms": 1797988784343}
+{"case": "c4", "table": "c4", "step": "day8", "kind": "baseline", "snapshot_id": 8563436172325231447, "commit_ms": 1797988787604, "logged_ms": 1797988787636}
+{"case": "c4", "table": "c4", "step": "day9", "kind": "baseline", "snapshot_id": 6556021800638153615, "commit_ms": 1797988790890, "logged_ms": 1797988790920}
+{"case": "c4", "table": "c4", "step": "day10", "kind": "change", "snapshot_id": 4791879224402322497, "commit_ms": 1797988794190, "logged_ms": 1797988794215, "what": "amount and fee in cents"}
+{"case": "c4", "table": "c4", "step": "done", "kind": "done", "logged_ms": 1797988797218}
+{"case": "c5", "table": "c5", "step": "day0", "kind": "baseline", "snapshot_id": 4912544581111554797, "commit_ms": 1797988797493, "logged_ms": 1797988797518}
+{"case": "c5", "table": "c5", "step": "day1", "kind": "baseline", "snapshot_id": 863621248617268782, "commit_ms": 1797988802620, "logged_ms": 1797988802650}
+{"case": "c5", "table": "c5", "step": "day2", "kind": "baseline", "snapshot_id": 3529547247833533124, "commit_ms": 1797988805909, "logged_ms": 1797988805936}
+{"case": "c5", "table": "c5", "step": "day3", "kind": "baseline", "snapshot_id": 170630896817827567, "commit_ms": 1797988809183, "logged_ms": 1797988809219}
+{"case": "c5", "table": "c5", "step": "day4", "kind": "baseline", "snapshot_id": 6220353236803744474, "commit_ms": 1797988812478, "logged_ms": 1797988812508}
+{"case": "c5", "table": "c5", "step": "day5", "kind": "baseline", "snapshot_id": 6437179825034447329, "commit_ms": 1797988815762, "logged_ms": 1797988815789}
+{"case": "c5", "table": "c5", "step": "day6", "kind": "baseline", "snapshot_id": 2816403527630519985, "commit_ms": 1797988819053, "logged_ms": 1797988819079}
+{"case": "c5", "table": "c5", "step": "day7", "kind": "baseline", "snapshot_id": 1067773708001552816, "commit_ms": 1797988822340, "logged_ms": 1797988822370}
+{"case": "c5", "table": "c5", "step": "day8", "kind": "baseline", "snapshot_id": 8038524828193200243, "commit_ms": 1797988825643, "logged_ms": 1797988825678}
+{"case": "c5", "table": "c5", "step": "day9", "kind": "baseline", "snapshot_id": 7948671692678860536, "commit_ms": 1797988829020, "logged_ms": 1797988829047}
+{"case": "c5", "table": "c5", "step": "day10", "kind": "change", "snapshot_id": 6109481662871067779, "commit_ms": 1797988834185, "logged_ms": 1797988834207, "what": "grain: one row per payment event"}
+{"case": "c5", "table": "c5", "step": "done", "kind": "done", "logged_ms": 1797988837210}
+{"case": "c6", "table": "c6", "step": "day0", "kind": "baseline", "snapshot_id": 5832081595127559230, "commit_ms": 1797988837484, "logged_ms": 1797988837508}
+{"case": "c6", "table": "c6", "step": "day1", "kind": "baseline", "snapshot_id": 335137726867657631, "commit_ms": 1797988840762, "logged_ms": 1797988840803}
+{"case": "c6", "table": "c6", "step": "day2", "kind": "baseline", "snapshot_id": 1298218903734095613, "commit_ms": 1797988844086, "logged_ms": 1797988844119}
+{"case": "c6", "table": "c6", "step": "day3", "kind": "baseline", "snapshot_id": 6845616777788664876, "commit_ms": 1797988847372, "logged_ms": 1797988847398}
+{"case": "c6", "table": "c6", "step": "day4", "kind": "baseline", "snapshot_id": 6188482865691897645, "commit_ms": 1797988850648, "logged_ms": 1797988850674}
+{"case": "c6", "table": "c6", "step": "day5", "kind": "baseline", "snapshot_id": 2917257803793547113, "commit_ms": 1797988854016, "logged_ms": 1797988854042}
+{"case": "c6", "table": "c6", "step": "day6", "kind": "baseline", "snapshot_id": 4977361462614091568, "commit_ms": 1797988857359, "logged_ms": 1797988857395}
+{"case": "c6", "table": "c6", "step": "day7", "kind": "baseline", "snapshot_id": 2705492904994176516, "commit_ms": 1797988860638, "logged_ms": 1797988860668}
+{"case": "c6", "table": "c6", "step": "day8", "kind": "baseline", "snapshot_id": 4702767804597910927, "commit_ms": 1797988865780, "logged_ms": 1797988865806}
+{"case": "c6", "table": "c6", "step": "day9", "kind": "baseline", "snapshot_id": 2044894851723057057, "commit_ms": 1797988869063, "logged_ms": 1797988869090}
+{"case": "c6", "table": "c6", "step": "day10", "kind": "change", "snapshot_id": 1688268004065745447, "commit_ms": 1797988872344, "logged_ms": 1797988872374, "what": "new currency AUD"}
+{"case": "c6", "table": "c6", "step": "done", "kind": "done", "logged_ms": 1797988875376}
+{"case": "c6b", "table": "c6b", "step": "day0", "kind": "baseline", "snapshot_id": 7163880893486984832, "commit_ms": 1797988875651, "logged_ms": 1797988875677}
+{"case": "c6b", "table": "c6b", "step": "day1", "kind": "baseline", "snapshot_id": 1219591325877247432, "commit_ms": 1797988878928, "logged_ms": 1797988878954}
+{"case": "c6b", "table": "c6b", "step": "day2", "kind": "baseline", "snapshot_id": 761711084272555540, "commit_ms": 1797988882200, "logged_ms": 1797988882228}
+{"case": "c6b", "table": "c6b", "step": "day3", "kind": "baseline", "snapshot_id": 5673680683324288923, "commit_ms": 1797988885501, "logged_ms": 1797988885528}
+{"case": "c6b", "table": "c6b", "step": "day4", "kind": "baseline", "snapshot_id": 4122471456788695951, "commit_ms": 1797988888775, "logged_ms": 1797988888802}
+{"case": "c6b", "table": "c6b", "step": "day5", "kind": "baseline", "snapshot_id": 9012325603989457029, "commit_ms": 1797988892054, "logged_ms": 1797988892084}
+{"case": "c6b", "table": "c6b", "step": "day6", "kind": "baseline", "snapshot_id": 1017377677763018054, "commit_ms": 1797988897150, "logged_ms": 1797988897184}
+{"case": "c6b", "table": "c6b", "step": "day7", "kind": "baseline", "snapshot_id": 1393360945789710424, "commit_ms": 1797988900526, "logged_ms": 1797988900555}
+{"case": "c6b", "table": "c6b", "step": "day8", "kind": "baseline", "snapshot_id": 433310230672622773, "commit_ms": 1797988903812, "logged_ms": 1797988903841}
+{"case": "c6b", "table": "c6b", "step": "day9", "kind": "baseline", "snapshot_id": 5148991037919703383, "commit_ms": 1797988907127, "logged_ms": 1797988907159}
+{"case": "c6b", "table": "c6b", "step": "day10", "kind": "change", "snapshot_id": 1066597494831201976, "commit_ms": 1797988910418, "logged_ms": 1797988910449, "what": "new currency GBP"}
+{"case": "c6b", "table": "c6b", "step": "done", "kind": "done", "logged_ms": 1797988913452}
+{"case": "c7", "table": "c7", "step": "day0", "kind": "baseline", "snapshot_id": 4656412923423524435, "commit_ms": 1797988913721, "logged_ms": 1797988913751}
+{"case": "c7", "table": "c7", "step": "day1", "kind": "baseline", "snapshot_id": 6682560726095581262, "commit_ms": 1797988917018, "logged_ms": 1797988917064}
+{"case": "c7", "table": "c7", "step": "day2", "kind": "baseline", "snapshot_id": 6057122021706950866, "commit_ms": 1797988920317, "logged_ms": 1797988920342}
+{"case": "c7", "table": "c7", "step": "day3", "kind": "baseline", "snapshot_id": 1116160401888818253, "commit_ms": 1797988923689, "logged_ms": 1797988923718}
+{"case": "c7", "table": "c7", "step": "day4", "kind": "baseline", "snapshot_id": 7908742954522289209, "commit_ms": 1797988928848, "logged_ms": 1797988928877}
+{"case": "c7", "table": "c7", "step": "day5", "kind": "baseline", "snapshot_id": 1296000688766082459, "commit_ms": 1797988932121, "logged_ms": 1797988932148}
+{"case": "c7", "table": "c7", "step": "day6", "kind": "baseline", "snapshot_id": 3773021765777871406, "commit_ms": 1797988935393, "logged_ms": 1797988935419}
+{"case": "c7", "table": "c7", "step": "day7", "kind": "baseline", "snapshot_id": 8633833817391882153, "commit_ms": 1797988938664, "logged_ms": 1797988938691}
+{"case": "c7", "table": "c7", "step": "day8", "kind": "baseline", "snapshot_id": 8302747321113978388, "commit_ms": 1797988941974, "logged_ms": 1797988942013}
+{"case": "c7", "table": "c7", "step": "day9", "kind": "baseline", "snapshot_id": 5711184603201661846, "commit_ms": 1797988945289, "logged_ms": 1797988945316}
+{"case": "c7", "table": "c7", "step": "day10", "kind": "change", "snapshot_id": 2082738992612463093, "commit_ms": 1797988948574, "logged_ms": 1797988948598, "what": "amount rounded to whole dollars"}
+{"case": "c7", "table": "c7", "step": "done", "kind": "done", "logged_ms": 1797988951601}
+{"case": "c8", "table": "c8", "step": "day0", "kind": "baseline", "snapshot_id": 3917774651616862119, "commit_ms": 1797988951889, "logged_ms": 1797988951920}
+{"case": "c8", "table": "c8", "step": "day1", "kind": "baseline", "snapshot_id": 4217233837787242762, "commit_ms": 1797988955165, "logged_ms": 1797988955189}
+{"case": "c8", "table": "c8", "step": "day2", "kind": "baseline", "snapshot_id": 300694289797652025, "commit_ms": 1797988960301, "logged_ms": 1797988960330}
+{"case": "c8", "table": "c8", "step": "day3", "kind": "baseline", "snapshot_id": 6643180541973555898, "commit_ms": 1797988963572, "logged_ms": 1797988963601}
+{"case": "c8", "table": "c8", "step": "day4", "kind": "baseline", "snapshot_id": 3450681568239753099, "commit_ms": 1797988966856, "logged_ms": 1797988966889}
+{"case": "c8", "table": "c8", "step": "day5", "kind": "baseline", "snapshot_id": 7307947007790735452, "commit_ms": 1797988970251, "logged_ms": 1797988970278}
+{"case": "c8", "table": "c8", "step": "day6", "kind": "baseline", "snapshot_id": 8166174172898724620, "commit_ms": 1797988973530, "logged_ms": 1797988973555}
+{"case": "c8", "table": "c8", "step": "day7", "kind": "baseline", "snapshot_id": 7027677762865165774, "commit_ms": 1797988976800, "logged_ms": 1797988976824}
+{"case": "c8", "table": "c8", "step": "day8", "kind": "baseline", "snapshot_id": 8698449692913489936, "commit_ms": 1797988980080, "logged_ms": 1797988980104}
+{"case": "c8", "table": "c8", "step": "day9", "kind": "baseline", "snapshot_id": 3386250987134451712, "commit_ms": 1797988983351, "logged_ms": 1797988983376}
+{"case": "c8", "table": "c8", "step": "restate_day3", "kind": "change", "snapshot_id": 8605933027639834281, "commit_ms": 1797988987231, "logged_ms": 1797988987256, "what": "overwrite day 3 with restated amounts (+2%)"}
+{"case": "c8", "table": "c8", "step": "done", "kind": "done", "logged_ms": 1797988992109}
+{"case": "c9", "table": "c9", "step": "day0", "kind": "baseline", "snapshot_id": 8970118933738271300, "commit_ms": 1797988992373, "logged_ms": 1797988992397}
+{"case": "c9", "table": "c9", "step": "day1", "kind": "baseline", "snapshot_id": 3275879395747163695, "commit_ms": 1797988995654, "logged_ms": 1797988995678}
+{"case": "c9", "table": "c9", "step": "day2", "kind": "baseline", "snapshot_id": 2580450319329325136, "commit_ms": 1797988998947, "logged_ms": 1797988998970}
+{"case": "c9", "table": "c9", "step": "day3", "kind": "baseline", "snapshot_id": 2666797232823356921, "commit_ms": 1797989002216, "logged_ms": 1797989002240}
+{"case": "c9", "table": "c9", "step": "day4", "kind": "baseline", "snapshot_id": 1061825916142699347, "commit_ms": 1797989005498, "logged_ms": 1797989005522}
+{"case": "c9", "table": "c9", "step": "day5", "kind": "baseline", "snapshot_id": 3920289517505538274, "commit_ms": 1797989008780, "logged_ms": 1797989008806}
+{"case": "c9", "table": "c9", "step": "day6", "kind": "baseline", "snapshot_id": 1381850399678472032, "commit_ms": 1797989012084, "logged_ms": 1797989012110}
+{"case": "c9", "table": "c9", "step": "day7", "kind": "baseline", "snapshot_id": 4242503740969340609, "commit_ms": 1797989015382, "logged_ms": 1797989015408}
+{"case": "c9", "table": "c9", "step": "day8", "kind": "baseline", "snapshot_id": 8153779933450835699, "commit_ms": 1797989018671, "logged_ms": 1797989018697}
+{"case": "c9", "table": "c9", "step": "day9", "kind": "baseline", "snapshot_id": 8152605913827449914, "commit_ms": 1797989023774, "logged_ms": 1797989023798}
+{"case": "c9", "table": "c9", "step": "compact", "kind": "change", "snapshot_id": 8246989519913484295, "commit_ms": 1797989027228, "logged_ms": 1797989027279, "what": "compaction", "harmless": true}
+{"case": "c9", "table": "c9", "step": "done", "kind": "done", "logged_ms": 1797989030282}
+{"case": "c10", "table": "c10", "step": "day0", "kind": "baseline", "snapshot_id": 1819665545664995010, "commit_ms": 1797989030622, "logged_ms": 1797989030649}
+{"case": "c10", "table": "c10", "step": "day1", "kind": "baseline", "snapshot_id": 7386603762279523933, "commit_ms": 1797989033895, "logged_ms": 1797989033920}
+{"case": "c10", "table": "c10", "step": "day2", "kind": "baseline", "snapshot_id": 1265392201014056229, "commit_ms": 1797989037171, "logged_ms": 1797989037196}
+{"case": "c10", "table": "c10", "step": "day3", "kind": "baseline", "snapshot_id": 7507738267037245570, "commit_ms": 1797989040446, "logged_ms": 1797989040471}
+{"case": "c10", "table": "c10", "step": "day4", "kind": "baseline", "snapshot_id": 4862077849416527917, "commit_ms": 1797989043732, "logged_ms": 1797989043768}
+{"case": "c10", "table": "c10", "step": "day5", "kind": "baseline", "snapshot_id": 1629055674355223801, "commit_ms": 1797989047052, "logged_ms": 1797989047078}
+{"case": "c10", "table": "c10", "step": "day6", "kind": "baseline", "snapshot_id": 6775347931684868770, "commit_ms": 1797989050325, "logged_ms": 1797989050355}
+{"case": "c10", "table": "c10", "step": "day7", "kind": "baseline", "snapshot_id": 2165064006617531293, "commit_ms": 1797989055538, "logged_ms": 1797989055562}
+{"case": "c10", "table": "c10", "step": "day8", "kind": "baseline", "snapshot_id": 3007433776411365760, "commit_ms": 1797989058820, "logged_ms": 1797989058850}
+{"case": "c10", "table": "c10", "step": "day9", "kind": "baseline", "snapshot_id": 8707303074700838993, "commit_ms": 1797989062117, "logged_ms": 1797989062142}
+{"case": "c10", "table": "c10", "step": "day10", "kind": "change", "snapshot_id": 6343357202279921089, "commit_ms": 1797989065411, "logged_ms": 1797989065433, "what": "metrics off for amount, then cents"}
+{"case": "c10", "table": "c10", "step": "done", "kind": "done", "logged_ms": 1797989068435}
+{"case": "c11", "table": "c11", "step": "day0", "kind": "baseline", "snapshot_id": 5758138371804838182, "commit_ms": 1797989068701, "logged_ms": 1797989068726}
+{"case": "c11", "table": "c11", "step": "day1", "kind": "baseline", "snapshot_id": 9149780785419418626, "commit_ms": 1797989071975, "logged_ms": 1797989072000}
+{"case": "c11", "table": "c11", "step": "day2", "kind": "baseline", "snapshot_id": 3204818608768002645, "commit_ms": 1797989075277, "logged_ms": 1797989075303}
+{"case": "c11", "table": "c11", "step": "day3", "kind": "baseline", "snapshot_id": 848216871228666984, "commit_ms": 1797989078563, "logged_ms": 1797989078586}
+{"case": "c11", "table": "c11", "step": "day4", "kind": "baseline", "snapshot_id": 2674037923213247811, "commit_ms": 1797989081841, "logged_ms": 1797989081868}
+{"case": "c11", "table": "c11", "step": "day5", "kind": "baseline", "snapshot_id": 5883894013975283403, "commit_ms": 1797989086979, "logged_ms": 1797989087003}
+{"case": "c11", "table": "c11", "step": "day6", "kind": "baseline", "snapshot_id": 2275277045050937596, "commit_ms": 1797989090268, "logged_ms": 1797989090290}
+{"case": "c11", "table": "c11", "step": "day7", "kind": "baseline", "snapshot_id": 4677179807659515321, "commit_ms": 1797989093539, "logged_ms": 1797989093566}
+{"case": "c11", "table": "c11", "step": "day8", "kind": "baseline", "snapshot_id": 348983762918204833, "commit_ms": 1797989096813, "logged_ms": 1797989096838}
+{"case": "c11", "table": "c11", "step": "day9", "kind": "baseline", "snapshot_id": 5810905360082688883, "commit_ms": 1797989100170, "logged_ms": 1797989100202}
+{"case": "c11", "table": "c11", "step": "day10", "kind": "change", "snapshot_id": 377477393796250126, "commit_ms": 1797989105875, "logged_ms": 1797989105903, "what": "expire snapshots, then cents"}
+{"case": "c11", "table": "c11", "step": "done", "kind": "done", "logged_ms": 1797989108906}
+{"case": "c12", "table": "c12", "step": "day0", "kind": "baseline", "snapshot_id": 771691744422626425, "commit_ms": 1797989109198, "logged_ms": 1797989109223}
+{"case": "c12", "table": "c12", "step": "day1", "kind": "baseline", "snapshot_id": 7151712829290281288, "commit_ms": 1797989112471, "logged_ms": 1797989112503}
+{"case": "c12", "table": "c12", "step": "day2", "kind": "baseline", "snapshot_id": 1245496852072459449, "commit_ms": 1797989115758, "logged_ms": 1797989115779}
+{"case": "c12", "table": "c12", "step": "day3", "kind": "baseline", "snapshot_id": 6518034407170302326, "commit_ms": 1797989120979, "logged_ms": 1797989121006}
+{"case": "c12", "table": "c12", "step": "day4", "kind": "baseline", "snapshot_id": 2017950014368562192, "commit_ms": 1797989124242, "logged_ms": 1797989124273}
+{"case": "c12", "table": "c12", "step": "day5", "kind": "baseline", "snapshot_id": 8629331812423773873, "commit_ms": 1797989127540, "logged_ms": 1797989127564}
+{"case": "c12", "table": "c12", "step": "day6", "kind": "baseline", "snapshot_id": 6268441200060225511, "commit_ms": 1797989130809, "logged_ms": 1797989130832}
+{"case": "c12", "table": "c12", "step": "day7", "kind": "baseline", "snapshot_id": 2784957024500765391, "commit_ms": 1797989134079, "logged_ms": 1797989134112}
+{"case": "c12", "table": "c12", "step": "day8", "kind": "baseline", "snapshot_id": 606361987857811026, "commit_ms": 1797989137385, "logged_ms": 1797989137408}
+{"case": "c12", "table": "c12", "step": "day9", "kind": "baseline", "snapshot_id": 7084139042654002694, "commit_ms": 1797989140673, "logged_ms": 1797989140700}
+{"case": "c12", "table": "c12", "step": "day10", "kind": "baseline", "snapshot_id": 4103339913658434444, "commit_ms": 1797989144015, "logged_ms": 1797989144035}
+{"case": "c12", "table": "c12", "step": "rollback_to_day9", "kind": "change", "snapshot_id": 7084139042654002694, "commit_ms": 1797989140673, "logged_ms": 1797989147085, "what": "rollback to the day-9 snapshot"}
+{"case": "c12", "table": "c12", "step": "done", "kind": "done", "logged_ms": 1797989151915}
+{"case": "c13", "table": "c13", "step": "day0", "kind": "baseline", "snapshot_id": 2165811619219041045, "commit_ms": 1797989152182, "logged_ms": 1797989152206}
+{"case": "c13", "table": "c13", "step": "day1", "kind": "baseline", "snapshot_id": 9124443209098905817, "commit_ms": 1797989155461, "logged_ms": 1797989155487}
+{"case": "c13", "table": "c13", "step": "day2", "kind": "baseline", "snapshot_id": 5605259558148432435, "commit_ms": 1797989158750, "logged_ms": 1797989158775}
+{"case": "c13", "table": "c13", "step": "day3", "kind": "baseline", "snapshot_id": 3808322824293438120, "commit_ms": 1797989162013, "logged_ms": 1797989162039}
+{"case": "c13", "table": "c13", "step": "day4", "kind": "baseline", "snapshot_id": 2404205056674984862, "commit_ms": 1797989165276, "logged_ms": 1797989165299}
+{"case": "c13", "table": "c13", "step": "day5", "kind": "baseline", "snapshot_id": 2789136385920760075, "commit_ms": 1797989168545, "logged_ms": 1797989168568}
+{"case": "c13", "table": "c13", "step": "day6", "kind": "baseline", "snapshot_id": 2190907423046477020, "commit_ms": 1797989171818, "logged_ms": 1797989171846}
+{"case": "c13", "table": "c13", "step": "day7", "kind": "baseline", "snapshot_id": 5641118402577393215, "commit_ms": 1797989175088, "logged_ms": 1797989175112}
+{"case": "c13", "table": "c13", "step": "day8", "kind": "baseline", "snapshot_id": 7247968210825798003, "commit_ms": 1797989178357, "logged_ms": 1797989178381}
+{"case": "c13", "table": "c13", "step": "day9", "kind": "baseline", "snapshot_id": 9139479319777373472, "commit_ms": 1797989183486, "logged_ms": 1797989183511}
+{"case": "c13", "table": "c13", "step": "day10", "kind": "change", "snapshot_id": 5902023361254722396, "commit_ms": 1797989186755, "logged_ms": 1797989186775, "what": "amount and fee in cents"}
+{"case": "c13", "table": "c13", "step": "done", "kind": "done", "logged_ms": 1797989189776}
+{"case": "c14", "table": "c14", "step": "day0", "kind": "baseline", "snapshot_id": 4908523513480000562, "commit_ms": 1797989190035, "logged_ms": 1797989190058}
+{"case": "c14", "table": "c14", "step": "day1", "kind": "baseline", "snapshot_id": 1107115062899127159, "commit_ms": 1797989193297, "logged_ms": 1797989193318}
+{"case": "c14", "table": "c14", "step": "day2", "kind": "baseline", "snapshot_id": 6641759330036574412, "commit_ms": 1797989196558, "logged_ms": 1797989196578}
+{"case": "c14", "table": "c14", "step": "day3", "kind": "baseline", "snapshot_id": 4721325264014728830, "commit_ms": 1797989199881, "logged_ms": 1797989199910}
+{"case": "c14", "table": "c14", "step": "day4", "kind": "baseline", "snapshot_id": 2453900335058195461, "commit_ms": 1797989203206, "logged_ms": 1797989203231}
+{"case": "c14", "table": "c14", "step": "day5", "kind": "baseline", "snapshot_id": 4506276934948684358, "commit_ms": 1797989206471, "logged_ms": 1797989206507}
+{"case": "c14", "table": "c14", "step": "day6", "kind": "baseline", "snapshot_id": 7898738399254842484, "commit_ms": 1797989209751, "logged_ms": 1797989209772}
+{"case": "c14", "table": "c14", "step": "day7", "kind": "baseline", "snapshot_id": 7051877143649033892, "commit_ms": 1797989214901, "logged_ms": 1797989214924}
+{"case": "c14", "table": "c14", "step": "day8", "kind": "baseline", "snapshot_id": 7013478431544773525, "commit_ms": 1797989218194, "logged_ms": 1797989218229}
+{"case": "c14", "table": "c14", "step": "day9", "kind": "baseline", "snapshot_id": 2087568477384607056, "commit_ms": 1797989221471, "logged_ms": 1797989221494}
+{"case": "c14", "table": "c14", "step": "day10", "kind": "change", "snapshot_id": 5333444719969142255, "commit_ms": 1797989224923, "logged_ms": 1797989224943, "what": "amount and fee in cents"}
+{"case": "c14", "table": "c14", "step": "done", "kind": "done", "logged_ms": 1797989227947}
