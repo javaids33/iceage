@@ -356,6 +356,7 @@ pub async fn seed_multibranch_demo(
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await?;
@@ -472,6 +473,7 @@ pub async fn seed_multibranch_demo(
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await?;

@@ -434,6 +434,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                         {i > 0 ? ' · ' : ''}
                         <CheckCircle2 size={11} style={{ verticalAlign: 'middle', color: 'var(--accent-green)' }} />{' '}
                         approved by <strong style={{ color: 'var(--text-primary)' }}>{a.approver}</strong>
+                        {a.agent ? <span className="pill pill-muted" style={{ marginLeft: 4 }}>agent</span> : null}
                         {a.approved_at ? (
                           <span title={formatTimestamp(a.approved_at)}> · {formatRelative(a.approved_at)}</span>
                         ) : null}
@@ -441,6 +442,39 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                     ))
                   )}
                 </div>
+                {approvals.filter((a) => a.assessment).map((a, i) => (
+                  <details key={`assess-${a.approver}-${i}`} className="text-sm" style={{ marginTop: 6 }} data-testid="pr-assessment" open>
+                    <summary>
+                      {a.approver}'s assessment: <strong>{a.assessment!.risk}</strong> risk. {a.assessment!.summary}
+                    </summary>
+                    <ul style={{ margin: '4px 0 0 18px' }}>
+                      {a.assessment!.factors.map((f, j) => (
+                        <li key={j}>
+                          <strong>{f.name}:</strong> {f.finding}
+                          {f.evidence ? <span className="text-muted"> (evidence: {f.evidence})</span> : null}
+                        </li>
+                      ))}
+                    </ul>
+                    {a.assessment!.relied_on?.length ? (
+                      <div className="text-muted" style={{ marginTop: 2 }}>Relied on: {a.assessment!.relied_on.join(', ')}</div>
+                    ) : null}
+                  </details>
+                ))}
+                {selectedPr.input_pins?.length ? (
+                  <div className="text-sm" style={{ marginTop: 6 }} data-testid="pr-input-pins">
+                    {selectedPr.input_pins.map((p) => (
+                      <div key={p.alias}>
+                        Input <code>{p.alias}</code> ({p.table}) pinned to {p.pinned_snapshot_id}: <strong>{p.state.replace('_', ' ')}</strong>.{' '}
+                        <span className="text-muted">{p.next_step}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {selectedPr.fixes_notices?.length ? (
+                  <div className="text-sm text-muted" style={{ marginTop: 4 }}>
+                    Answers {selectedPr.fixes_notices.length === 1 ? 'notice' : 'notices'} {selectedPr.fixes_notices.join(', ')}; merging resolves {selectedPr.fixes_notices.length === 1 ? 'it' : 'them'}.
+                  </div>
+                ) : null}
               </div>
 
               {!terminal && (

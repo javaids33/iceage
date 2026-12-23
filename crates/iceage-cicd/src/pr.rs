@@ -35,9 +35,9 @@ use crate::workflows::{WorkflowBundleContext, WorkflowEngine, WorkflowRunWithSte
 /// PR states and the storage-free rules around them live in `iceage_core::pr_rules`, shared with
 /// the browser playground.
 pub use iceage_core::pr_rules::{
-    approver_names, derive_status, is_open_status, parse_approvals, unified_diff, Approval,
-    PR_AWAITING_REVIEW, PR_CHECKS_FAILING, PR_CLOSED, PR_MERGED, PR_OUT_OF_DATE, PR_READY,
-    PR_REJECTED,
+    agent_approver_names, approver_names, derive_status, is_open_status, parse_approvals,
+    unified_diff, Approval, Assessment, ASSESSMENT_SHAPE, PR_AWAITING_REVIEW, PR_CHECKS_FAILING,
+    PR_CLOSED, PR_MERGED, PR_OUT_OF_DATE, PR_READY, PR_REJECTED,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,7 +135,7 @@ impl CicdContext<'_> {
         }
     }
 
-    fn bridge(&self) -> CatalogBridge<'_> {
+    pub(crate) fn bridge(&self) -> CatalogBridge<'_> {
         CatalogBridge {
             catalog_id: self.catalog_id,
             rest: self.rest,
@@ -158,6 +158,9 @@ pub struct OpenPrRequest {
     pub is_ab_trial: bool,
     pub check_reproduces: bool,
     pub lineage_override: Option<LineageGraph>,
+    /// Build on these input snapshots instead of the inputs' current `main` snapshots (every
+    /// input of the bundle needs one). `None` pins current `main`.
+    pub pins_override: Option<BTreeMap<String, i64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,11 +217,14 @@ struct CandidateSpec<'a> {
     signed_props: &'a BTreeMap<String, String>,
     author: &'a str,
     approvals: Vec<String>,
+    agent_approvers: Vec<String>,
     branch_created_at: DateTime<Utc>,
     check_reproduces: bool,
     lineage_override: Option<LineageGraph>,
     /// Rebuilding an existing PR: once the table locks are held, the stored PR must still be open.
     require_open_pr: bool,
+    /// Input snapshots to build on; `None` pins each input's current `main`.
+    pins_override: Option<BTreeMap<String, i64>>,
 }
 
 struct CandidateOutcome {
@@ -246,7 +252,7 @@ struct BaseState {
 
 const SIGNED_PROPS: [&str; 5] = ["sha256", "version", "kind", "signer", "signature"];
 
-fn signed_only(props: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub fn signed_only(props: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     SIGNED_PROPS
         .iter()
         .filter_map(|k| props.get(*k).map(|v| (k.to_string(), v.clone())))
@@ -450,7 +456,7 @@ async fn build_and_evaluate(
             polyglot: ctx.polyglot.clone(),
             fuel: None,
             fail_on_gate: false,
-            pins_override: None,
+            pins_override: spec.pins_override.clone(),
         },
     )
     .await?;
@@ -734,6 +740,7 @@ async fn build_and_evaluate(
                 branch_created_at: spec.branch_created_at,
                 now: Utc::now(),
                 approvals: spec.approvals.clone(),
+                agent_approvers: spec.agent_approvers.clone(),
                 schema_change_approved: !spec.approvals.is_empty(),
                 author: Some(spec.author.to_string()),
             },
@@ -824,10 +831,12 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
             signed_props: &req.signed_props,
             author: &req.author,
             approvals: vec![],
+            agent_approvers: vec![],
             branch_created_at: now,
             check_reproduces: req.check_reproduces,
             lineage_override: req.lineage_override,
             require_open_pr: false,
+            pins_override: req.pins_override,
         },
         &mut written,
     )
@@ -918,6 +927,7 @@ pub async fn open_ab_trial(
                 is_ab_trial: true,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await?;
@@ -948,6 +958,19 @@ fn load_pr(db: &StateDb, id_or_num: &str) -> Result<PullRequestRecord> {
 }
 
 pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullRequestRecord> {
+    approve_pr_as(db, id_or_num, approver, false, None)
+}
+
+/// Record an approval. `agent` says the approver's token was an agent token; such an approval
+/// counts toward `require_approvals` but not `require_human_approvals`. The assessment is stored
+/// with the approval.
+pub fn approve_pr_as(
+    db: &StateDb,
+    id_or_num: &str,
+    approver: &str,
+    agent: bool,
+    assessment: Option<Assessment>,
+) -> Result<PullRequestRecord> {
     let approver_clean = approver.trim();
     if approver_clean.is_empty() {
         return Err(IceAgeError::InvalidInput("approver cannot be empty".into()));
@@ -971,6 +994,8 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
         approvals.push(Approval {
             approver: approver_clean.to_string(),
             approved_at: Some(Utc::now().to_rfc3339()),
+            agent,
+            assessment,
         });
     }
     pr.approvals_json = serde_json::to_value(&approvals)?;
@@ -1017,6 +1042,11 @@ pub fn approve_pr(db: &StateDb, id_or_num: &str, approver: &str) -> Result<PullR
                 now: Utc::now(),
                 schema_change_approved: !names.is_empty(),
                 approvals: names,
+                agent_approvers: approvals
+                    .iter()
+                    .filter(|a| a.agent)
+                    .map(|a| a.approver.clone())
+                    .collect(),
                 author: Some(pr.author.clone()),
             },
         )?;
@@ -1136,10 +1166,14 @@ pub async fn update_pr_branch(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<
             signed_props: &signed,
             author: &pr.author,
             approvals: approver_names(&pr.approvals_json),
+            agent_approvers: agent_approver_names(&pr.approvals_json),
             branch_created_at: now,
             check_reproduces: prev_summary.map(|s| s.check_reproduces).unwrap_or(false),
             lineage_override: None,
             require_open_pr: true,
+            // The rebuild pins current `main`, so a PR built on an upstream PR's snapshot is
+            // rebuilt on the merged upstream change.
+            pins_override: None,
         },
         &mut written,
     )
@@ -1362,6 +1396,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     let head_snapshots: BTreeMap<String, i64> =
         serde_json::from_value(pr.head_snapshots_json.clone())?;
     let approvals = approver_names(&pr.approvals_json);
+    let agent_approvers = agent_approver_names(&pr.approvals_json);
     let diff_summary: PrDiffSummary = serde_json::from_value(pr.diff_summary_json.clone())?;
 
     // 0. `pull_request` workflows must have passed for the current build. This is the same
@@ -1427,6 +1462,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
             now: Utc::now(),
             schema_change_approved: !approvals.is_empty(),
             approvals,
+            agent_approvers,
             author: Some(pr.author.clone()),
         },
     )?;
@@ -1518,6 +1554,18 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     pr.updated_at = now_str.clone();
     pr.merged_at = Some(now_str);
     ctx.db.upsert_pull_request(&pr)?;
+
+    // A target whose scheduled build was failing is rebuilt on the next scheduler tick
+    // (reason `forced_after_fix_merge`, no backoff), so the fix is proven and its alert resolved.
+    // A table the scheduler's schema gate held is released: this reviewed PR published the schema.
+    let released = crate::scheduler::release_schema_gate_holds(ctx, &targets, pr.number).await;
+    if !released.is_empty() {
+        tracing::info!(pr = pr.number, targets = ?released, "released schema-change holds");
+    }
+    let rerun = crate::scheduler::mark_rerun_after_fix_merge(ctx, &targets);
+    if !rerun.is_empty() {
+        tracing::info!(pr = pr.number, targets = ?rerun, "marked for rebuild after fix merge");
+    }
 
     // Experimental: LTS channels with auto_backport follow main (ICEAGE_AUTO_BACKPORT=1 only).
     if crate::channels::auto_backport_enabled() {
@@ -2063,6 +2111,9 @@ fn compute_code_diffs(
             || f.ends_with(".js")
             || f.ends_with(".sh")
             || f.ends_with(".rs")
+            // Docs shipped in the signed bundle, such as a table's AGENTS.md contract: a change to
+            // them is a change reviewers must see.
+            || f.ends_with(".md")
         {
             files_to_compare.insert(f.clone());
         }
@@ -2145,6 +2196,31 @@ mod tests {
         };
         files.insert("run.py".into(), script.into_bytes());
         Bundle::new(files).unwrap()
+    }
+
+    #[test]
+    fn code_diff_shows_changes_to_bundled_markdown_contracts() {
+        let base = make_python_bundle("1.0.0", "mart.out", 1, false);
+        let mut files = base.files.clone();
+        files.insert("AGENTS.md".into(), b"amount is USD dollars\n".to_vec());
+        let with_doc = Bundle::new(files.clone()).unwrap();
+        let manifest = with_doc.manifest().unwrap();
+        let bases = BTreeMap::from([("mart.out".to_string(), base)]);
+        let added = compute_code_diffs(&manifest, &with_doc, &bases);
+        assert!(added.iter().any(|d| d.file == "AGENTS.md" && d.unified_diff.contains("+amount is USD dollars")), "{added:?}");
+
+        files.insert("AGENTS.md".into(), b"amount is USD cents\n".to_vec());
+        let changed = Bundle::new(files).unwrap();
+        let bases = BTreeMap::from([("mart.out".to_string(), with_doc)]);
+        let diff = compute_code_diffs(&manifest, &changed, &bases);
+        let d = diff
+            .iter()
+            .find(|d| d.file == "AGENTS.md")
+            .expect("AGENTS.md diff");
+        assert!(
+            d.unified_diff.contains("-amount is USD dollars")
+                && d.unified_diff.contains("+amount is USD cents")
+        );
     }
 
     #[tokio::test]
@@ -2245,6 +2321,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: true,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2281,6 +2358,7 @@ mod tests {
                 is_ab_trial: true,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2455,6 +2533,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2547,6 +2626,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2673,6 +2753,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 0,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -2755,6 +2836,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -2776,6 +2858,54 @@ mod tests {
     }
 
     #[test]
+    fn approve_pr_as_records_agent_flag_and_assessment() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.upsert_pull_request(&PullRequestRecord {
+            id: "pr-agent-1".into(),
+            number: 1,
+            title: "t".into(),
+            description: "".into(),
+            catalog_id: "site-a".into(),
+            author: "alice".into(),
+            status: "AWAITING_REVIEW".into(),
+            branch_name: "pr_1".into(),
+            targets_json: serde_json::json!(["mart.revenue"]),
+            base_snapshots_json: serde_json::json!({}),
+            head_snapshots_json: serde_json::json!({}),
+            bundle_sha256: "abc".into(),
+            git_repo_id: None,
+            git_ref: None,
+            git_commit_sha: None,
+            diff_summary_json: serde_json::json!({}),
+            blast_radius_json: serde_json::json!({}),
+            approvals_json: serde_json::json!([]),
+            expires_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+            merged_at: None,
+        })
+        .unwrap();
+        let assessment = Assessment {
+            risk: "low".into(),
+            summary: "additive".into(),
+            factors: vec![iceage_core::pr_rules::AssessmentFactor {
+                name: "schema".into(),
+                finding: "nullable column".into(),
+                evidence: "diff".into(),
+            }],
+            relied_on: vec![],
+        };
+        let pr = approve_pr_as(&db, "pr-agent-1", "bot", true, Some(assessment.clone())).unwrap();
+        let pr = approve_pr(&db, &pr.id, "bob").unwrap();
+        let detail = parse_approvals(&pr.approvals_json);
+        assert!(detail[0].agent && detail[0].assessment.as_ref() == Some(&assessment));
+        assert!(!detail[1].agent && detail[1].assessment.is_none());
+        assert_eq!(agent_approver_names(&pr.approvals_json), vec!["bot"]);
+        assert_eq!(approver_names(&pr.approvals_json), vec!["bot", "bob"]);
+    }
+
+    #[test]
     fn approve_pr_rejects_self_approval_when_require_independent_approver_enabled() {
         let db = StateDb::open_in_memory().unwrap();
         crate::guardrails::upsert_guardrail(
@@ -2791,6 +2921,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 1,
                 require_independent_approver: true,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -2853,6 +2984,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 0,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -2934,6 +3066,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3048,6 +3181,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3258,6 +3392,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3462,6 +3597,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             },
         )
         .await
@@ -3583,6 +3719,7 @@ mod tests {
                 is_ab_trial: false,
                 check_reproduces: false,
                 lineage_override: None,
+                pins_override: None,
             }
         };
         let (a, b) = tokio::join!(open_pr(&ctx, req(1)), open_pr(&ctx, req(2)));
@@ -3692,6 +3829,7 @@ mod tests {
             is_ab_trial,
             check_reproduces: false,
             lineage_override: None,
+            pins_override: None,
         };
         let head = |name: &'static str| {
             let rest = &rest;
@@ -3982,6 +4120,7 @@ mod tests {
                     is_ab_trial: false,
                     check_reproduces: false,
                     lineage_override: None,
+                    pins_override: None,
                 },
             )
             .await
@@ -4215,6 +4354,139 @@ mod tests {
         assert_eq!(merged.status, PR_MERGED);
     }
 
+    /// Merging a fix for a target whose scheduled build is failing marks it for an immediate
+    /// rebuild; merging into a healthy table marks nothing.
+    #[tokio::test]
+    async fn merge_marks_a_failing_target_for_rerun_after_fix() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let targets = vec![REVIEW_T.to_string()];
+        let opened = fx.open().await;
+        crate::scheduler::record_build_failure(
+            &ctx,
+            &crate::job_state::build_job(ctx.catalog_id, REVIEW_T),
+            &targets,
+            "schedule_due",
+            "boom",
+        );
+        assert!(!crate::scheduler::fix_merge_marked(&ctx, &targets));
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert!(crate::scheduler::fix_merge_marked(&ctx, &targets));
+    }
+
+    #[tokio::test]
+    async fn merge_into_a_healthy_target_marks_no_rerun() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let opened = fx.open().await;
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert!(!crate::scheduler::fix_merge_marked(
+            &ctx,
+            &[REVIEW_T.to_string()]
+        ));
+    }
+
+    /// A hold set by the scheduler's schema gate is lifted when a reviewed PR merges into the
+    /// table: hold and reason are removed, the drift alert is resolved, and the scheduler builds
+    /// the table again.
+    #[tokio::test]
+    async fn merge_releases_a_schema_gate_hold_and_resolves_its_alert() {
+        use crate::alerts::{AlertCategory, AlertSeverity, NewAlert};
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let opened = fx.open().await;
+        fx.rest
+            .set_properties(
+                REVIEW_T,
+                BTreeMap::from([
+                    (HOLD_PROPERTY.to_string(), "true".to_string()),
+                    (
+                        crate::scheduler::HOLD_REASON_PROPERTY.to_string(),
+                        crate::scheduler::HOLD_REASON_SCHEMA_CHANGE.to_string(),
+                    ),
+                ]),
+            )
+            .await
+            .unwrap();
+        fx.alerts
+            .emit(
+                NewAlert {
+                    severity: AlertSeverity::Warning,
+                    category: AlertCategory::Drift,
+                    catalog_id: Some(ctx.catalog_id.to_string()),
+                    asset_fqn: Some(REVIEW_T.to_string()),
+                    title: "Scheduled rebuild blocked: schema change".into(),
+                    message: "x".into(),
+                    details_json: serde_json::json!({}),
+                }
+                .with_dedup_key(crate::scheduler::schema_gate_dedup_key(REVIEW_T)),
+            )
+            .unwrap();
+
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        let meta = fx.rest.load_table_fqn(REVIEW_T).await.unwrap().metadata;
+        assert!(!meta.is_held());
+        assert!(!meta
+            .properties
+            .contains_key(crate::scheduler::HOLD_REASON_PROPERTY));
+        assert!(fx.alerts.list_alerts(Some("OPEN")).unwrap().is_empty());
+        assert_eq!(fx.alerts.list_alerts(Some("RESOLVED")).unwrap().len(), 1);
+
+        // The test bundle has no schedule of its own, so force the tick; the point is that the
+        // table is no longer skipped as held.
+        let r = crate::scheduler::tick_schedules(&ctx, Some(&["mart".to_string()]), true, None)
+            .await
+            .unwrap();
+        assert!(r.skipped_held.is_empty(), "{r:?}");
+        assert_eq!(r.triggered_bundles.len() + r.unchanged.len(), 1, "{r:?}");
+    }
+
+    /// Holds that are not the schema gate's (post-merge check, revert, manual) survive a merge.
+    #[tokio::test]
+    async fn merge_keeps_holds_that_are_not_schema_gate_holds() {
+        let Some(fx) = ReviewFx::new().await else {
+            return;
+        };
+        for wf in fx.workflows.list_workflows().unwrap() {
+            fx.workflows
+                .upsert_workflow_yaml(&wf.definition_yaml, None, false)
+                .unwrap();
+        }
+        let ctx = fx.ctx();
+        let opened = fx.open().await;
+        fx.rest
+            .set_properties(
+                REVIEW_T,
+                BTreeMap::from([(HOLD_PROPERTY.to_string(), "true".to_string())]),
+            )
+            .await
+            .unwrap();
+        merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        let meta = fx.rest.load_table_fqn(REVIEW_T).await.unwrap().metadata;
+        assert!(meta.is_held(), "a plain hold is not released by a merge");
+    }
+
     /// The branch-age guardrail says "rebase/recheck required", and `update_pr_branch` rebuilds
     /// the branch and extends `expires_at`, but `merge_pr` (and `approve_pr`) measure the age from
     /// `pr.created_at`, which an update never changes. A PR older than `max_branch_age_hours`
@@ -4303,6 +4575,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 1,
                 require_independent_approver: true,
+                require_human_approvals: 0,
             },
         )
         .unwrap();

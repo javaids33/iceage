@@ -710,7 +710,8 @@ pub fn plan_gitops_import(
                     && ex.require_gates_pass == g.require_gates_pass
                     && ex.schema_change_policy == g.schema_change_policy
                     && ex.require_approvals == g.require_approvals
-                    && ex.require_independent_approver == g.require_independent_approver =>
+                    && ex.require_independent_approver == g.require_independent_approver
+                    && ex.require_human_approvals == g.require_human_approvals =>
             {
                 "unchanged"
             }

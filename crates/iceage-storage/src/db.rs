@@ -332,6 +332,12 @@ pub struct ApiTokenRecord {
     pub created_at: String,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
+    /// Held by an AI agent: barred from merging, reverting and administration (see the route guard).
+    #[serde(default)]
+    pub agent: bool,
+    /// When set, the token may only call write routes whose action name is listed.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,7 +427,7 @@ pub struct ChannelBackportRecord {
 }
 
 pub struct StateDb {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 fn next_pr_number_locked(conn: &Connection) -> Result<i64> {
@@ -445,7 +451,7 @@ fn next_pr_number_locked(conn: &Connection) -> Result<i64> {
     Ok(max_num.unwrap_or(0) + 1)
 }
 
-fn map_sql(e: rusqlite::Error) -> IceAgeError {
+pub(crate) fn map_sql(e: rusqlite::Error) -> IceAgeError {
     IceAgeError::Sqlite(e.to_string())
 }
 
@@ -941,6 +947,14 @@ impl StateDb {
             "TEXT NOT NULL DEFAULT 'ed25519'",
         )?;
         ensure_column(&conn, "trusted_keys", "external_key_ref", "TEXT")?;
+        ensure_column(&conn, "api_tokens", "agent", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "api_tokens", "scopes_json", "TEXT")?;
+        ensure_column(
+            &conn,
+            "guardrails",
+            "require_human_approvals",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column(
             &conn,
             "trusted_keys",
@@ -970,6 +984,7 @@ impl StateDb {
         // backporting every old channel. Channels set to true after this runs are kept. The marker
         // is a kv_state key rather than a schema_migrations version so it cannot collide with a
         // version number another branch adds.
+        crate::watch_store::migrate(&conn)?;
         // One IMMEDIATE transaction for the check, the UPDATE and the marker: two processes
         // opening the same 0.1.x database at once serialize here (the second waits on the busy
         // timeout, then sees the marker), so neither fails start-up on the marker's key nor
@@ -1109,8 +1124,8 @@ impl StateDb {
                 0
             };
             conn.execute(
-                "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, updated_at)
-                 VALUES ('guardrail-global', 'global', 1, 0, 1, 'require_approval', NULL, 0, 24, 0, ?1, ?2)",
+                "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, require_human_approvals, updated_at)
+                 VALUES ('guardrail-global', 'global', 1, 0, 1, 'require_approval', NULL, 0, 24, 0, ?1, 0, ?2)",
                 params![default_indep, now],
             )
             .map_err(map_sql)?;
@@ -1770,7 +1785,7 @@ jobs:
     pub fn list_guardrails(&self) -> Result<Vec<GuardrailRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, updated_at FROM guardrails ORDER BY scope ASC")
+            .prepare("SELECT id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, require_human_approvals, updated_at FROM guardrails ORDER BY scope ASC")
             .map_err(map_sql)?;
         let rows = stmt
             .query_map([], |r| {
@@ -1786,7 +1801,8 @@ jobs:
                     max_branch_age_hours: r.get(8)?,
                     require_approvals: r.get(9)?,
                     require_independent_approver: r.get::<_, i64>(10)? != 0,
-                    updated_at: r.get(11)?,
+                    require_human_approvals: r.get(11)?,
+                    updated_at: r.get(12)?,
                 })
             })
             .map_err(map_sql)?;
@@ -1797,8 +1813,8 @@ jobs:
     pub fn upsert_guardrail(&self, g: &GuardrailRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            "INSERT INTO guardrails (id, scope, require_signed_bundle, require_active_signer, require_gates_pass, schema_change_policy, max_row_delta_percent, require_git_clean, max_branch_age_hours, require_approvals, require_independent_approver, require_human_approvals, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(scope) DO UPDATE SET
                 require_signed_bundle=excluded.require_signed_bundle,
                 require_active_signer=excluded.require_active_signer,
@@ -1809,6 +1825,7 @@ jobs:
                 max_branch_age_hours=excluded.max_branch_age_hours,
                 require_approvals=excluded.require_approvals,
                 require_independent_approver=excluded.require_independent_approver,
+                require_human_approvals=excluded.require_human_approvals,
                 updated_at=excluded.updated_at",
             params![
                 g.id, g.scope,
@@ -1821,6 +1838,7 @@ jobs:
                 g.max_branch_age_hours,
                 g.require_approvals,
                 if g.require_independent_approver { 1 } else { 0 },
+                g.require_human_approvals,
                 g.updated_at
             ],
         )
@@ -2406,8 +2424,8 @@ jobs:
     pub fn insert_api_token(&self, tok: &ApiTokenRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO api_tokens (id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO api_tokens (id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at, agent, scopes_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 tok.id,
                 tok.name,
@@ -2418,6 +2436,10 @@ jobs:
                 tok.created_at,
                 tok.expires_at,
                 tok.revoked_at,
+                tok.agent as i64,
+                tok.scopes
+                    .as_ref()
+                    .map(|s| serde_json::to_string(s).unwrap_or_else(|_| "[]".into())),
             ],
         )
         .map_err(map_sql)?;
@@ -2428,25 +2450,11 @@ jobs:
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at
+                "SELECT id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at, agent, scopes_json
                  FROM api_tokens ORDER BY created_at DESC",
             )
             .map_err(map_sql)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(ApiTokenRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    token_hash: r.get(2)?,
-                    subject: r.get(3)?,
-                    role: r.get(4)?,
-                    created_by: r.get(5)?,
-                    created_at: r.get(6)?,
-                    expires_at: r.get(7)?,
-                    revoked_at: r.get(8)?,
-                })
-            })
-            .map_err(map_sql)?;
+        let rows = stmt.query_map([], map_token_row).map_err(map_sql)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(map_sql)
     }
@@ -2455,22 +2463,10 @@ jobs:
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at
+                "SELECT id, name, token_hash, subject, role, created_by, created_at, expires_at, revoked_at, agent, scopes_json
                  FROM api_tokens WHERE token_hash = ?1 AND revoked_at IS NULL",
                 params![token_hash],
-                |r| {
-                    Ok(ApiTokenRecord {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        token_hash: r.get(2)?,
-                        subject: r.get(3)?,
-                        role: r.get(4)?,
-                        created_by: r.get(5)?,
-                        created_at: r.get(6)?,
-                        expires_at: r.get(7)?,
-                        revoked_at: r.get(8)?,
-                    })
-                },
+                map_token_row,
             )
             .optional()
             .map_err(map_sql)?;
@@ -3322,6 +3318,24 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     Ok(())
 }
 
+fn map_token_row(r: &rusqlite::Row) -> rusqlite::Result<ApiTokenRecord> {
+    let scopes_json: Option<String> = r.get(10)?;
+    Ok(ApiTokenRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        token_hash: r.get(2)?,
+        subject: r.get(3)?,
+        role: r.get(4)?,
+        created_by: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at: r.get(7)?,
+        revoked_at: r.get(8)?,
+        agent: r.get::<_, i64>(9)? != 0,
+        // An unreadable scope list must not widen the token, so it becomes "no write scopes".
+        scopes: scopes_json.map(|j| serde_json::from_str(&j).unwrap_or_default()),
+    })
+}
+
 fn map_channel_row(r: &rusqlite::Row) -> rusqlite::Result<ReleaseChannelRecord> {
     Ok(ReleaseChannelRecord {
         id: r.get(0)?,
@@ -3772,5 +3786,60 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM scheduled_runs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, SCHEDULED_RUNS_KEEP_ROWS);
+    }
+
+    fn token(name: &str, agent: bool, scopes: Option<Vec<String>>) -> ApiTokenRecord {
+        ApiTokenRecord {
+            id: StateDb::new_id(),
+            name: name.into(),
+            token_hash: format!("hash-{name}"),
+            subject: name.into(),
+            role: "approver".into(),
+            created_by: "test".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: None,
+            revoked_at: None,
+            agent,
+            scopes,
+        }
+    }
+
+    #[test]
+    fn token_agent_flag_and_scopes_round_trip() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.insert_api_token(&token("human", false, None)).unwrap();
+        db.insert_api_token(&token("bot", true, Some(vec!["pr.approve".into()])))
+            .unwrap();
+        db.insert_api_token(&token("mute", true, Some(vec![])))
+            .unwrap();
+        let human = db.find_active_token_by_hash("hash-human").unwrap().unwrap();
+        assert!(!human.agent && human.scopes.is_none());
+        let bot = db.find_active_token_by_hash("hash-bot").unwrap().unwrap();
+        assert!(bot.agent);
+        assert_eq!(bot.scopes, Some(vec!["pr.approve".to_string()]));
+        let mute = db.find_active_token_by_hash("hash-mute").unwrap().unwrap();
+        assert_eq!(mute.scopes, Some(vec![]));
+        assert_eq!(db.list_api_tokens().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn old_databases_gain_the_new_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let db = StateDb::open(&path).unwrap();
+            db.insert_api_token(&token("old", false, None)).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE api_tokens DROP COLUMN agent;
+                 ALTER TABLE api_tokens DROP COLUMN scopes_json;
+                 ALTER TABLE guardrails DROP COLUMN require_human_approvals;",
+            )
+            .unwrap();
+        }
+        let db = StateDb::open(&path).unwrap();
+        let old = db.find_active_token_by_hash("hash-old").unwrap().unwrap();
+        assert!(!old.agent && old.scopes.is_none());
+        assert_eq!(db.list_guardrails().unwrap()[0].require_human_approvals, 0);
     }
 }

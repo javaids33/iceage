@@ -635,7 +635,43 @@ impl Playground {
         actor
             .role
             .require_at_least(min, action)
-            .map_err(ApiError::from)
+            .map_err(ApiError::from)?;
+        // The server's AGENT_FORBIDDEN_ACTIONS (crates/iceage-server/src/guard.rs): an agent
+        // identity is refused these whatever its role. Keep the two lists in step.
+        const AGENT_FORBIDDEN: &[&str] = &[
+            "pr.merge",
+            "table.revert",
+            "alert.ack",
+            "alert.resolve",
+            "integration.run",
+            "guardrail.update",
+            "token.create",
+            "token.revoke",
+            "role_binding.upsert",
+            "role_binding.delete",
+            "key.create",
+            "key.rotate",
+            "key.revoke",
+            "key.trust",
+            "scheduler.pause",
+            "scheduler.resume",
+            "branch.fast_forward",
+            "branch.drop",
+            "watch.accept",
+        ];
+        let is_agent = self
+            .state
+            .identities
+            .iter()
+            .any(|i| i.subject == actor.subject && i.agent);
+        if is_agent && AGENT_FORBIDDEN.contains(&action) {
+            return Err(ApiError::new(
+                403,
+                "TOKEN_LIMITED",
+                format!("agent tokens cannot do {action}: it needs a human with their own token"),
+            ));
+        }
+        Ok(())
     }
 
     /// Record a DENIED event the way the server's `audit_refusal` does, and pass the error on.
@@ -1078,6 +1114,38 @@ impl Playground {
             }
 
             // Playground-only routes.
+            // Watched upstream tables (upstream.rs): one partner table, watched from its metadata.
+            ("GET", ["watched-tables"]) => ok(self.watch_list_dto()?),
+            ("POST", ["watched-tables"]) => Err(ApiError::bad_request(
+                "the playground watches one partner table already; registering others needs a real catalog",
+            )),
+            ("GET", ["watched-tables", id]) => ok(self.watch_detail_dto(id)?),
+            ("GET", ["watched-tables", id, "card"]) => ok(self.watch_card_dto(id)?),
+            ("POST", ["watched-tables", id, "check"]) => {
+                self.require(actor, Role::Engineer, "watch.check")?;
+                self.watch_detail_dto(id)?;
+                ok(self.watch_check()?)
+            }
+            ("POST", ["watched-tables", id, "accept"]) => {
+                self.watch_detail_dto(id)?;
+                ok(self.watch_accept(actor)?)
+            }
+            ("POST", ["watched-tables", id, "status"]) => {
+                self.require(actor, Role::Engineer, "watch.status")?;
+                self.watch_detail_dto(id)?;
+                let status = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                ok(self.watch_set_status(&status)?)
+            }
+            ("POST", ["playground", "upstream", "commit"]) => {
+                let kind = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("kind").and_then(|s| s.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                ok(self.partner_commit(&kind)?)
+            }
             ("GET", ["playground", "about"]) => ok(json!({
                 "notice": HONESTY_NOTICE,
                 "engine": ENGINE_NAME,

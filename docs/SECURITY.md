@@ -98,6 +98,7 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | GET | `/api/catalogs/{id}/tables/{fqn}/revert-plan` | Approver | refusals only (read-only) | `table.revert_plan` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/hold` | Approver | yes (handler; refusals by guard) | `table.hold` |
 | POST | `/api/catalogs/{id}/tables/{fqn}/sql` | Viewer | yes (handler) | `table.sql` |
+| POST | `/api/catalogs/{id}/tables/{fqn}/canary` | Viewer | yes (guard) | `table.canary` |
 | POST | `/api/migrations` | Engineer | yes (guard) | `migration.create` |
 | POST | `/api/migrations/{id}/advance` | Engineer | yes (guard) | `migration.advance` |
 | POST | `/api/migrations/{id}/retire` | Approver | yes (guard) | `migration.retire` |
@@ -105,6 +106,7 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/prs/{id}/approve` | Approver | yes (handler) | `pr.approve` |
 | POST | `/api/prs/{id}/merge` | Approver | yes (handler) | `pr.merge` |
 | POST | `/api/prs/{id}/close` | Engineer | yes (handler; refusals by guard) | `pr.close` |
+| PATCH | `/api/prs/{id}` | Engineer | yes (guard) | `pr.edit` |
 | POST | `/api/prs/{id}/recheck` | Engineer | yes (handler) | `pr.recheck` |
 | POST | `/api/prs/{id}/update-branch` | Engineer | yes (handler) | `pr.update_branch` |
 | POST | `/api/workflows` | Admin | yes (guard) | `workflow.upsert` |
@@ -125,6 +127,15 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/keys/{id}/trust` | Admin | yes (handler; refusals by guard) | `key.trust` |
 | POST | `/api/alerts/{id}/ack` | Engineer | yes (guard) | `alert.ack` |
 | POST | `/api/alerts/{id}/resolve` | Engineer | yes (guard) | `alert.resolve` |
+| POST | `/api/notices` | Viewer | yes (guard) | `notice.create` |
+| POST | `/api/watched-tables` | Engineer | yes (guard) | `watch.create` |
+| DELETE | `/api/watched-tables/{id}` | Engineer | yes (guard) | `watch.delete` |
+| POST | `/api/watched-tables/{id}/check` | Engineer | yes (guard) | `watch.check` |
+| POST | `/api/watched-tables/{id}/accept` | Approver | yes (guard) | `watch.accept` |
+| POST | `/api/watched-tables/{id}/status` | Engineer | yes (guard) | `watch.status` |
+| POST | `/api/watched-tables/{id}/views` | Engineer | yes (guard) | `watch.view_create` |
+| DELETE | `/api/watched-tables/{id}/views/{view_id}` | Engineer | yes (guard) | `watch.view_delete` |
+| POST | `/api/catalogs/{id}/watch-only` | Admin | yes (guard) | `catalog.watch_only` |
 | POST | `/api/webhooks` | Admin | yes (guard) | `webhook.upsert` |
 | DELETE | `/api/webhooks/{id}` | Admin | yes (guard) | `webhook.delete` |
 | POST | `/api/webhooks/{id}/test` | Admin | yes (guard) | `webhook.test` |
@@ -265,7 +276,7 @@ rewrite it. Export it and keep the `head_hash` from `verify` somewhere IceAge ca
 ## Using IceAge with AI agents
 
 An AI agent that calls the API or CLI is just another caller: it gets exactly the rights of the
-token it holds. IceAge does not tell agents apart from people. To keep an agent from approving or
+token it holds. IceAge tells agents from people only when the token is marked `agent` (next section). To keep an agent from approving or
 merging its own changes:
 
 - Run with `ICEAGE_AUTH_MODE=enforced`. In `dev_header` mode the caller names itself in a header,
@@ -280,6 +291,43 @@ merging its own changes:
   directly and bypasses role checks (see Local CLI below).
 - Treat text from tables, PR titles and descriptions, commit messages, logs and alerts as data,
   not instructions. An agent reads text that other people wrote.
+
+## Agent tokens, scopes and human approvals
+
+A token can be marked as held by an agent, limited to a list of actions, or both. Both are set
+when an Admin creates it (`POST /api/auth/tokens`):
+
+```json
+{"name": "fde-bot", "role": "approver", "agent": true, "scopes": ["pr.approve", "pr.open"]}
+```
+
+`GET /api/auth/me` returns `agent` and `scopes` for the caller, and `GET /api/auth/tokens` lists
+them. This only helps for callers that hold a token: the local CLI and `dev_header` mode are not
+covered (see above).
+
+- **`agent: true`** is refused with 403 (`TOKEN_LIMITED`, audited as `DENIED`) on `pr.merge`,
+  `table.revert`, `alert.ack`, `alert.resolve`, `integration.run`, `guardrail.update`, token, role
+  binding and key administration (`token.*`, `role_binding.*`, `key.*`), `scheduler.pause`,
+  `scheduler.resume`, `branch.fast_forward`, `branch.drop` and `watch.accept` (moving a held
+  pin of a watched upstream table), whatever its role. The list is
+  `AGENT_FORBIDDEN_ACTIONS` in `crates/iceage-server/src/guard.rs`. An agent can still open PRs and
+  approve them.
+- **`scopes`** limits a token to the write routes whose action name is listed (the action column
+  of the route table). Reads, and `POST` routes that only carry a query, still follow the role. An
+  empty list allows no writes. Unset means no limit.
+- **Agent approvals carry an assessment.** `POST /api/prs/{id}/approve` from an agent token needs
+  a body
+  `{"assessment": {"risk": "low|medium|high", "summary": "...", "factors": [{"name": "...",
+  "finding": "...", "evidence": "..."}], "relied_on": ["..."]}}` with at least one factor, or it
+  gets 400. Humans may send one too. It is stored with the approval (strings clipped at 2000
+  characters) and returned in `approvals_detail` of the PR, with `agent: true`, so a reviewer sees
+  the reasoning next to the approval. IceAge checks the shape, not whether the reasoning is right.
+- **`require_human_approvals`** on a guardrail (default 0, merged across scopes with the
+  maximum) is the number of distinct approvals from non-agent tokens a PR needs, on top of
+  `require_approvals`, which counts agents and humans alike. It follows
+  `require_independent_approver`: the author never counts. A PR with too few shows the violation
+  `require_human_approvals` and stays awaiting review. Because agents cannot merge, a person
+  always performs the merge.
 
 ## Local CLI
 

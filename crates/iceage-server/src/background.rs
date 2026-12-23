@@ -59,7 +59,33 @@ fn spawn_lease_heartbeat(state: AppState, mut shutdown_rx: watch::Receiver<bool>
     });
 }
 
+/// Parse a comma-separated namespace list; empty or blank entries only means "all namespaces".
+pub fn parse_namespace_scope(raw: &str) -> Option<Vec<String>> {
+    let mut v: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    v.dedup();
+    (!v.is_empty()).then_some(v)
+}
+
+/// `ICEAGE_SCHEDULER_NAMESPACES`: the namespaces this instance's scheduler and health loop work
+/// on (`None` = all, the default).
+pub fn scheduler_namespace_scope() -> Option<Vec<String>> {
+    parse_namespace_scope(&std::env::var("ICEAGE_SCHEDULER_NAMESPACES").unwrap_or_default())
+}
+
 pub fn spawn_background_loop(state: AppState, interval: Duration) -> BackgroundHandle {
+    match scheduler_namespace_scope() {
+        Some(ns) => tracing::info!(
+            namespaces = ?ns,
+            "scheduler and health loop scoped by ICEAGE_SCHEDULER_NAMESPACES"
+        ),
+        None => tracing::info!(
+            "scheduler and health loop cover all namespaces (ICEAGE_SCHEDULER_NAMESPACES unset)"
+        ),
+    }
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     spawn_lease_heartbeat(state.clone(), shutdown_rx.clone());
     let task = tokio::spawn(async move {
@@ -127,7 +153,12 @@ pub async fn run_background_tick(state: &AppState) {
         return;
     };
 
+    let scope = scheduler_namespace_scope();
     for cat in &catalogs {
+        // Someone else's catalog, registered only to watch tables in it: no builds, no scores.
+        if state.db.is_catalog_watch_only(&cat.id).unwrap_or(false) {
+            continue;
+        }
         let rest = state.rest_client(cat);
         let sail = state.sail_client(cat).ok().flatten();
 
@@ -145,7 +176,7 @@ pub async fn run_background_tick(state: &AppState) {
             polyglot: state.polyglot.clone(),
         };
 
-        match tick_schedules(&cicd_ctx, None, false, None).await {
+        match tick_schedules(&cicd_ctx, scope.as_deref(), false, None).await {
             Ok(r) => {
                 // Failures, refused fast-forwards and backoffs are visible, not only successes.
                 if !r.errors.is_empty()
@@ -189,11 +220,14 @@ pub async fn run_background_tick(state: &AppState) {
             keyring: &keyring,
             alerts: &state.alerts,
             now: None,
+            namespaces: scope.as_deref(),
         };
         if let Err(e) = evaluate_catalog_health(&health_ctx).await {
             tracing::debug!(catalog = %cat.id, "background health eval skipped: {e}");
         }
     }
+
+    tick_watched_tables(state, &catalogs, &router).await;
 
     if let Ok(integrations) = state.db.list_integrations() {
         let now = Utc::now();
@@ -234,4 +268,85 @@ pub async fn run_background_tick(state: &AppState) {
     }
 
     state.scheduler.record_tick();
+}
+
+/// Seconds between checks of one watched table (`ICEAGE_WATCH_INTERVAL_SECS`, default 30).
+fn watch_interval_secs() -> i64 {
+    std::env::var("ICEAGE_WATCH_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n: &i64| *n > 0)
+        .unwrap_or(30)
+}
+
+/// Check every watched table that is due. A held table is still checked, so new snapshots get
+/// verdicts, but its pin waits for a human.
+async fn tick_watched_tables(
+    state: &AppState,
+    catalogs: &[iceage_storage::db::CatalogRecord],
+    router: &iceage_storage::routes::StorageRouter,
+) {
+    let Ok(watches) = state.db.list_watched_tables() else {
+        return;
+    };
+    let now = Utc::now();
+    let interval = chrono::Duration::seconds(watch_interval_secs());
+    for w in watches {
+        if w.status == iceage_storage::watch_store::WATCH_PAUSED {
+            continue;
+        }
+        let due = w
+            .last_checked_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .is_none_or(|t| now - t.with_timezone(&Utc) >= interval);
+        if !due {
+            continue;
+        }
+        let Some(cat) = catalogs.iter().find(|c| c.id == w.catalog_id) else {
+            continue;
+        };
+        let rest = state.rest_client(cat);
+        let ctx = iceage_ops::watch::WatchContext {
+            db: state.db.clone(),
+            rest: &rest,
+            router,
+            alerts: &state.alerts,
+        };
+        let checked = iceage_ops::watch::check_watch(&ctx, &w.id).await;
+        crate::watch_api::sync_watch_views(state, &w.id).await;
+        match checked {
+            Ok(r) if !r.judged.is_empty() => {
+                let held = r.judged.iter().filter(|v| v.decision == "HOLD").count();
+                tracing::info!(
+                    watch = %w.id,
+                    table = %w.table_fqn,
+                    judged = r.judged.len(),
+                    held,
+                    status = %r.status,
+                    "watched table checked"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(watch = %w.id, table = %w.table_fqn, "watch check failed: {e}")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_namespace_scope;
+
+    #[test]
+    fn namespace_scope_parses_lists_and_treats_empty_as_all() {
+        assert_eq!(parse_namespace_scope(""), None);
+        assert_eq!(parse_namespace_scope(" , ,"), None);
+        assert_eq!(
+            parse_namespace_scope("mart, app"),
+            Some(vec!["mart".to_string(), "app".to_string()])
+        );
+        assert_eq!(parse_namespace_scope("raw"), Some(vec!["raw".to_string()]));
+    }
 }

@@ -306,6 +306,11 @@ fn merge_guardrail_payload(
         .and_then(|g| g.get("require_independent_approver"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // No CLI flag: carry the stored value so a CLI edit never resets it.
+    let cur_human = base
+        .and_then(|g| g.get("require_human_approvals"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
 
     json!({
         "scope": scope,
@@ -318,6 +323,7 @@ fn merge_guardrail_payload(
         "max_branch_age_hours": max_branch_age.unwrap_or(cur_branch_age),
         "require_approvals": require_approvals.unwrap_or(cur_approvals),
         "require_independent_approver": require_independent_approver.unwrap_or(cur_independent),
+        "require_human_approvals": cur_human,
     })
 }
 
@@ -2076,7 +2082,12 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
             });
         }
         PrCommands::Merge { id } => {
+            if let Some(open) = state.db.get_pull_request(id)? {
+                iceage_cicd::input_pins::check_pinned_inputs(&state.db, cicd_ctx.rest, &open)
+                    .await?;
+            }
             let pr = merge_pr(&cicd_ctx, id).await?;
+            iceage_cicd::input_pins::resolve_fixed_notices(&state.db, cicd_ctx.alerts, &pr.id)?;
             let val = serde_json::to_value(&pr)?;
             print_out(cli.json, &val, || {
                 println!("Merged PR #{} onto main", pr.number);
@@ -2181,6 +2192,7 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
                     is_ab_trial: false,
                     check_reproduces: args.check_reproduces,
                     lineage_override: None,
+                    pins_override: None,
                 },
             )
             .await?;
@@ -2763,6 +2775,7 @@ async fn cmd_health(state: &AppState, cli: &Cli, args: &HealthArgs) -> Result<()
             keyring: &keyring,
             alerts: &state.alerts,
             now: None,
+            namespaces: None,
         };
         evaluate_catalog_health(&ctx).await?
     } else {
@@ -2873,6 +2886,7 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
                     require_approvals: require_approvals.unwrap_or(cur.require_approvals),
                     require_independent_approver: require_independent_approver
                         .unwrap_or(cur.require_independent_approver),
+                    require_human_approvals: cur.require_human_approvals,
                 },
             )?;
             let val = serde_json::to_value(&updated)?;
@@ -2908,6 +2922,7 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
             let report = evaluate_guardrails(
                 &state.db,
                 &GuardrailEvalInput {
+                    agent_approvers: Vec::new(),
                     catalog_id: pr.catalog_id,
                     targets: t_inputs,
                     bundle_signed: true,
@@ -3931,6 +3946,7 @@ mod tests {
                 max_branch_age_hours: 12,
                 require_approvals: 2,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();

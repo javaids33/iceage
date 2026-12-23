@@ -1,7 +1,9 @@
 pub mod alerts;
+pub mod canary;
 pub mod channels;
 pub mod guardrails;
 pub mod hooks;
+pub mod input_pins;
 pub mod job_state;
 pub mod migrations;
 pub mod pr;

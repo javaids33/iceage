@@ -1448,6 +1448,7 @@ impl Playground {
         let report = rules::evaluate(
             &self.state.guardrails,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: self.state.catalog.id.clone(),
                 targets: target_inputs(
                     &targets,
@@ -1599,6 +1600,8 @@ impl Playground {
             pr.approvals.push(Approval {
                 approver: approver_clean.to_string(),
                 approved_at: Some(now.to_rfc3339()),
+                agent: false,
+                assessment: None,
             });
         }
         pr.updated_at = now.to_rfc3339();
@@ -1622,6 +1625,7 @@ impl Playground {
         let mut report = rules::evaluate(
             &self.state.guardrails,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: pr.catalog_id.clone(),
                 targets: target_inputs(
                     &pr.targets,
@@ -1841,6 +1845,7 @@ impl Playground {
         let report = rules::evaluate(
             &self.state.guardrails,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: self.state.catalog.id.clone(),
                 targets: target_inputs(
                     &pr.targets,

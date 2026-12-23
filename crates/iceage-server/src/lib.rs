@@ -6,6 +6,7 @@ pub mod error;
 pub mod guard;
 pub mod routes;
 pub mod state;
+pub mod watch_api;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -889,6 +890,100 @@ mod tests {
                 merged_at: None,
             })
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn notice_route_stores_clipped_untrusted_text_and_merge_link_resolves_it() {
+        let (base, state, _tmp) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+        let long = "x".repeat(50_000);
+        let resp = client
+            .post(format!("{base}/api/notices"))
+            .json(&serde_json::json!({
+                "catalog_id": "site-a",
+                "target_fqn": "mart.daily",
+                "upstream": {
+                    "instance": long,
+                    "table": "raw.payments",
+                    "pr": 42,
+                    "url": "javascript:alert(1)"
+                },
+                "summary": long,
+                "changes": [{"column": "amount", "change": "removed", "note": long}],
+                "canary": {"ok": false, "build_error": long},
+                "columns_used": {"payments": ["amount"]},
+                "deadline": "2026-01-31"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let notice_id = resp.json::<serde_json::Value>().await.unwrap()["notice_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let alerts: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/alerts?status=OPEN"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let a = alerts.iter().find(|a| a["id"] == notice_id).unwrap();
+        assert_eq!(a["category"], "upstream_change");
+        assert_eq!(a["severity"], "warning");
+        assert_eq!(a["asset_fqn"], "mart.daily");
+        assert_eq!(a["title"], "Upstream change announced for mart.daily");
+        assert!(a["message"].as_str().unwrap().chars().count() <= 1001);
+        let d = &a["details"];
+        assert!(d["upstream"]["instance"].as_str().unwrap().chars().count() <= 201);
+        assert!(d["changes"][0]["note"].as_str().unwrap().chars().count() <= 1001);
+        assert!(
+            d["upstream"]["url"].is_null(),
+            "only http(s) links are kept"
+        );
+        assert_eq!(d["upstream"]["pr"], 42);
+        assert_eq!(d["columns_used"]["payments"][0], "amount");
+        assert_eq!(d["deadline"], "2026-01-31");
+
+        // Bad input is refused.
+        for body in [
+            serde_json::json!({"catalog_id": "site-a", "target_fqn": "x; DROP", "upstream": {"instance": "i", "table": "t"}}),
+            serde_json::json!({"catalog_id": "nope", "target_fqn": "mart.daily", "upstream": {"instance": "i", "table": "t"}}),
+        ] {
+            let r = client
+                .post(format!("{base}/api/notices"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_client_error(), "{body}: {}", r.status());
+        }
+
+        // A PR that names the notice resolves it when it merges (the merge handler calls this
+        // after `merge_pr` succeeds); an unrelated open alert stays open.
+        seed_open_pr(&state, "pr-fix", "alice@corp");
+        iceage_cicd::input_pins::link_fixed_notices(
+            &state.db,
+            "pr-fix",
+            std::slice::from_ref(&notice_id),
+        )
+        .unwrap();
+        let resolved =
+            iceage_cicd::input_pins::resolve_fixed_notices(&state.db, &state.alerts, "pr-fix")
+                .unwrap();
+        assert_eq!(resolved, [notice_id.clone()]);
+        let after: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/alerts?status=RESOLVED"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(after.iter().any(|a| a["id"] == notice_id));
     }
 
     #[tokio::test]

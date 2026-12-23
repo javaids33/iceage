@@ -123,6 +123,7 @@ mod tests {
                 max_branch_age_hours: 12,
                 require_approvals: 1,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -139,6 +140,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 2,
                 require_independent_approver: false,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -155,6 +157,7 @@ mod tests {
                 max_branch_age_hours: 6,
                 require_approvals: 3,
                 require_independent_approver: true,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -190,6 +193,7 @@ mod tests {
                 max_branch_age_hours: 24,
                 require_approvals: 2,
                 require_independent_approver: true,
+                require_human_approvals: 0,
             },
         )
         .unwrap();
@@ -226,6 +230,7 @@ mod tests {
         let bad_report = evaluate_guardrails(
             &db,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: "site-a".into(),
                 targets: vec![TargetGuardrailInput {
                     target: "mart.orders".into(),
@@ -276,6 +281,7 @@ mod tests {
         let good_report = evaluate_guardrails(
             &db,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: "site-a".into(),
                 targets: vec![TargetGuardrailInput {
                     target: "mart.orders".into(),
@@ -317,6 +323,7 @@ mod tests {
         let self_approved = evaluate_guardrails(
             &db,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: "site-a".into(),
                 targets: vec![TargetGuardrailInput {
                     target: "mart.orders".into(),
@@ -451,6 +458,7 @@ mod weakened_check_tests {
         evaluate_guardrails(
             db,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: "site-a".into(),
                 targets: vec![TargetGuardrailInput {
                     target: "mart.rev".into(),
