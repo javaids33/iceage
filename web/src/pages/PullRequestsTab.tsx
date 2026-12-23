@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   GitMerge,
   GitPullRequest,
@@ -12,8 +13,8 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { api } from '../api/client';
-import type { CodeKind, ExecRuntime, PullRequest, TreeNamespace } from '../api/types';
+import { api, describeApiError } from '../api/client';
+import type { AgentImpact, CodeKind, CoordinationReport, ExecRuntime, PullRequest, TreeNamespace } from '../api/types';
 import { CodeDiffView } from '../components/CodeDiffView';
 import { errorMessage, formatRelative, formatTimestamp, shortSha } from '../utils/format';
 import {
@@ -136,6 +137,128 @@ function SampleRowsPanel({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+const IMPACT_PILL: Record<AgentImpact, string> = {
+  none: 'pill pill-green',
+  unclear: 'pill pill-muted',
+  changes_values: 'pill pill-yellow',
+  breaks: 'pill pill-red',
+};
+
+/**
+ * Experimental: before this PR merges, IceAge builds each downstream table's own code on the PR's
+ * snapshot (a canary) and a model reads the results, writes notices and proposes fix PRs. The
+ * canary's rating is a floor the model cannot lower; fix PRs need a person's approval.
+ */
+function CoordinatePanel({ prId }: { prId: string }) {
+  const [report, setReport] = useState<CoordinationReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    api
+      .getPrCoordination(prId)
+      .then((r) => {
+        if (live && r.output) setReport({ ...r.output, run: r.run ?? undefined });
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [prId]);
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    try {
+      setReport(await api.coordinatePr(prId));
+    } catch (err) {
+      setError(describeApiError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="stack-sm" data-testid="pr-coordinate">
+      <div className="flex-row">
+        <button className="btn btn-sm" disabled={busy} onClick={() => void run()}>
+          <Bot size={13} /> {busy ? 'Running canaries and asking the agent…' : 'Check downstream before merge'}
+        </button>
+        <span className="pill pill-yellow">experimental</span>
+        {report?.run && (
+          <span className="text-muted text-sm">
+            {report.run.model} · {(report.run.input_tokens + report.run.output_tokens).toLocaleString()} tokens ·{' '}
+            {(report.run.duration_ms / 1000).toFixed(1)} s · {formatRelative(report.run.created_at)}
+          </span>
+        )}
+      </div>
+      {error && <div className="text-sm text-muted">{error}</div>}
+      {report?.model_error && (
+        <div className="text-sm text-muted">The model&apos;s answer could not be used: {report.model_error}</div>
+      )}
+      {report && report.dependents.length > 0 && (
+        <div className="data-table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Downstream table</th>
+                <th>Impact</th>
+                <th>Why</th>
+                <th>Fix PR</th>
+              </tr>
+            </thead>
+            <tbody>
+              {report.dependents.map((d) => {
+                const fix = report.fix_prs?.find((f) => f.fqn === d.fqn);
+                const fixErr = report.fix_errors?.find((f) => f.fqn === d.fqn);
+                return (
+                  <tr key={d.fqn}>
+                    <td className="mono text-sm">{d.fqn}</td>
+                    <td>
+                      <span className={IMPACT_PILL[d.impact]}>{d.impact.replace('_', ' ')}</span>
+                      <div className="text-muted text-sm" title="The canary's rating is a floor the model cannot lower">
+                        canary {d.floor.replace('_', ' ')}
+                        {d.model_impact ? ` · model ${d.model_impact.replace('_', ' ')}` : ''}
+                      </div>
+                    </td>
+                    <td className="text-sm">{d.reason}</td>
+                    <td className="text-sm">
+                      {fix ? (
+                        <span className="mono">
+                          #{fix.pr_number} ({fix.status})
+                        </span>
+                      ) : fixErr ? (
+                        <span title={fixErr.error}>not opened</span>
+                      ) : d.fix_refused ? (
+                        <span className="text-muted" title={d.fix_refused}>
+                          none
+                        </span>
+                      ) : (
+                        <span className="text-muted">none</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {report?.summary_for_upstream && (
+        <div className="text-sm">
+          <span className="text-muted">For the author:</span> {report.summary_for_upstream}
+        </div>
+      )}
+      {report && (
+        <div className="text-muted text-sm">
+          Fix PRs are built on this PR&apos;s snapshot, cannot merge before it does, and need a person&apos;s approval.
+        </div>
+      )}
     </div>
   );
 }
@@ -529,6 +652,13 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
               {detailLoading && <div className="text-muted text-sm">Refreshing PR details...</div>}
 
               {selectedPr.description && <div>{selectedPr.description}</div>}
+
+              {!terminal &&
+                !__ICEAGE_PLAY__ &&
+                !selectedPr.author.startsWith('agent:') &&
+                (selectedPr.blast_radius?.direct_dependents?.length ?? 0) > 0 && (
+                  <CoordinatePanel key={selectedPr.id} prId={selectedPr.id} />
+                )}
 
               {stale && (
                 <div className="banner banner-warn" data-testid="pr-out-of-date" data-tour="pr-out-of-date">

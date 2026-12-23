@@ -1,3 +1,4 @@
+pub mod agents_api;
 pub mod assets;
 pub mod auth;
 pub mod background;

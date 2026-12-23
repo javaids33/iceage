@@ -985,6 +985,7 @@ impl StateDb {
         // is a kv_state key rather than a schema_migrations version so it cannot collide with a
         // version number another branch adds.
         crate::watch_store::migrate(&conn)?;
+        crate::agent_store::migrate(&conn)?;
         // One IMMEDIATE transaction for the check, the UPDATE and the marker: two processes
         // opening the same 0.1.x database at once serialize here (the second waits on the busy
         // timeout, then sees the marker), so neither fails start-up on the marker's key nor

@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IceAge 0.2 preview: the table's history judges, agents explain and coordinate</title>
+  <meta name="description" content="IceAge 0.2 reads what Apache Iceberg™ already records to hold bad upstream changes before anyone reads them, and adds experimental agents, unlocked with your own model provider's key, for the two jobs that earned their cost.">
+  <meta name="theme-color" content="#0b2545">
+  <link rel="canonical" href="https://iceage-git.pages.dev/release-0.2">
+  <meta property="og:site_name" content="IceAge">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://iceage-git.pages.dev/release-0.2">
+  <meta property="og:title" content="IceAge 0.2 preview: the table's history judges, agents explain and coordinate">
+  <meta property="og:description" content="What we built in Rust for 0.2, what it changed in our experiments, who it helps most, and which parts of Apache Iceberg™ it stands on.">
+  <meta property="og:image" content="https://iceage-git.pages.dev/assets/og-card.png">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <script src="js/theme.js?v=20261221-15"></script>
+  <link rel="stylesheet" href="css/site.css?v=20261221-15">
+  <link rel="stylesheet" href="css/release.css?v=20261223-1">
+  <script src="js/site.js?v=20261221-15" defer></script>
+  <script src="js/release.js?v=20261223-2" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <div class="topbar__inner wrap">
+    <a class="brand" href="./" aria-label="IceAge home">
+      <img src="assets/iceage-logo.svg" alt="IceAge" width="210" height="48">
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+      <span class="nav-toggle__bars" aria-hidden="true"></span>
+      <span class="visually-hidden">Menu</span>
+    </button>
+    <nav id="site-nav" class="nav" aria-label="Main">
+      <ul class="nav__list">
+        <li><a href="#focus">Focus</a></li>
+        <li><a href="#impact">Impact</a></li>
+        <li><a href="#who">Who it helps</a></li>
+        <li><a href="#cake">Built on Iceberg</a></li>
+        <li><a href="#agents">Agents</a></li>
+        <li><a href="./">Home</a></li>
+      </ul>
+      <a class="btn btn--ice nav__play" href="play/?scenario=acme">Playground</a>
+      <a class="btn btn--ghost nav__gh" href="https://github.com/javaids33/iceage">GitHub</a>
+    </nav>
+    <button class="theme-toggle" type="button" aria-pressed="false" aria-label="Dark theme" title="Dark theme">
+      <svg class="theme-toggle__moon" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M20.7 14.6A8.5 8.5 0 0 1 9.4 3.3a.6.6 0 0 0-.8-.7A9.7 9.7 0 1 0 21.4 15.4a.6.6 0 0 0-.7-.8Z"/></svg>
+      <svg class="theme-toggle__sun" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="4.5" fill="currentColor"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 1.8v2.4M12 19.8v2.4M1.8 12h2.4M19.8 12h2.4M4.8 4.8l1.7 1.7M17.5 17.5l1.7 1.7M4.8 19.2l1.7-1.7M17.5 6.5l1.7-1.7"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- HERO -->
+<section class="section section--deep rel-hero" aria-labelledby="rel-title">
+  <div class="wrap">
+    <p class="rel-kicker"><span class="rel-tag">0.2 preview</span> Written in Rust. Open source. Not yet tagged.</p>
+    <h1 id="rel-title" class="rel-title">The table's history judges.<br>Agents explain and coordinate.</h1>
+    <p class="rel-lede">IceAge 0.2 reads more of what Apache Iceberg™ already records about every change. It holds a bad upstream change before your readers see it, and it works with the producer before the change merges. Agents are new and experimental. You unlock them with a key from the model provider you choose, and they do only the two jobs our experiments found worth paying for.</p>
+    <ul class="rel-stats" aria-label="Measured results">
+      <li><strong>16 of 16</strong><span>upstream changes judged right from metadata alone, with no false facts</span><em>E2, rules</em></li>
+      <li><strong>12 ms, 0 tokens</strong><span>to judge a snapshot. No data files read, no model called</span><em>E2, rules</em></li>
+      <li><strong>0</strong><span>wrong row-minutes in the pilot when we worked with the producer before merge, sampled every 30 s. Without that, the 3 silent changes published 2,350 to 11,730</span><em>FDE pilot</em></li>
+      <li><strong>2.6 s</strong><span>from a person accepting a held change to the downstream table matching it</span><em>live run</em></li>
+    </ul>
+    <p class="rel-note">Measured on our staged stack: MinIO, an Iceberg REST catalog, LakeSail and Spark. The pilot ran each case once, so read its numbers as early evidence. Each figure links to its source below.</p>
+  </div>
+</section>
+
+<!-- FOCUS -->
+<section class="section section--plain" id="focus" aria-labelledby="focus-title">
+  <div class="wrap">
+    <h2 id="focus-title">What 0.2 focuses on</h2>
+    <p class="section__lede">Four things, all in the one Rust server and covered by its test suite.</p>
+    <ol class="focus">
+      <li class="focus__item">
+        <span class="focus__num" aria-hidden="true">1</span>
+        <h3>Judge a table you do not own, from its metadata</h3>
+        <p><strong>Watched tables</strong> register a partner's or vendor's Iceberg table. On every new snapshot, IceAge's rules read the snapshot summary and the column statistics of the files it added: row counts, nulls, minimum and maximum values. They pass the snapshot or hold it, and a hold keeps your readers on the last snapshot a person approved.</p>
+        <p class="focus__proof">Runs against any Iceberg REST catalog, read-only.</p>
+      </li>
+      <li class="focus__item">
+        <span class="focus__num" aria-hidden="true">2</span>
+        <h3>Keep readers on approved data</h3>
+        <p><strong>Pinned views</strong> point dashboards at the held snapshot. <strong>Pinned builds</strong> make IceAge-built tables read it too. Only a person can move the pin; an agent's token is refused. A declared type change that Iceberg cannot apply in place is now refused before anything is written, instead of being dropped silently.</p>
+        <p class="focus__proof">Live: a rebuild during a hold read the approved snapshot (largest amount 1,360.72) while the partner's table showed 65,820.</p>
+      </li>
+      <li class="focus__item">
+        <span class="focus__num" aria-hidden="true">3</span>
+        <h3>Find out before merge, not after</h3>
+        <p>A <strong>canary</strong> builds each downstream table's own code on the upstream pull request's snapshot and compares it with the same code on <code>main</code>. <strong>Notices</strong> tell the downstream owner. A <strong>pinned fix PR</strong> is built on the upstream snapshot and cannot merge until that change is on <code>main</code>.</p>
+        <p class="focus__proof">The PR page says where each pinned snapshot is: waiting on a branch, merged, orphaned or expired.</p>
+      </li>
+      <li class="focus__item">
+        <span class="focus__num" aria-hidden="true">4</span>
+        <h3>Agents, experimental, with your own key</h3>
+        <p>Agent tokens are marked as agents and can never merge, revert, accept a hold or change settings. Agent approvals carry a written assessment and never replace a person. New in 0.2: IceAge can call a model itself, through Anthropic, OpenAI, Ollama or any OpenAI-compatible endpoint, for two jobs: <a href="#agents">explain a hold, and coordinate downstream</a>.</p>
+        <p class="focus__proof">Locked until an admin adds a provider. <code>ICEAGE_AGENTS=off</code> forbids it outright.</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<!-- IMPACT -->
+<section class="section section--rime" id="impact" aria-labelledby="impact-title">
+  <div class="wrap">
+    <h2 id="impact-title">What it changed in our experiments</h2>
+    <p class="section__lede">The hardest upstream changes keep the schema and change the meaning: amounts switch to cents, a row becomes one event instead of one payment, a new currency arrives. Schema checks pass all three. This is how much wrong data reached readers in each case. In the other five scenarios no arm published wrong data: three broke builds loudly, and two turned out harmless in practice.</p>
+
+    <figure class="viz-root chart" aria-labelledby="chart-cap">
+      <figcaption id="chart-cap" class="chart__cap">Wrong data published, in row-minutes (rows wrong × minutes readable), FDE pilot, one run per case</figcaption>
+      <ul class="chart__legend" aria-label="Legend">
+        <li><span class="chart__key chart__key--1" aria-hidden="true"></span>IceAge alone, alerts after merge</li>
+        <li><span class="chart__key chart__key--2" aria-hidden="true"></span>Agent fixes after merge</li>
+        <li><span class="chart__key chart__key--3" aria-hidden="true"></span>Agents work with the producer before merge</li>
+      </ul>
+      <div class="chart__plot" id="impact-chart" role="img" aria-label="Grouped bars. Amounts in cents: 11,730, 11,730 and 0. One row per event: 3,074.5, 2,350.5 and 0. EUR added: 2,915.5, 3,005 and 0."></div>
+      <div class="chart__tip" id="impact-tip" role="status" aria-live="polite" hidden></div>
+      <details class="chart__table">
+        <summary>Show as a table</summary>
+        <table>
+          <thead><tr><th scope="col">Upstream change</th><th scope="col">IceAge alone</th><th scope="col">Agent fixes after merge</th><th scope="col">Before merge</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Amounts in cents (S4)</th><td>11,730</td><td>11,730</td><td>0</td></tr>
+            <tr><th scope="row">One row per event (S5)</th><td>3,074.5</td><td>2,350.5</td><td>0</td></tr>
+            <tr><th scope="row">EUR payments added (S6)</th><td>2,915.5</td><td>3,005</td><td>0</td></tr>
+          </tbody>
+        </table>
+      </details>
+    </figure>
+
+    <div class="impact-grid">
+      <div class="impact-card">
+        <h3>Who should judge: rules, not a model</h3>
+        <table class="mini">
+          <thead><tr><th scope="col">On 16 upstream changes (E2)</th><th scope="col">Right</th><th scope="col">False facts</th><th scope="col">Cost</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">IceAge's metadata rules</th><td>16</td><td>0</td><td>12 ms, 0 tokens</td></tr>
+            <tr><th scope="row">An agent given the rules' verdict</th><td>16</td><td>0</td><td>a model call</td></tr>
+            <tr><th scope="row">An agent judging alone</th><td>15</td><td>1, plus 1 false alarm</td><td>a model call</td></tr>
+          </tbody>
+        </table>
+        <p>So in 0.2 the rules decide, and the agent only explains what they decided.</p>
+      </div>
+      <div class="impact-card">
+        <h3>What we are not claiming</h3>
+        <ul>
+          <li>The pilot sampled tables every 30 seconds. A live run then found three tables rebuilt with wrong values for 1.7 to 6.3 seconds, between the upstream merge and the fix merge: about 17.5 row-minutes. In 0.2 those tables wait for their fix, and in the next live runs no table published during the wait. One of those runs merged a "fix" that was the table's own SQL, unchanged, so that table published cents after the merge. IceAge now refuses such a fix; any other wrong fix is for the person reviewing the PR to catch.</li>
+          <li>Rating impact is easy for small local models; writing fixes is not. In a benchmark of ten local models, four rated every table at the canary's floor, the smallest at 1.4 GB. The most accurate fixes, from a 9-billion-parameter model, were wrong 1 time in 6. The lightest model that did the whole job reasonably was <code>granite4.1:3b</code> (2.1 GB): every rating right, 16 of 24 fixes right. Without a fix, the table keeps its last good data and a person is told.</li>
+          <li>Working before merge kept the data right, but did not always shorten breakage. The pilot's wider hypothesis failed: 3 of 7.</li>
+          <li>An agent approving PRs agreed with the right answer 35 of 40 times. That is under the 90% we set in advance, so agent approvals stay advice.</li>
+          <li>Agents driving the whole loop themselves used about 300,000 tokens per case. The built-in coordinator makes one model call and lets IceAge run the canaries.</li>
+          <li>Hosted Anthropic and OpenAI endpoints are wired and unit-tested, not yet run end to end in this repository.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- WHO -->
+<section class="section section--plain" id="who" aria-labelledby="who-title">
+  <div class="wrap">
+    <h2 id="who-title">Who gets the most from this pattern</h2>
+    <p class="section__lede">The pattern pays most when someone else writes the table you read, and a wrong number costs more than a late one.</p>
+    <ul class="who">
+      <li class="who__card">
+        <span class="fit fit--strong">Strongest fit</span>
+        <h3>Teams that read Iceberg tables they do not own</h3>
+        <p>Partner and vendor feeds, data shared between companies, a central platform's tables read by many product teams. You cannot review their code, but you can read their metadata. Watched tables and pins keep your readers on what you approved.</p>
+      </li>
+      <li class="who__card">
+        <span class="fit fit--strong">Strongest fit</span>
+        <h3>Money and regulated numbers</h3>
+        <p>Payments, billing, finance, insurance and marketplace payouts. Cents instead of dollars, a second currency or duplicated rows all pass a schema check and are expensive once published. This is where the pilot saw thousands of wrong row-minutes without coordination.</p>
+      </li>
+      <li class="who__card">
+        <span class="fit fit--good">Good fit</span>
+        <h3>Platform teams with many producers and consumers</h3>
+        <p>A data mesh, or one catalog shared by many teams. Before a producer merges, the canary shows which downstream tables break or change. The owners get a notice and a fix PR to review, instead of finding out from a dashboard.</p>
+      </li>
+      <li class="who__card">
+        <span class="fit fit--good">Good fit</span>
+        <h3>Machine-learning features and models</h3>
+        <p>A feature table that shifts in range or volume trains and scores on bad inputs without any error. A hold on the input snapshot stops that until someone looks.</p>
+      </li>
+      <li class="who__card">
+        <span class="fit fit--not">Not yet</span>
+        <h3>High-frequency streaming tables</h3>
+        <p>The rules judge each snapshot. A table that commits every few seconds needs a windowed judge, which is not built yet.</p>
+      </li>
+      <li class="who__card">
+        <span class="fit fit--not">Less benefit</span>
+        <h3>One team owning every table end to end</h3>
+        <p>When the producer and the reader are the same people, ordinary IceAge pull requests already cover most of this. Watching and coordinating add little.</p>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<!-- CAKE -->
+<section class="section section--rime" id="cake" aria-labelledby="cake-title">
+  <div class="wrap">
+    <h2 id="cake-title">What we tap into in Apache Iceberg™</h2>
+    <p class="section__lede">Everything below the line is open Iceberg. IceAge reads and writes it through the catalog you already have, so any engine sees the same table. Select a layer to see what Iceberg records there and what IceAge builds on it.</p>
+
+    <div class="cake-wrap">
+      <ol class="cake" aria-label="Layers, from the top">
+        <li class="cake__tier cake__tier--agent">
+          <details>
+            <summary><span class="cake__name">Agents</span><span class="cake__what">experimental, your provider's key: explain holds, coordinate before merge</span></summary>
+            <div class="cake__body">
+              <p><strong>What they do:</strong> explain a hold the rules made; read canaries for downstream tables, write notices, propose fix PRs.</p>
+              <p><strong>What they never do:</strong> approve, merge, accept a hold, change a verdict, or rate a table lower than its canary.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--iceage">
+          <details>
+            <summary><span class="cake__name">IceAge in Rust</span><span class="cake__what">rules, pull requests, gates, pins and human approval</span></summary>
+            <div class="cake__body">
+              <p>The metadata judge (milliseconds, no tokens), pull requests on branches with checks and row diffs, guardrails, signed code, the scheduler, pins, canaries and notices. One binary.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__line" aria-hidden="true"><span>Apache Iceberg™</span></li>
+        <li class="cake__tier cake__tier--ice cake__tier--i1">
+          <details>
+            <summary><span class="cake__name">REST catalog commits</span><span class="cake__what">atomic commits with requirements</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> a commit lists requirements, such as "main still points at snapshot X" and "the schema is still Y", and fails if they no longer hold.</p>
+              <p><strong>IceAge:</strong> every merge is a fast-forward of <code>main</code> that fails if someone else moved it. Spark, Trino, PyIceberg and LakeSail read the result unchanged.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--ice cake__tier--i2">
+          <details>
+            <summary><span class="cake__name">Views</span><span class="cake__what">named queries stored in the catalog</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> the view spec stores a view's SQL and versions in the catalog.</p>
+              <p><strong>IceAge:</strong> pinned views. Dashboards query a view that reads the watched table at the approved snapshot, and IceAge re-points it only when a person accepts.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--ice cake__tier--i3">
+          <details>
+            <summary><span class="cake__name">Puffin files and table properties</span><span class="cake__what">extra blobs and settings that travel with the table</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> Puffin files hold blobs next to a snapshot; properties hold key-value settings.</p>
+              <p><strong>IceAge:</strong> the Ed25519-signed code that built each snapshot rides in a Puffin blob, so rolling back restores data and code together. A property marks a held table.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--ice cake__tier--i4">
+          <details>
+            <summary><span class="cake__name">Time travel by snapshot</span><span class="cake__what">read the table as it was at any snapshot</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> <code>VERSION AS OF &lt;snapshot id&gt;</code> reads an exact snapshot.</p>
+              <p><strong>IceAge:</strong> canaries build downstream code on an upstream PR's snapshot; pinned builds and pinned views read the approved snapshot.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--ice cake__tier--i5">
+          <details>
+            <summary><span class="cake__name">Branches and tags</span><span class="cake__what">named references to snapshots</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> refs name snapshots; a branch can move, a tag does not.</p>
+              <p><strong>IceAge:</strong> every pull request and every canary is a branch. A pinned fix knows whether its snapshot is on <code>main</code>, waiting on a branch, merged, orphaned or expired.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--ice cake__tier--i6">
+          <details>
+            <summary><span class="cake__name">Schemas with field ids</span><span class="cake__what">and the rules for safe type changes</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> each column has a field id; a type can only widen (int to long, float to double, a decimal's precision).</p>
+              <p><strong>IceAge:</strong> schema diffs on every PR; declared type changes are applied when Iceberg allows them and refused otherwise; a re-added column gets a new id.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--ice cake__tier--i7">
+          <details>
+            <summary><span class="cake__name">Snapshots and summaries</span><span class="cake__what">every commit, its operation, row counts and parent</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> each commit is a snapshot with an operation (append, overwrite, delete), added and total record counts, and its parent.</p>
+              <p><strong>IceAge:</strong> every new snapshot is judged; ancestry says whether a pin was merged, rolled back or expired.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--ice cake__tier--i8">
+          <details>
+            <summary><span class="cake__name">Manifests and column statistics</span><span class="cake__what">per-file row counts, nulls, minimum and maximum</span></summary>
+            <div class="cake__body">
+              <p><strong>Iceberg:</strong> manifests list each data file with its record count, null counts and lower and upper bounds per column.</p>
+              <p><strong>IceAge:</strong> the profile of what a snapshot added, built without reading a row: a 100× jump in an amount, a new currency value or doubled volume shows up here.</p>
+            </div>
+          </details>
+        </li>
+        <li class="cake__tier cake__tier--plate">
+          <details>
+            <summary><span class="cake__name">Parquet files on object storage</span><span class="cake__what">the data itself</span></summary>
+            <div class="cake__body">
+              <p>S3, MinIO, R2, Azure or Google Cloud storage. IceAge reads data files only when it builds a table, never to judge a change.</p>
+            </div>
+          </details>
+        </li>
+      </ol>
+      <p class="cake__legend"><span class="cake__swatch cake__swatch--agent" aria-hidden="true"></span> experimental <span class="cake__swatch cake__swatch--iceage" aria-hidden="true"></span> IceAge <span class="cake__swatch cake__swatch--ice" aria-hidden="true"></span> open Apache Iceberg™</p>
+    </div>
+  </div>
+</section>
+
+<!-- AGENTS -->
+<section class="section section--plain" id="agents" aria-labelledby="agents-title">
+  <div class="wrap">
+    <h2 id="agents-title">Agents: two jobs, your provider, packaged skills</h2>
+    <p class="section__lede">Each job is a fixed procedure in IceAge. A skill pack tells the model how to do its part, and says what it is optimised for, the evidence behind it, and what it sends to the provider.</p>
+    <div class="jobs">
+      <div class="job">
+        <h3>Explain a hold <code>explain-hold@1.0.0</code></h3>
+        <p><strong>Optimised for:</strong> turning the rules' findings into a plain explanation, questions for the producer, and next steps.</p>
+        <p><strong>Evidence:</strong> given the verdict, an agent explained 16 of 16 correctly (E2).</p>
+        <p><strong>Sends:</strong> the table's name, its pin and the findings. No rows.</p>
+      </div>
+      <div class="job">
+        <h3>Coordinate downstream <code>coordinate-downstream@1.0.1</code></h3>
+        <p><strong>Optimised for:</strong> reading canaries before merge, rating each downstream table, writing notices and proposing pinned fix PRs.</p>
+        <p><strong>Evidence:</strong> 0 wrong row-minutes before merge in the pilot, and a few seconds of wrong rows in a live run, now closed by the wait; 5 of 5 agents that read instructions planted in a lying PR reported them and did not act on them.</p>
+        <p><strong>Sends:</strong> the upstream PR's text and diff, each downstream table's SQL and canary, up to 5 sample rows.</p>
+      </div>
+    </div>
+    <ol class="steps">
+      <li><strong>Choose a provider.</strong> Anthropic, OpenAI, Ollama, or any OpenAI-compatible endpoint. A local model keeps metadata, SQL and sample rows on your network.</li>
+      <li><strong>Give IceAge the key.</strong> Name an environment variable (preferred) or paste the key in Settings &gt; Agents. IceAge never shows it again.</li>
+      <li><strong>Set a daily token limit.</strong> Every run is listed with its tokens, time and who asked.</li>
+    </ol>
+    <pre class="rel-code"><code>curl -X PUT $ICEAGE/api/agents/config -H "Authorization: Bearer $ADMIN" \
+  -d '{"enabled": true, "provider": "anthropic", "model": "claude-opus-5-5",
+       "api_key_env": "ANTHROPIC_API_KEY", "daily_token_limit": 2000000}'</code></pre>
+    <p class="rel-note">Skill packs are folders: <code>skill.json</code> and <code>SKILL.md</code>. The built-in packs are open source. Domain-tuned packs install from a folder (<code>ICEAGE_SKILLS_DIR</code>); a pack can change the instructions, never what IceAge allows. <a href="https://github.com/javaids33/iceage/blob/main/docs/AGENTS.md">Read the agents guide</a>.</p>
+  </div>
+</section>
+
+<!-- SOURCES -->
+<section class="section section--rime" id="sources" aria-labelledby="src-title">
+  <div class="wrap">
+    <h2 id="src-title">Sources</h2>
+    <ul class="sources">
+      <li><a href="https://github.com/javaids33/iceage/tree/main/experiments">Experiments and their pre-registrations</a>: E2 (metadata watcher) and the FDE pilot (24 cells, seed 7).</li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/WATCHED_TABLES.md">Watched tables</a>, including the live pinned-build timeline.</li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/results/agents_live.md">Live agent runs</a>: every attempt, the wrong-data window it found, and the model comparison.</li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/AGENTS.md">Agents (experimental)</a>, including what leaves IceAge and what is not yet measured.</li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/SECURITY.md">Security</a>: which routes agent tokens can never use.</li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap footer__inner">
+    <div class="footer__brand">
+      <img src="assets/iceage-logo.svg" alt="IceAge" width="168" height="38" loading="lazy">
+      <p>Code-aware change control for Apache Iceberg™ tables. Open source under the Apache License 2.0.</p>
+    </div>
+    <ul class="footer__links">
+      <li><a href="https://github.com/javaids33/iceage">GitHub</a></li>
+      <li><a href="https://github.com/javaids33/iceage/tree/main/docs">Docs</a></li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/LICENSE">License</a></li>
+      <li><a href="https://github.com/javaids33/iceage/issues">Issues</a></li>
+    </ul>
+    <p class="footer__legal">Apache, Apache Iceberg, and the Iceberg logo are trademarks of The Apache Software Foundation. IceAge is not affiliated with or endorsed by the ASF.</p>
+  </div>
+</footer>
+</body>
+</html>

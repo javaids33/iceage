@@ -286,6 +286,29 @@ pub fn build_router(state: AppState) -> Router {
             "/api/catalogs/{id}/watch-only",
             post(crate::watch_api::set_catalog_watch_only_handler),
         )
+        // Experimental agents: locked until an admin sets a model provider and key.
+        .route("/api/agents", get(crate::agents_api::get_agents_handler))
+        .route(
+            "/api/agents/config",
+            axum::routing::put(crate::agents_api::put_agents_config_handler),
+        )
+        .route(
+            "/api/agents/test",
+            post(crate::agents_api::test_agents_handler),
+        )
+        .route(
+            "/api/agents/runs",
+            get(crate::agents_api::list_agent_runs_handler),
+        )
+        .route(
+            "/api/watched-tables/{id}/explain",
+            post(crate::agents_api::explain_watch_handler),
+        )
+        .route(
+            "/api/prs/{id}/coordinate",
+            get(crate::agents_api::get_pr_coordination_handler)
+                .post(crate::agents_api::coordinate_pr_handler),
+        )
         .route("/api/alerts/{id}/ack", post(ack_alert_handler))
         .route("/api/alerts/{id}/resolve", post(resolve_alert_handler))
         .route("/api/webhooks", get(list_webhooks).post(create_webhook))

@@ -1,5 +1,11 @@
 import type {
   AddConsumerInput,
+  AgentConfigInput,
+  AgentConfigView,
+  AgentRun,
+  AgentsState,
+  CoordinationReport,
+  ExplainResult,
   WatchAcceptReport,
   WatchCard,
   WatchCheckReport,
@@ -610,6 +616,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ force }),
     }),
+
+  // Experimental agents
+  getAgents: () => request<AgentsState>('/api/agents'),
+  saveAgentConfig: (input: AgentConfigInput) =>
+    request<{ config: AgentConfigView }>('/api/agents/config', { method: 'PUT', body: JSON.stringify(input) }),
+  testAgents: () =>
+    request<{ ok: boolean; followed_format: boolean; model: string; input_tokens: number; output_tokens: number; duration_ms: number }>(
+      '/api/agents/test',
+      { method: 'POST', body: '{}' },
+    ),
+  listAgentRuns: (limit = 50) =>
+    request<{ runs: AgentRun[]; tokens_today: number }>(`/api/agents/runs?limit=${limit}`),
+  explainWatch: (id: string, refresh = false) =>
+    request<ExplainResult>(`/api/watched-tables/${enc(id)}/explain`, {
+      method: 'POST',
+      body: JSON.stringify({ refresh }),
+    }),
+  coordinatePr: (id: string) =>
+    request<CoordinationReport>(`/api/prs/${enc(id)}/coordinate`, { method: 'POST', body: '{}' }),
+  getPrCoordination: (id: string) =>
+    request<{ run: AgentRun | null; output: CoordinationReport | null }>(`/api/prs/${enc(id)}/coordinate`),
 
   // Watched upstream tables
   listWatches: async (): Promise<WatchedTable[]> =>

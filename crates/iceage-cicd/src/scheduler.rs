@@ -62,6 +62,11 @@ pub struct SchedulerTickReport {
     /// or its `main` had moved (for example a revert): not built this tick.
     #[serde(default)]
     pub skipped_changed: Vec<String>,
+    /// Due, but an upstream change the table was warned about is on `main` while the PR that
+    /// fixes the table is open or the notice is unresolved: `"<table> (fix PR #n)"` or
+    /// `"<table> (notice …)"`. Rebuilt once the fix merges or a person resolves the notice.
+    #[serde(default)]
+    pub skipped_waiting_upstream: Vec<String>,
 }
 
 /// Run status recorded in `scheduled_runs`.
@@ -388,6 +393,34 @@ pub async fn tick_schedules(
                 // After failures, wait out the backoff (a forced run does not).
                 let primary = targets.first().cloned().unwrap_or_else(|| fqn.clone());
                 if !force && !after_fix {
+                    // A target whose upstream change is on main while the fix for it is still an
+                    // open PR keeps its last good data: rebuilding it now would run the old code on
+                    // the changed input. If that cannot be checked, try again next tick.
+                    // The same holds while a notice about that change is unresolved, fix or not.
+                    let mut waiting = None;
+                    for t in &targets {
+                        let why =
+                            match crate::input_pins::fix_pr_waiting(&ctx.db, ctx.rest, t).await {
+                                Ok(Some(n)) => Some(format!("fix PR #{n}")),
+                                Ok(None) => crate::input_pins::open_notice_waiting(
+                                    &ctx.db,
+                                    ctx.rest,
+                                    ctx.catalog_id,
+                                    t,
+                                )
+                                .await
+                                .unwrap_or_else(|e| Some(format!("could not check notices: {e}"))),
+                                Err(e) => Some(format!("could not check for a fix PR: {e}")),
+                            };
+                        if let Some(why) = why {
+                            waiting = Some(format!("{t} ({why})"));
+                            break;
+                        }
+                    }
+                    if let Some(w) = waiting {
+                        report.skipped_waiting_upstream.push(w);
+                        continue;
+                    }
                     // Build failures back off; so does a bundle whose result was discarded
                     // three times in a row because main kept moving.
                     if let Some(streak) = job_state::in_backoff(

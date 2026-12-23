@@ -192,6 +192,13 @@ pub async fn run_background_tick(state: &AppState) {
                         "scheduler tick problems"
                     );
                 }
+                if !r.skipped_waiting_upstream.is_empty() {
+                    tracing::info!(
+                        catalog = %cat.id,
+                        waiting = ?r.skipped_waiting_upstream,
+                        "scheduler tick: kept last good data while an upstream change waits for its fix"
+                    );
+                }
                 if !r.triggered_bundles.is_empty() || !r.unchanged.is_empty() {
                     let committed: Vec<String> = r
                         .triggered_bundles

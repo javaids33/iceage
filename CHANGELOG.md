@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased (0.2.0 preview)
+
+This work comes from two staged experiments, the FDE pilot (`experiments/fde/`) and E2, a watcher that judges a foreign table from metadata alone (`experiments/meta/`). Their results, including the hypotheses that failed, are in each folder's `RESULTS*.md`.
+
+### Added
+
+- **Watched tables** ([docs/WATCHED_TABLES.md](docs/WATCHED_TABLES.md)). Register an Iceberg table you do not own (`POST /api/watched-tables`, or `POST /api/catalogs/{id}/watch-only` for a read-only catalog). On each new snapshot, rules read the snapshot summary and the column statistics of the files it added, and pass or hold it. A hold keeps readers on the last snapshot a person accepted (`POST /api/watched-tables/{id}/accept`). No data files are read. In E2 the rules matched 16 of 16 pre-registered cases, with a median verdict time of 12 ms.
+- **Pinned views and pinned builds.** A view can read a watched table at its pinned snapshot, and IceAge-built tables that read a watched table read the pin. Only a person can move a pin; agent tokens are refused.
+- **Downstream canary.** `POST /api/catalogs/{id}/tables/{fqn}/canary` builds a table's own signed code on a given upstream snapshot and on a control, runs its gates without failing, and returns the schema and row differences.
+- **Pinned check-ins and upstream-change notices.** A check-in can pin its inputs to an upstream PR's snapshot (`input_pins`) and name the notices it fixes (`fixes_notices`). A pinned PR cannot merge until that snapshot is on `main`. Then `update-branch` rebuilds it. The PR shows whether each pinned snapshot is waiting on a branch, merged, orphaned or expired. Notices (`upstream_change` alerts) resolve when the fixing PR merges.
+- **Agent identity.** Tokens can be marked as agents and given scopes. Agent tokens can never merge, revert, accept a hold, acknowledge or resolve alerts, run integrations or change agent settings. Agent approvals must carry a written assessment. The guardrail `require_human_approvals` makes sure a person approves.
+- **Built-in agents, experimental** ([docs/AGENTS.md](docs/AGENTS.md)). Locked until an admin chooses a provider (Anthropic, OpenAI, Ollama or any OpenAI-compatible endpoint) and gives a key, by environment variable or stored. They do two jobs: explain a hold (`POST /api/watched-tables/{id}/explain`) and coordinate downstream tables before an upstream PR merges (`POST /api/prs/{id}/coordinate`). The model never decides: the rules' verdict stands, and a canary sets the lowest rating the model may give. Fix PRs need a person's approval, and a proposed fix that is the table's current SQL is refused. Every call is recorded with its tokens (`GET /api/agents/runs`) and counted against a daily limit. Caches avoid paying twice. `ICEAGE_AGENTS=off` forbids agents.
+- **Skill packs.** Each job's instructions come from a pack (`skill.json` and `SKILL.md`). Built-in packs are in `skills/`. More can be installed with `ICEAGE_SKILLS_DIR`. A pack can change instructions, never what IceAge allows.
+- `ICEAGE_SCHEDULER_NAMESPACES` limits the scheduler and health checks to some namespaces, so two IceAge instances can share a catalog.
+- PR code diffs show bundled `.md` files, such as a table's `AGENTS.md` contract.
+
+### Changed
+
+- A scheduled rebuild whose schema differs from `main` is held for review instead of fast-forwarding, unless the table's schema policy is `allow`. Merging a reviewed PR releases the hold.
+- Merging a fix for a table whose last scheduled run failed forces its next run.
+- A declared type change that Iceberg cannot apply in place is refused before anything is written. It used to be dropped silently.
+- **Downstream tables wait for their fix.** A scheduled rebuild, or an integration-triggered one, now waits when the upstream change a table was warned about has reached the upstream's `main` but the table's fix has not merged yet. This covers two cases: the table has an open PR that fixes upstream-change notices, or it has an unresolved upstream-change notice. The table keeps its last good data until the fix merges or a person resolves the notice. The scheduler's tick report lists these tables in `skipped_waiting_upstream`. This closes a gap found in a live run: between the upstream merge and the fix merge, three tables were rebuilt with wrong values for 1.7 to 6.3 seconds ([docs/results/agents_live.md](docs/results/agents_live.md)).
+- Agent settings gain `request_timeout_secs` (default 300, range 30 to 3600) and `ollama_think` (default off). With thinking on, one short answer from `qwen3.5:9b` took 25.7 s instead of 1.9 s.
+
 ## 0.1.3 - 2026-12-21
 
 Fixes for the bugs found in the v0.1.2 code review, plus a few found while testing this release. Upgrade if you run an earlier version; several are security fixes.

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bot, CheckCircle2, Eye, Layers, PauseCircle, PlayCircle, RefreshCw, ShieldAlert } from 'lucide-react';
-import { api } from '../api/client';
-import type { WatchCard, WatchDetail, WatchedTable, WatchFinding, WatchVerdict, WatchView } from '../api/types';
+import { api, describeApiError } from '../api/client';
+import type { ExplainResult, WatchCard, WatchDetail, WatchedTable, WatchFinding, WatchVerdict, WatchView } from '../api/types';
 import { errorMessage, formatTimestamp, shortSha } from '../utils/format';
 
 interface UpstreamWatchTabProps {
@@ -295,6 +295,7 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
                     newer snapshot or the partner fixes the table.
                   </div>
                 )}
+                {w.status === 'held' && !__ICEAGE_PLAY__ && <ExplainHoldBox key={w.id} watchId={w.id} />}
               </div>
             </div>
 
@@ -385,6 +386,79 @@ async function fetchPlay(path: string, body: unknown): Promise<unknown> {
 
 const money = (n: number | null | undefined) =>
   n == null ? 'n/a' : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+
+/** Experimental: a model explains the hold the rules made. It cannot change or release it. */
+function ExplainHoldBox({ watchId }: { watchId: string }) {
+  const [result, setResult] = useState<ExplainResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function explain(refresh: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      setResult(await api.explainWatch(watchId, refresh));
+    } catch (err) {
+      setError(describeApiError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const e = result?.explanation;
+  return (
+    <div className="stack-sm" style={{ marginTop: 10 }} data-testid="explain-hold">
+      <div className="flex-row">
+        <button className="btn btn-sm" disabled={busy} onClick={() => void explain(false)}>
+          <Bot size={13} /> {busy ? 'Asking the agent…' : 'Explain this hold'}
+        </button>
+        <span className="pill pill-yellow">experimental</span>
+        {result && (
+          <span className="text-muted text-sm">
+            {result.cached ? 'saved answer' : 'new answer'} · {result.run.model} ·{' '}
+            {(result.run.input_tokens + result.run.output_tokens).toLocaleString()} tokens
+            {result.cached ? '' : ` · ${(result.run.duration_ms / 1000).toFixed(1)} s`}
+          </span>
+        )}
+        {result && (
+          <button className="btn btn-sm" disabled={busy} onClick={() => void explain(true)}>
+            Ask again
+          </button>
+        )}
+      </div>
+      {error && <div className="text-sm text-muted">{error}</div>}
+      {e && (
+        <div className="text-sm stack-sm" style={{ borderLeft: '3px solid var(--border)', paddingLeft: 10 }}>
+          <strong>{e.headline}</strong>
+          {e.what_changed.length > 0 && (
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {e.what_changed.map((x) => (
+                <li key={x}>{x}</li>
+              ))}
+            </ul>
+          )}
+          {e.why_it_matters && <div>{e.why_it_matters}</div>}
+          {e.ask_the_producer.length > 0 && (
+            <div>
+              <span className="text-muted">Ask the producer:</span> {e.ask_the_producer.join(' ')}
+            </div>
+          )}
+          {e.blind_spots.length > 0 && (
+            <div className="text-muted">What the metadata cannot show: {e.blind_spots.join(' ')}</div>
+          )}
+          {e.next_steps.length > 0 && (
+            <div>
+              <span className="text-muted">Next:</span> {e.next_steps.join(' ')}
+            </div>
+          )}
+          <div className="text-muted">
+            The hold was decided by {result?.verdict.decided_by}; this text was written by a model from those findings.
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** A view kept at the pin: readers of the view (dashboards, other views) never see a held snapshot. */
 function PinnedViewPanel({ view, held, onDelete }: { view: WatchView; held: boolean; onDelete?: () => void }) {

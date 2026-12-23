@@ -1,3 +1,4 @@
+pub mod agent_store;
 pub mod dag;
 pub mod db;
 pub mod iceberg;

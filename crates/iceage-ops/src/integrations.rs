@@ -692,6 +692,27 @@ async fn trigger_downstream_pipeline(
         if loaded.metadata.is_held() {
             continue;
         }
+        // Same rule as the scheduler: a table warned about an upstream change that is now on
+        // main keeps its last good data until its fix merges or the notice is resolved.
+        let waiting =
+            match iceage_cicd::input_pins::fix_pr_waiting(ctx.db.as_ref(), ctx.rest, &dep.id).await
+            {
+                Ok(Some(_)) => true,
+                Ok(None) => !matches!(
+                    iceage_cicd::input_pins::open_notice_waiting(
+                        ctx.db.as_ref(),
+                        ctx.rest,
+                        ctx.catalog_id,
+                        &dep.id
+                    )
+                    .await,
+                    Ok(None)
+                ),
+                Err(_) => true,
+            };
+        if waiting {
+            continue;
+        }
         let Ok(Ok(code)) = find_code(ctx.router, &loaded.metadata, None).await else {
             continue;
         };

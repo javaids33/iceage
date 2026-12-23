@@ -136,6 +136,11 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/watched-tables/{id}/views` | Engineer | yes (guard) | `watch.view_create` |
 | DELETE | `/api/watched-tables/{id}/views/{view_id}` | Engineer | yes (guard) | `watch.view_delete` |
 | POST | `/api/catalogs/{id}/watch-only` | Admin | yes (guard) | `catalog.watch_only` |
+| PUT | `/api/agents/config` | Admin | yes (guard) | `agents.configure` |
+| POST | `/api/agents/test` | Admin | yes (guard) | `agents.test` |
+| GET | `/api/agents/runs` | Viewer | refusals only (read-only) | `agents.runs` |
+| POST | `/api/watched-tables/{id}/explain` | Engineer | yes (guard) | `agent.explain` |
+| POST | `/api/prs/{id}/coordinate` | Engineer | yes (guard) | `agent.coordinate` |
 | POST | `/api/webhooks` | Admin | yes (guard) | `webhook.upsert` |
 | DELETE | `/api/webhooks/{id}` | Admin | yes (guard) | `webhook.delete` |
 | POST | `/api/webhooks/{id}/test` | Admin | yes (guard) | `webhook.test` |
@@ -308,8 +313,9 @@ covered (see above).
 - **`agent: true`** is refused with 403 (`TOKEN_LIMITED`, audited as `DENIED`) on `pr.merge`,
   `table.revert`, `alert.ack`, `alert.resolve`, `integration.run`, `guardrail.update`, token, role
   binding and key administration (`token.*`, `role_binding.*`, `key.*`), `scheduler.pause`,
-  `scheduler.resume`, `branch.fast_forward`, `branch.drop` and `watch.accept` (moving a held
-  pin of a watched upstream table), whatever its role. The list is
+  `scheduler.resume`, `branch.fast_forward`, `branch.drop`, `watch.accept` (moving a held
+  pin of a watched upstream table) and `agents.configure` (choosing the model provider and key),
+  whatever its role. The list is
   `AGENT_FORBIDDEN_ACTIONS` in `crates/iceage-server/src/guard.rs`. An agent can still open PRs and
   approve them.
 - **`scopes`** limits a token to the write routes whose action name is listed (the action column
@@ -328,6 +334,33 @@ covered (see above).
   `require_independent_approver`: the author never counts. A PR with too few shows the violation
   `require_human_approvals` and stays awaiting review. Because agents cannot merge, a person
   always performs the merge.
+
+## Built-in agents (experimental)
+
+IceAge can call a model provider for two jobs: explaining a held watched table, and coordinating
+the tables downstream of an open PR. See [AGENTS.md](AGENTS.md). They are locked until an admin
+saves a provider, a model and a key with `PUT /api/agents/config`.
+
+- **The key.** `api_key_env` names an environment variable that holds the key; prefer it. A key
+  given as `api_key` is stored in `state.db` in plain text, as integration credentials are, and
+  is never returned: the API shows only where the key comes from (`stored`, `env:NAME` or
+  `none`). Error messages from the provider have the key replaced by `***`.
+- **What leaves IceAge.** Each skill pack says what it sends. Explaining a hold sends the watched
+  table's name, its pin and the rules' findings, which can include column minimum and maximum
+  values. Coordinating sends the upstream PR's text and diff, and for each downstream table its SQL
+  and its canary result, including up to 5 sample rows that differ. Use an
+  `openai_compatible` endpoint on your own network to keep all of it in-house.
+- **Switch and budget.** `ICEAGE_AGENTS=off` forbids agents whatever is configured.
+  `daily_token_limit` (default 2,000,000 input plus output tokens per UTC day) refuses further
+  runs with 409 once used up. Every run, with its tokens, is listed at `GET /api/agents/runs`.
+- **What a model cannot do.** It never holds a token. The fix PRs the coordinator opens have the
+  author `agent:coordinate-downstream`, are built on the upstream PR's snapshot, run the table's
+  gates, cannot merge until that snapshot is on `main`, and need a person's approval like any PR.
+  A model's impact rating is never lower than the canary shows. Explaining never changes a
+  verdict; only `watch.accept` by a person moves a held pin.
+- **Skill packs.** A pack in `ICEAGE_SKILLS_DIR` changes the model's instructions for a job. It
+  cannot add a job, change what is sent beyond that job's input, or change any of the rules above.
+  A pack with the id of a built-in pack is skipped.
 
 ## Local CLI
 

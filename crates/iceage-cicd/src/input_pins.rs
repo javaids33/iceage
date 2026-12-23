@@ -268,6 +268,92 @@ pub async fn check_pinned_inputs(
     )))
 }
 
+/// The open fix PR that `table` must wait for, if any: a PR that targets `table` and answers
+/// upstream-change notices, unless every input it is pinned to is still waiting on an upstream
+/// branch. Until that PR merges or closes, a scheduled rebuild would run the table's old code on
+/// the changed input and publish values the notice warned about; waiting keeps the last good data
+/// instead. While the upstream change is still on its branch, the old code reads the old input,
+/// so this returns `None` and refreshes continue. A pin that is on `main`, merged, orphaned (the
+/// upstream PR was rebuilt or closed) or expired counts as the change possibly being on `main`:
+/// the table waits, stale rather than wrong, and the tick report names the fix PR.
+pub async fn fix_pr_waiting(
+    db: &StateDb,
+    rest: &IcebergRestClient,
+    table: &str,
+) -> Result<Option<i64>> {
+    for pr in db.list_pull_requests()? {
+        if !iceage_core::pr_rules::is_open_status(&pr.status) {
+            continue;
+        }
+        let targets: Vec<String> =
+            serde_json::from_value(pr.targets_json.clone()).unwrap_or_default();
+        if !targets.iter().any(|t| t == table) || fixed_notices(db, &pr.id)?.is_empty() {
+            continue;
+        }
+        let Some(rec) = pin_record(db, &pr)? else {
+            // Not pinned, or rebuilt on main since: the change it answers is on main.
+            return Ok(Some(pr.number));
+        };
+        let mut all_waiting = true;
+        for (alias, pinned) in &rec.pins {
+            if let Some(fqn) = rec.inputs.get(alias) {
+                let md = rest.load_table_fqn(fqn).await?.metadata;
+                if classify_pin(&md, *pinned).0 != "waiting" {
+                    all_waiting = false;
+                }
+            }
+        }
+        if !all_waiting {
+            return Ok(Some(pr.number));
+        }
+    }
+    Ok(None)
+}
+
+/// An unresolved upstream-change notice that holds `table`'s scheduled rebuilds, if any: a notice
+/// in `catalog_id` for `table` (open or acknowledged) that records the upstream snapshot it warned
+/// about, once that snapshot is no longer waiting on its branch. The table keeps its last good
+/// data until a person resolves the notice or a PR that fixes it merges, whether or not a fix was
+/// proposed. Notices from other instances record no snapshot here and do not hold anything.
+pub async fn open_notice_waiting(
+    db: &StateDb,
+    rest: &IcebergRestClient,
+    catalog_id: &str,
+    table: &str,
+) -> Result<Option<String>> {
+    for status in ["OPEN", "ACKED"] {
+        for a in db.list_alerts(Some(status))? {
+            if a.category != "upstream_change"
+                || a.asset_fqn.as_deref() != Some(table)
+                || a.catalog_id.as_deref().is_some_and(|c| c != catalog_id)
+            {
+                continue;
+            }
+            let up = &a.details_json["upstream"];
+            let (Some(up_table), Some(snap)) = (
+                up["table"].as_str(),
+                up["snapshot_id"]
+                    .as_str()
+                    .and_then(|s| s.parse::<i64>().ok()),
+            ) else {
+                continue;
+            };
+            let md = rest.load_table_fqn(up_table).await?.metadata;
+            if classify_pin(&md, snap).0 != "waiting" {
+                let pr = up["pr"]
+                    .as_i64()
+                    .map(|n| format!(" PR #{n}"))
+                    .unwrap_or_default();
+                return Ok(Some(format!(
+                    "notice {}: upstream{pr} on {up_table} is no longer on its branch",
+                    a.id
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Remember the notices that `pr_id` answers.
 pub fn link_fixed_notices(db: &StateDb, pr_id: &str, notice_ids: &[String]) -> Result<()> {
     if notice_ids.is_empty() {
@@ -607,5 +693,180 @@ mod tests {
         check_pinned_inputs(&db, &rest, &updated.pr).await.unwrap();
         let merged = merge_pr(&ctx, &opened.pr.id).await.unwrap();
         assert_eq!(merged.status, PR_MERGED);
+    }
+
+    /// The live S4 run showed the gap this closes: when the upstream change merged, the scheduler
+    /// rebuilt downstream tables with their old code for the seconds before their fixes merged.
+    #[tokio::test]
+    async fn a_table_waits_for_its_open_fix_once_the_upstream_change_is_on_main() {
+        if !iceage_exec::polyglot::available_runtimes().await.python {
+            return;
+        }
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let alerts = AlertEngine::new(db.clone()).with_backoff_ms([5, 5, 5]);
+        let hooks = HookEngine::new(db.clone());
+        let workflows = WorkflowEngine::new(db.clone());
+        let (rest_url, _state) = crate::hooks::test_helpers::spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let mut kr = Keyring::default();
+        let (_k, priv_hex) = kr.generate_key("ci", "eng").unwrap();
+        let sk = signing_key_from_hex(&priv_hex).unwrap();
+        let t = "mart.orders_out";
+
+        let in1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let b1 = passthrough_bundle("1.0.0", t);
+        let p1 = sign_bundle(&b1, &sk).unwrap();
+        let main1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            t,
+            Some("main"),
+            &[id_val_batch(&[1, 2, 3])],
+            p1.clone(),
+        )
+        .await
+        .unwrap();
+        let mut blob = p1;
+        blob.insert("inputs".into(), serde_json::json!({"src": in1}).to_string());
+        attach_code(&rest, &router, t, main1, b1.pack().unwrap(), blob)
+            .await
+            .unwrap();
+        let ctx = CicdContext {
+            db: db.clone(),
+            catalog_id: "site-b",
+            rest: &rest,
+            router: &router,
+            sail: None,
+            keyring: &kr,
+            plugins: None,
+            alerts: &alerts,
+            hooks: &hooks,
+            workflows: &workflows,
+            polyglot: PolyglotConfig::from_env(true),
+        };
+        let upstream_head = write_arrow_snapshot(
+            &rest,
+            &router,
+            "raw.orders",
+            Some("up_pr"),
+            &[id_val_batch(&[1, 2, 3, 4])],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let b2 = passthrough_bundle("2.0.0", t);
+        let p2 = sign_bundle(&b2, &sk).unwrap();
+        let pins = BTreeMap::from([("src".to_string(), upstream_head)]);
+        let opened = open_pr(
+            &ctx,
+            OpenPrRequest {
+                title: "Adapt to upstream".into(),
+                description: String::new(),
+                author: "agent:coordinate-downstream".into(),
+                payload: b2.pack().unwrap(),
+                signed_props: p2,
+                branch_name: None,
+                git_repo_id: None,
+                git_ref: None,
+                git_commit_sha: None,
+                is_ab_trial: false,
+                check_reproduces: false,
+                lineage_override: None,
+                pins_override: Some(pins.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        record_input_pins(
+            &db,
+            &opened.pr,
+            &pins,
+            &BTreeMap::from([("src".to_string(), "raw.orders".to_string())]),
+        )
+        .unwrap();
+        // A pinned PR that answers no notice is not a coordinated fix: nothing waits on it.
+        assert_eq!(fix_pr_waiting(&db, &rest, t).await.unwrap(), None);
+        link_fixed_notices(&db, &opened.pr.id, &["notice-1".to_string()]).unwrap();
+        // The coordinator's notice for the table, recording the upstream snapshot it warned about.
+        let notice = alerts
+            .emit(NewAlert {
+                severity: AlertSeverity::Warning,
+                category: AlertCategory::UpstreamChange,
+                catalog_id: Some("site-b".into()),
+                asset_fqn: Some(t.into()),
+                title: "Upstream PR #7 will affect mart.orders_out".into(),
+                message: "values change".into(),
+                details_json: serde_json::json!({"upstream": {
+                    "instance": "this", "table": "raw.orders", "pr": 7,
+                    "snapshot_id": upstream_head.to_string()}}),
+            })
+            .unwrap();
+
+        // Upstream still on its branch: the old code reads the old input, refreshes continue.
+        assert_eq!(fix_pr_waiting(&db, &rest, t).await.unwrap(), None);
+        assert_eq!(
+            open_notice_waiting(&db, &rest, "site-b", t).await.unwrap(),
+            None
+        );
+
+        // The upstream PR merges (main fast-forwards to its head): the table waits for its fix.
+        rest.fast_forward_branch("raw.orders", "up_pr", Some(in1))
+            .await
+            .unwrap();
+        assert_eq!(
+            fix_pr_waiting(&db, &rest, t).await.unwrap(),
+            Some(opened.pr.number)
+        );
+        // Another table is not held up by this fix.
+        assert_eq!(
+            fix_pr_waiting(&db, &rest, "mart.other").await.unwrap(),
+            None
+        );
+        let held = open_notice_waiting(&db, &rest, "site-b", t).await.unwrap();
+        assert!(
+            held.as_deref()
+                .is_some_and(|w| w.contains(&notice.id) && w.contains("PR #7")),
+            "{held:?}"
+        );
+        // A notice in another catalog does not hold this one's table.
+        assert_eq!(
+            open_notice_waiting(&db, &rest, "other", t).await.unwrap(),
+            None
+        );
+
+        // Rebuilt on main, still open: still waiting.
+        update_pr_branch(&ctx, &opened.pr.id).await.unwrap();
+        assert_eq!(
+            fix_pr_waiting(&db, &rest, t).await.unwrap(),
+            Some(opened.pr.number)
+        );
+
+        // The fix merges: the table is free again.
+        let merged = merge_pr(&ctx, &opened.pr.id).await.unwrap();
+        assert_eq!(merged.status, PR_MERGED);
+        assert_eq!(fix_pr_waiting(&db, &rest, t).await.unwrap(), None);
+
+        // With no fix (this notice was not linked to the PR), the table stays held until a
+        // person resolves the notice.
+        assert!(open_notice_waiting(&db, &rest, "site-b", t)
+            .await
+            .unwrap()
+            .is_some());
+        alerts.resolve_alert(&notice.id).unwrap();
+        assert_eq!(
+            open_notice_waiting(&db, &rest, "site-b", t).await.unwrap(),
+            None
+        );
     }
 }
