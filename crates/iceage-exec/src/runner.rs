@@ -83,13 +83,19 @@ pub struct ExecContext<'a> {
     pub plugins: Option<Arc<dyn PluginExecutor>>,
 }
 
-/// Pin all external `manifest.inputs` to their current `main` snapshot IDs.
+/// Pin all external `manifest.inputs` to their current `main` snapshot IDs, or to the pin of a
+/// watched table when the catalog client carries one.
 pub async fn pin_external_inputs(
     rest: &IcebergRestClient,
     manifest: &Manifest,
 ) -> Result<BTreeMap<String, i64>> {
     let mut pins = BTreeMap::new();
     for (alias, fqn) in &manifest.inputs {
+        // A watched input is read at its pin: a snapshot the watch holds is never built from.
+        if let Some(pinned) = rest.input_pin(fqn) {
+            pins.insert(alias.clone(), pinned);
+            continue;
+        }
         let loaded = rest.load_table_fqn(fqn).await?;
         let snap = loaded
             .metadata
@@ -687,6 +693,20 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_watched_input_is_read_at_its_pin_without_asking_the_catalog() {
+        let manifest: iceage_core::bundle::Manifest = serde_json::from_value(serde_json::json!({
+            "name": "m", "version": "1", "kind": "sql", "target": "mart.t",
+            "inputs": {"src": "sales.payments"}
+        }))
+        .unwrap();
+        // Nothing listens here: a catalog call would fail the test.
+        let rest = IcebergRestClient::new("http://127.0.0.1:9", "none", serde_json::json!({}))
+            .with_input_pins(BTreeMap::from([("sales.payments".to_string(), 77)]));
+        let pins = pin_external_inputs(&rest, &manifest).await.unwrap();
+        assert_eq!(pins, BTreeMap::from([("src".to_string(), 77)]));
+    }
 
     #[test]
     fn resolve_bundle_names_chains_inputs_and_outputs() {

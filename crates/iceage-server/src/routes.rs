@@ -275,6 +275,14 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::watch_api::watch_card_handler),
         )
         .route(
+            "/api/watched-tables/{id}/views",
+            post(crate::watch_api::create_watch_view_handler),
+        )
+        .route(
+            "/api/watched-tables/{id}/views/{view_id}",
+            delete(crate::watch_api::delete_watch_view_handler),
+        )
+        .route(
             "/api/catalogs/{id}/watch-only",
             post(crate::watch_api::set_catalog_watch_only_handler),
         )

@@ -313,7 +313,9 @@ async fn tick_watched_tables(
             router,
             alerts: &state.alerts,
         };
-        match iceage_ops::watch::check_watch(&ctx, &w.id).await {
+        let checked = iceage_ops::watch::check_watch(&ctx, &w.id).await;
+        crate::watch_api::sync_watch_views(state, &w.id).await;
+        match checked {
             Ok(r) if !r.judged.is_empty() => {
                 let held = r.judged.iter().filter(|v| v.decision == "HOLD").count();
                 tracing::info!(

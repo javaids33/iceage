@@ -1084,9 +1084,35 @@ export interface WatchVerdict {
   accepted_at: string | null;
 }
 
+/** What a query sees at a snapshot (playground only: computed from file statistics). */
+export interface WatchReads {
+  snapshot_id: string;
+  rows: number | null;
+  max_amount: number | null;
+}
+
+/** A view IceAge keeps at the watch's pin: SELECT * FROM source_ref VERSION AS OF pin. */
+export interface WatchView {
+  id: string;
+  watch_id: string;
+  catalog_id: string;
+  view_fqn: string;
+  source_ref: string;
+  published_snapshot_id: string | null;
+  published_at: string | null;
+  last_error: string | null;
+  created_by: string;
+  created_at: string;
+  /** Playground only. */
+  versions?: { version: number; pin: string; at: string }[];
+  reads?: WatchReads;
+  table_now?: WatchReads | null;
+}
+
 export interface WatchDetail {
   watched_table: WatchedTable;
   verdicts: WatchVerdict[];
+  views?: WatchView[];
 }
 
 export interface WatchCheckReport {

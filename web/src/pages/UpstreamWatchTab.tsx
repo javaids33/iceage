@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Bot, CheckCircle2, Eye, PauseCircle, PlayCircle, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Bot, CheckCircle2, Eye, Layers, PauseCircle, PlayCircle, RefreshCw, ShieldAlert } from 'lucide-react';
 import { api } from '../api/client';
-import type { WatchCard, WatchDetail, WatchedTable, WatchFinding, WatchVerdict } from '../api/types';
+import type { WatchCard, WatchDetail, WatchedTable, WatchFinding, WatchVerdict, WatchView } from '../api/types';
 import { errorMessage, formatTimestamp, shortSha } from '../utils/format';
 
 interface UpstreamWatchTabProps {
@@ -298,6 +298,27 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
               </div>
             </div>
 
+            {(detail?.views ?? []).map((v) => (
+              <PinnedViewPanel
+                key={v.id}
+                view={v}
+                held={w.status === 'held'}
+                onDelete={
+                  __ICEAGE_PLAY__
+                    ? undefined
+                    : () => void act('Remove view', () => api.deleteWatchView(w.id, v.id), 'Pinned view removed')
+                }
+              />
+            ))}
+            {!__ICEAGE_PLAY__ && (
+              <PublishViewForm
+                busy={busy !== null}
+                onPublish={(body) =>
+                  void act('Publish view', () => api.createWatchView(w.id, body), 'Pinned view published')
+                }
+              />
+            )}
+
             <div className="panel" style={{ marginBottom: 16 }} data-tour="watch-card">
               <div className="panel-header" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                 <Bot size={14} /> <strong>The table card: what an agent reads</strong>
@@ -360,4 +381,149 @@ async function fetchPlay(path: string, body: unknown): Promise<unknown> {
   if (!res.ok) throw new Error(text || `HTTP ${res.status}`);
   window.dispatchEvent(new CustomEvent('iceage:mutated', { detail: { path, method: 'POST' } }));
   return text ? JSON.parse(text) : null;
+}
+
+const money = (n: number | null | undefined) =>
+  n == null ? 'n/a' : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+
+/** A view kept at the pin: readers of the view (dashboards, other views) never see a held snapshot. */
+function PinnedViewPanel({ view, held, onDelete }: { view: WatchView; held: boolean; onDelete?: () => void }) {
+  const pin = view.published_snapshot_id;
+  const differs =
+    view.reads && view.table_now && view.reads.snapshot_id !== view.table_now.snapshot_id;
+  return (
+    <div className="panel" style={{ marginBottom: 16 }} data-tour="watch-view">
+      <div className="panel-header" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <Layers size={14} /> <strong>Pinned view</strong>
+        <span className="mono text-sm">
+          {view.catalog_id}.{view.view_fqn}
+        </span>
+        <span style={{ flex: 1 }} />
+        {onDelete && (
+          <button className="btn btn-sm" onClick={onDelete} title="Stop publishing and drop the view">
+            Remove
+          </button>
+        )}
+      </div>
+      <div className="panel-body">
+        <div className="text-sm text-muted" style={{ marginBottom: 8 }}>
+          An Iceberg view in your own catalog. IceAge re-points it only when the pin moves, so dashboards and
+          views built on it never read a snapshot the watch holds.
+        </div>
+        <pre className="mono text-sm" data-tour="watch-view-sql" style={{ margin: '0 0 10px', whiteSpace: 'pre-wrap' }}>
+          {`SELECT * FROM ${view.source_ref} VERSION AS OF ${pin ?? '…'}`}
+        </pre>
+        {view.last_error && (
+          <div className="text-sm" style={{ color: 'var(--accent-red)', marginBottom: 8 }}>
+            Not re-pointed: {view.last_error}
+          </div>
+        )}
+        {view.reads && (
+          <table className="table text-sm" data-tour="watch-view-reads" style={{ marginBottom: 10 }}>
+            <thead>
+              <tr>
+                <th>reading</th>
+                <th>snapshot</th>
+                <th>rows</th>
+                <th>largest amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>the pinned view</td>
+                <td className="mono">{shortSha(view.reads.snapshot_id, 12)}</td>
+                <td>{money(view.reads.rows)}</td>
+                <td>{money(view.reads.max_amount)}</td>
+              </tr>
+              {view.table_now && (
+                <tr style={differs && held ? { color: 'var(--accent-red)' } : undefined}>
+                  <td>the partner&apos;s table, latest</td>
+                  <td className="mono">{shortSha(view.table_now.snapshot_id, 12)}</td>
+                  <td>{money(view.table_now.rows)}</td>
+                  <td>{money(view.table_now.max_amount)}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        )}
+        {view.versions && view.versions.length > 0 && (
+          <details>
+            <summary className="text-sm">View versions: each one is a pin move</summary>
+            <ul className="text-sm mono" style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+              {view.versions.map((x) => (
+                <li key={x.version}>
+                  v{x.version} reads {x.pin} · {formatTimestamp(x.at)}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Publish a pinned view (server only). */
+function PublishViewForm({
+  busy,
+  onPublish,
+}: {
+  busy: boolean;
+  onPublish: (body: { catalog_id: string; view_fqn: string; source_ref?: string }) => void;
+}) {
+  const [catalogId, setCatalogId] = useState('');
+  const [viewFqn, setViewFqn] = useState('');
+  const [sourceRef, setSourceRef] = useState('');
+  return (
+    <div className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel-header" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <Layers size={14} /> <strong>Publish a pinned view</strong>
+      </div>
+      <div className="panel-body form-grid">
+        <div className="text-sm text-muted">
+          IceAge writes an Iceberg view to a catalog you manage (never a watch-only one) and keeps it at the pin. Point
+          dashboards and your own views at it instead of the partner&apos;s table.
+        </div>
+        <div className="grid-2">
+          <div>
+            <label className="form-label">Catalog for the view</label>
+            <input className="input mono" value={catalogId} onChange={(e) => setCatalogId(e.target.value)} />
+          </div>
+          <div>
+            <label className="form-label">View name (namespace.view)</label>
+            <input
+              className="input mono"
+              placeholder="partner.payments_pinned"
+              value={viewFqn}
+              onChange={(e) => setViewFqn(e.target.value)}
+            />
+          </div>
+        </div>
+        <div>
+          <label className="form-label">The watched table as your engine names it (if the view is in another catalog)</label>
+          <input
+            className="input mono"
+            placeholder="partner.sales.payments"
+            value={sourceRef}
+            onChange={(e) => setSourceRef(e.target.value)}
+          />
+        </div>
+        <div>
+          <button
+            className="btn btn-primary btn-sm"
+            disabled={busy || !catalogId.trim() || !viewFqn.trim()}
+            onClick={() =>
+              onPublish({
+                catalog_id: catalogId.trim(),
+                view_fqn: viewFqn.trim(),
+                ...(sourceRef.trim() ? { source_ref: sourceRef.trim() } : {}),
+              })
+            }
+          >
+            Publish view
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }

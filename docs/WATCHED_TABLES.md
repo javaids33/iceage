@@ -64,6 +64,8 @@ Findings come in four kinds:
 | `POST /api/watched-tables/{id}/status` `{status: watching\|paused}` | pause or resume | Engineer |
 | `DELETE /api/watched-tables/{id}` | stop watching | Engineer |
 | `GET /api/watched-tables/{id}/card` | the table card an agent reads | any authenticated user |
+| `POST /api/watched-tables/{id}/views` `{catalog_id, view_fqn, source_ref?}` | publish a pinned view (below) | Engineer |
+| `DELETE /api/watched-tables/{id}/views/{view_id}` | stop publishing it and drop the view | Engineer |
 | `POST /api/catalogs/{id}/watch-only` `{watch_only}` | mark a catalog watch-only: no scheduler, no health checks, no writes | Admin |
 
 The contract names the columns you read, an optional key, optional declared `ranges` and
@@ -75,6 +77,42 @@ The contract names the columns you read, an optional key, optional declared `ran
 ```
 
 The background loop checks each watch every `ICEAGE_WATCH_INTERVAL_SECS` seconds (default 30).
+
+## Pinned views and built tables: protecting what reads the watched table
+
+The pin protects only the readers that use it. Two things make readers use it.
+
+**A pinned view.** `POST /api/watched-tables/{id}/views` publishes an Iceberg view in a catalog
+you manage:
+
+```sql
+SELECT * FROM <source_ref> VERSION AS OF <pin>
+```
+
+- **Where the view lives.** Never in a watch-only catalog, because IceAge never writes to someone
+  else's catalog.
+- **`source_ref`.** The name your query engine uses for the watched table, for example
+  `partner.sales.payments` when the engine has the partner's catalog as `partner`. In the watched
+  table's own catalog it defaults to the table name. It must be a plain dotted name, because it is
+  placed into SQL.
+- **When it moves.** The view moves only when the pin moves: after a passing verdict (on the next
+  check) or a human accept. It never moves while the watch holds.
+- **How it is written.**
+  - Each move is one atomic catalog commit that adds a view version, so the view's version log is
+    the pin's history.
+  - The view's schema is the pinned snapshot's schema, so a column the producer adds later appears
+    only when the pin reaches it.
+- **Readers.** Dashboards, people and your own views should read the pinned view, not the producer's
+  table. A view you build on top of the pinned view is protected the same way.
+- **Safety rules.**
+  - IceAge replaces only a view that its own watch published (property `iceage.watch_id`).
+  - Deleting a watch leaves its views in place, still reading the last pin.
+
+**Tables IceAge builds.** IceAge's built tables are its materialized views. When a build reads a
+watched table **in the same catalog**, it reads that table at the pin, not at `main`. The
+scheduler's "input changed" trigger sees the pin too, so a built table refreshes only when the pin
+moves. Building from a table in another catalog is not supported by IceAge at all: publish a
+pinned view there and read the view with your engine instead.
 
 **Access needed.** IceAge needs the catalog's `loadTable`, plus object-store read access to the
 table's `metadata/` prefix. Nothing more is needed. In the tests below, the credential was a MinIO
@@ -118,6 +156,34 @@ policy like that one.
   false S2 hold in the playground. Since the fix, a snapshot is judged after a rewind only if its
   sequence number is above the highest one already seen.
 
+**Pinned view, run live** (23 December 2026, case C4: 10 normal days, then the partner writes
+amounts in cents):
+
+- **Set-up.**
+  - The watch was on the partner's catalog (watch-only), with the metadata-only credential.
+  - The view was `partner.payments_c4_pinned` in our catalog, with `source_ref` `b.theirs.c4`.
+  - The consumer was Spark 4.1.1 with Iceberg 1.12.0, with both catalogs configured and a data
+    credential (here the stack's admin key stands in for what a partner would grant).
+- **Pin moves.** The view followed every pin move: it had 9 versions, one per pin move, plus the
+  accept. When two commits landed within one check, the view went straight to the newer pin.
+- **Lag.** It took about 1 to 4 s from a commit to the view being re-pointed, with a 1 s poll. The
+  containers' clocks differ by about 0.5 s, so the lag is approximate.
+- **While the cents snapshot was held:**
+
+  | Reading | Rows | Largest amount | Sum of amount |
+  | --- | --- | --- | --- |
+  | the pinned view | 9,892 | 1,140.68 | 549,018 |
+  | the partner's table, latest | 10,903 | 77,444 | 5,795,305 |
+
+- **Accept.** The agent token got 403. A human accept got 200 and re-pointed the view in the same
+  call. Spark then read the cents snapshot through the view (10,903 rows) because a person
+  accepted it.
+- **Bug found in the first run.** When the schema had not changed, re-pointing failed: the catalog
+  merges identical schemas, so a "last added schema" reference pointed at nothing. The view stayed
+  on its first pin, which was safe but wrong. The fix reuses a matching schema by id.
+- **Built tables.** Reading a watched input at the pin is covered by a unit test; it was not run
+  live.
+
 ## Where it works
 
 | Situation | Status |
@@ -125,8 +191,9 @@ policy like that one.
 | Another organisation's Iceberg table, in their catalog and bucket | **Measured** (E2 and the live run) |
 | Another team's table in your own organisation | Same mechanism; not separately tested |
 | Your own team's table, as a write-audit-publish gate: judge a branch snapshot before it is published | Idea |
-| A view over watched tables | Idea. An Iceberg view has no snapshots, so you watch its base tables. The view is protected only if it reads the pinned snapshots (for example through IceAge input pins) |
-| A materialized view: refresh only from base snapshots that passed | Idea |
+| A view, dashboard or query over a watched table | **Built and measured** through a pinned view, read by Spark. Your own views must be built on the pinned view, not on the producer's table |
+| A table IceAge builds (a materialized view) from a watched table in the same catalog | Built; covered by a unit test, not run live |
+| A materialized view another engine refreshes | It reads whatever it is pointed at: point it at the pinned view. Not tested |
 | Fast-moving tables | Measured at about 1 commit every 3 s with a 1 s poll. Streaming micro-batches would need a windowed S1. Not tested |
 
 ## What it cannot see
@@ -140,11 +207,11 @@ policy like that one.
 
 ## Playground
 
-The `/play/` build has an **Upstream Watch** tab and a 10-step tour, "Watch a partner's table".
+The `/play/` build has an **Upstream Watch** tab and an 11-step tour, "Watch a partner's table".
 The tour covers:
 
 1. a simulated partner commit;
-2. a cents hold;
+2. a cents hold, and what a dashboard on the pinned view sees next to the raw table;
 3. the card;
 4. an agent's accept being refused and audited as DENIED;
 5. a human's accept;

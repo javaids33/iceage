@@ -365,6 +365,9 @@ pub struct IcebergRestClient {
     http: Client,
     /// Shared by clones, so the config handshake runs once per logical client.
     resolved: Arc<tokio::sync::OnceCell<ResolvedCatalogConfig>>,
+    /// Table (`ns.table`) -> snapshot that builds must read instead of `main`: the pins of the
+    /// watched tables in this catalog. Empty for most clients.
+    input_pins: Arc<BTreeMap<String, i64>>,
 }
 
 impl IcebergRestClient {
@@ -384,7 +387,21 @@ impl IcebergRestClient {
                 .build()
                 .expect("reqwest client"),
             resolved: Arc::new(tokio::sync::OnceCell::new()),
+            input_pins: Arc::new(BTreeMap::new()),
         }
+    }
+
+    /// Builds that read one of these tables (`ns.table` -> snapshot id) read the given snapshot
+    /// instead of the current one. The server sets it from the pins of the watched tables, so
+    /// a snapshot held by a watch never reaches a table IceAge builds.
+    pub fn with_input_pins(mut self, pins: BTreeMap<String, i64>) -> Self {
+        self.input_pins = Arc::new(pins);
+        self
+    }
+
+    /// The pinned snapshot for `fqn`, if a watch pins it.
+    pub fn input_pin(&self, fqn: &str) -> Option<i64> {
+        self.input_pins.get(fqn).copied()
     }
 
     /// Set the warehouse sent to `GET /v1/config?warehouse=...`. Hosted catalogs (Cloudflare
@@ -802,6 +819,19 @@ impl IcebergRestClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
         let url = self.ns_route(ns, "/views").await?;
+        self.send_json(self.http.post(url).json(body)).await
+    }
+
+    /// Commit updates to a view (`POST .../views/{view}`), for example a new view version.
+    pub async fn commit_view(
+        &self,
+        ns: &str,
+        view: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let url = self
+            .ns_route(ns, &format!("/views/{}", percent_encode_segment(view)))
+            .await?;
         self.send_json(self.http.post(url).json(body)).await
     }
 

@@ -22,6 +22,13 @@ use crate::engine::{Actor, Playground};
 pub const WATCH_ID: &str = "watch-partner-payments";
 pub const PARTNER_CATALOG: &str = "partner-co";
 pub const PARTNER_TABLE: &str = "sales.payments";
+/// The pinned view Alice published for Acme's dashboards, and the partner table as Acme's
+/// engine names it.
+pub const VIEW_ID: &str = "view-partner-payments-pinned";
+pub const PINNED_VIEW: &str = "partner.payments_pinned";
+pub const VIEW_SOURCE_REF: &str = "partner_co.sales.payments";
+/// Field id of `amount` (it keeps the id when the partner renames it).
+const AMOUNT_FIELD: i32 = 4;
 /// Baseline days committed (and judged) before the visitor arrives.
 const SEED_DAYS: i64 = 6;
 
@@ -72,6 +79,13 @@ pub struct SimWatch {
     pub last_checked_at: Option<String>,
 }
 
+/// One version of the pinned view: the pin it reads and when IceAge moved it there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimViewVersion {
+    pub pin: i64,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamSim {
     pub snapshots: Vec<SimSnapshot>,
@@ -82,6 +96,9 @@ pub struct UpstreamSim {
     pub rng: u64,
     pub next_snapshot: u64,
     pub watch: SimWatch,
+    /// Versions of the pinned view, oldest first. Older saved playgrounds have none yet.
+    #[serde(default)]
+    pub view_versions: Vec<SimViewVersion>,
 }
 
 fn field(id: i32, name: &str, t: &str) -> WatchField {
@@ -110,6 +127,32 @@ impl UpstreamSim {
         x ^= x >> 27;
         self.rng = x;
         (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// What a query sees at `snapshot_id`: its row count and the largest `amount`, from the
+    /// statistics of the files its history added.
+    fn reads_at(&self, snapshot_id: i64) -> Value {
+        let mut max_amount: Option<f64> = None;
+        let mut next = Some(snapshot_id);
+        let mut rows = None;
+        while let Some(id) = next {
+            let Some(s) = self.snapshots.iter().find(|s| s.id == id) else {
+                break;
+            };
+            rows.get_or_insert(s.total_records);
+            for f in &s.added {
+                if let Some(v) = f
+                    .cols
+                    .get(&AMOUNT_FIELD)
+                    .and_then(|c| c.upper.as_ref())
+                    .and_then(|b| b.as_f64())
+                {
+                    max_amount = Some(max_amount.map_or(v, |m: f64| m.max(v)));
+                }
+            }
+            next = s.parent;
+        }
+        json!({ "snapshot_id": snapshot_id.to_string(), "rows": rows, "max_amount": max_amount })
     }
 
     fn snapshot(&self, id: i64) -> Option<&SimSnapshot> {
@@ -270,6 +313,7 @@ impl Playground {
                 updated_at: created,
                 last_checked_at: None,
             },
+            view_versions: Vec::new(),
         };
         for d in 0..SEED_DAYS {
             let n = sim.normal_rows();
@@ -387,7 +431,27 @@ impl Playground {
     }
 
     /// The watcher's check: the same steps as `iceage_ops::watch::check_watch`.
+    /// Judge new partner snapshots, then move the pinned view to the pin if it moved.
     pub fn watch_check(&mut self) -> Result<Value> {
+        let r = self.watch_check_inner();
+        self.sync_pinned_view();
+        r
+    }
+
+    /// The view follows the pin, as `sync_watch_views` does on the server: one new view version
+    /// per pin move, none while the watch holds.
+    fn sync_pinned_view(&mut self) {
+        let now = self.now_str();
+        if let Some(u) = self.state.upstream.as_mut() {
+            if let Some(pin) = u.watch.pinned {
+                if u.view_versions.last().map(|v| v.pin) != Some(pin) {
+                    u.view_versions.push(SimViewVersion { pin, at: now });
+                }
+            }
+        }
+    }
+
+    fn watch_check_inner(&mut self) -> Result<Value> {
         let now = self.now_str();
         self.upstream()?;
         let n = self
@@ -583,6 +647,12 @@ impl Playground {
 
     /// A human accepts the current snapshot. Agents are refused, and the refusal is audited.
     pub fn watch_accept(&mut self, actor: &Actor) -> Result<Value> {
+        let r = self.watch_accept_inner(actor);
+        self.sync_pinned_view();
+        r
+    }
+
+    fn watch_accept_inner(&mut self, actor: &Actor) -> Result<Value> {
         let is_agent = self
             .state
             .identities
@@ -704,6 +774,37 @@ impl Playground {
         })
     }
 
+    /// The pinned view, shaped like the server's `WatchViewRecord`, plus what the playground can
+    /// show and the server cannot: the version log and what a reader of the view sees.
+    fn views_dto(&self) -> Value {
+        let Some(u) = self.state.upstream.as_ref() else {
+            return json!([]);
+        };
+        let Some(latest) = u.view_versions.last() else {
+            return json!([]);
+        };
+        let first = u.view_versions.first().unwrap_or(latest);
+        json!([{
+            "id": VIEW_ID,
+            "watch_id": WATCH_ID,
+            "catalog_id": "acme",
+            "view_fqn": PINNED_VIEW,
+            "source_ref": VIEW_SOURCE_REF,
+            "published_snapshot_id": latest.pin.to_string(),
+            "published_at": latest.at,
+            "last_error": Value::Null,
+            "created_by": u.watch.created_by,
+            "created_at": first.at,
+            "versions": u.view_versions.iter().rev().take(8).enumerate().map(|(i, v)| json!({
+                "version": u.view_versions.len() - i,
+                "pin": v.pin.to_string(),
+                "at": v.at,
+            })).collect::<Vec<_>>(),
+            "reads": u.reads_at(latest.pin),
+            "table_now": u.current.map(|c| u.reads_at(c)),
+        }])
+    }
+
     pub fn watch_list_dto(&mut self) -> Result<Value> {
         self.upstream()?;
         Ok(json!({ "watched_tables": [self.watch_dto()] }))
@@ -742,7 +843,9 @@ impl Playground {
                 })
             })
             .collect();
-        Ok(json!({ "watched_table": self.watch_dto(), "verdicts": verdicts }))
+        Ok(
+            json!({ "watched_table": self.watch_dto(), "verdicts": verdicts, "views": self.views_dto() }),
+        )
     }
 
     pub fn watch_card_dto(&mut self, id: &str) -> Result<Value> {
@@ -935,5 +1038,41 @@ mod tests {
         // The accepted cents scale is now the baseline: another cents day passes.
         p.partner_commit("cents").unwrap();
         assert_eq!(status(&p), "watching");
+    }
+
+    #[test]
+    fn the_pinned_view_follows_the_pin_and_not_a_held_snapshot() {
+        let mut p = pg();
+        p.partner_commit("normal").unwrap();
+        let d = p.watch_detail_dto(WATCH_ID).unwrap();
+        let v = &d["views"][0];
+        let pin = d["watched_table"]["pinned_snapshot_id"].clone();
+        assert_eq!(v["published_snapshot_id"], pin);
+        let dollars = v["reads"]["max_amount"].as_f64().unwrap();
+
+        p.partner_commit("cents").unwrap();
+        assert_eq!(status(&p), "held");
+        let d = p.watch_detail_dto(WATCH_ID).unwrap();
+        let v = &d["views"][0];
+        assert_eq!(
+            v["published_snapshot_id"], pin,
+            "a held snapshot never reaches the view"
+        );
+        assert_eq!(v["reads"]["max_amount"].as_f64().unwrap(), dollars);
+        assert!(v["table_now"]["max_amount"].as_f64().unwrap() > dollars * 50.0);
+
+        let bob = Actor {
+            subject: "bob".into(),
+            role: Role::Approver,
+        };
+        p.watch_accept(&bob).unwrap();
+        let d = p.watch_detail_dto(WATCH_ID).unwrap();
+        let v = &d["views"][0];
+        assert_eq!(
+            v["published_snapshot_id"],
+            d["watched_table"]["pinned_snapshot_id"]
+        );
+        assert!(v["reads"]["max_amount"].as_f64().unwrap() > dollars * 50.0);
+        assert_eq!(v["versions"][0]["pin"], v["published_snapshot_id"]);
     }
 }

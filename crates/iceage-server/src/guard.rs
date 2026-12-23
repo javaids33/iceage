@@ -171,6 +171,8 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/watched-tables/{id}/check", Engineer, "watch.check", "watched_table", Guard),
     rule("POST", "/api/watched-tables/{id}/accept", Approver, "watch.accept", "watched_table", Guard),
     rule("POST", "/api/watched-tables/{id}/status", Engineer, "watch.status", "watched_table", Guard),
+    rule("POST", "/api/watched-tables/{id}/views", Engineer, "watch.view_create", "watched_table", Guard),
+    rule("DELETE", "/api/watched-tables/{id}/views/{view_id}", Engineer, "watch.view_delete", "watched_table", Guard),
     rule("POST", "/api/catalogs/{id}/watch-only", Admin, "catalog.watch_only", "catalog", Guard),
     rule("POST", "/api/webhooks", Admin, "webhook.upsert", "webhook", Guard),
     rule("DELETE", "/api/webhooks/{id}", Admin, "webhook.delete", "webhook", Guard),

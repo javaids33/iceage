@@ -132,6 +132,8 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/watched-tables/{id}/check` | Engineer | yes (guard) | `watch.check` |
 | POST | `/api/watched-tables/{id}/accept` | Approver | yes (guard) | `watch.accept` |
 | POST | `/api/watched-tables/{id}/status` | Engineer | yes (guard) | `watch.status` |
+| POST | `/api/watched-tables/{id}/views` | Engineer | yes (guard) | `watch.view_create` |
+| DELETE | `/api/watched-tables/{id}/views/{view_id}` | Engineer | yes (guard) | `watch.view_delete` |
 | POST | `/api/catalogs/{id}/watch-only` | Admin | yes (guard) | `catalog.watch_only` |
 | POST | `/api/webhooks` | Admin | yes (guard) | `webhook.upsert` |
 | DELETE | `/api/webhooks/{id}` | Admin | yes (guard) | `webhook.delete` |

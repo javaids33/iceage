@@ -6,6 +6,7 @@ import type {
   WatchContract,
   WatchDetail,
   WatchedTable,
+  WatchView,
   AlertItem,
   ApiToken,
   AuditChainVerification,
@@ -631,6 +632,12 @@ export const api = {
   deleteWatch: (id: string) =>
     request<{ deleted: boolean }>(`/api/watched-tables/${enc(id)}`, { method: 'DELETE' }),
   getWatchCard: (id: string) => request<WatchCard>(`/api/watched-tables/${enc(id)}/card`),
+  createWatchView: (id: string, body: { catalog_id: string; view_fqn: string; source_ref?: string }) =>
+    request<WatchView>(`/api/watched-tables/${enc(id)}/views`, { method: 'POST', body: JSON.stringify(body) }),
+  deleteWatchView: (id: string, viewId: string) =>
+    request<{ deleted: boolean; view_dropped: boolean }>(`/api/watched-tables/${enc(id)}/views/${enc(viewId)}`, {
+      method: 'DELETE',
+    }),
 
   // GitOps
   gitopsBundle: () => request<GitOpsBundle>('/api/gitops/bundle'),

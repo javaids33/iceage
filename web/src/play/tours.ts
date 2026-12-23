@@ -158,6 +158,7 @@ function openPrStep(branch: string, title: string, body: (n: number) => string, 
 interface WatchPeek {
   watched_table?: { status?: string; pinned_snapshot_id?: string | null; last_seen_snapshot_id?: string | null };
   verdicts?: { decision: string; operation: string | null; accepted_by: string | null; findings_json?: { facts?: { rule: string }[]; signals?: { rule: string }[] } }[];
+  views?: { published_snapshot_id: string | null; table_now?: { snapshot_id: string } | null }[];
 }
 
 const WATCH = '/api/watched-tables/watch-partner-payments';
@@ -207,7 +208,7 @@ const WATCH_TOUR: TourDef<PlayTourCtx> = {
       title: 'Consumers read the pin, not "latest"',
       target: tourTarget('watch-pin'),
       body:
-        "Alice registered the watch six days ago with the columns Acme reads. Each new partner snapshot got a verdict, and every passing verdict moved this pin. Acme's jobs read the pinned snapshot, so a bad commit upstream never reaches them unseen.",
+        "Alice registered the watch six days ago with the columns Acme reads. Each new partner snapshot got a verdict, and every passing verdict moved this pin. She also published a pinned view, partner.payments_pinned, in Acme's own catalog: SELECT * FROM the partner's table VERSION AS OF the pin. Acme's dashboards and views read that view, so a bad commit upstream never reaches them unseen.",
     },
     {
       title: 'An ordinary day',
@@ -228,6 +229,20 @@ const WATCH_TOUR: TourDef<PlayTourCtx> = {
       show: () => pressTarget(partnerButton('cents')),
       check: () => newestFired('S2'),
       done: "HOLD. Signal S2: the median file maximum of amount and fee moved about 100 times. The pin stayed on yesterday's snapshot, so Acme keeps reading dollars.",
+    },
+    {
+      title: 'What a dashboard sees',
+      target: tourTarget('watch-view'),
+      body:
+        "Acme's CFO dashboard reads partner.payments_pinned. The view still says VERSION AS OF yesterday's pin, so the dashboard shows dollars, while the partner's latest snapshot already holds cents. Any view Acme builds on top of the pinned view is protected the same way.",
+      check: async () => {
+        const w = await watchState();
+        const v = w.views?.[0];
+        return Boolean(
+          w.watched_table?.status === 'held' && v && v.table_now && v.published_snapshot_id !== v.table_now.snapshot_id,
+        );
+      },
+      done: 'Measured on the staged stack: while the hold was open, a Spark consumer read 9,892 rows with a largest amount of 1,140.68 through the view, and 77,444 from the raw table.',
     },
     {
       title: 'Facts, signals, blind spots',
@@ -265,7 +280,7 @@ const WATCH_TOUR: TourDef<PlayTourCtx> = {
       task: 'Click Accept current snapshot.',
       show: () => pressTarget(tourTarget('watch-accept')),
       check: async () => (await watchState()).watched_table?.status === 'watching',
-      done: 'The pin moved, the hold is marked accepted by bob, and cents became the baseline for the rule that held it, so tomorrow is not held again.',
+      done: 'The pin moved, and the pinned view moved with it (a new view version). The hold is marked accepted by bob, and cents became the baseline for the rule that held it, so tomorrow is not held again.',
     },
     {
       title: 'History does not lie: a rollback',
@@ -281,7 +296,7 @@ const WATCH_TOUR: TourDef<PlayTourCtx> = {
       title: 'Where this works',
       target: tourTarget('watch-page'),
       body:
-        "It works on any Iceberg table whose metadata you can read: a partner's or another team's table in their own bucket, a table your own team owns, or the base tables under a view or materialized view, whose pins say which snapshots the view was built on. It needs no access to the data and no change on the producer's side. It cannot see a new value that sorts inside the known bounds or a change of meaning inside the same range, and the statistics are only as honest as the writer.",
+        "It works on any Iceberg table whose metadata you can read: a partner's or another team's table in their own bucket, or a table your own team owns. Views are protected through a pinned view, and tables IceAge builds from a watched table in the same catalog read its pin, so a materialized view never refreshes from a held snapshot. It needs no access to the data and no change on the producer's side. It cannot see a new value that sorts inside the known bounds or a change of meaning inside the same range, and the statistics are only as honest as the writer.",
     },
   ],
 };

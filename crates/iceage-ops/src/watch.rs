@@ -36,7 +36,8 @@ use iceage_storage::iceberg::{IcebergRestClient, IcebergSchema, Snapshot, TableM
 use iceage_storage::manifest_stats::{read_live_files, read_snapshot_changes, FileStats};
 use iceage_storage::routes::StorageRouter;
 use iceage_storage::watch_store::{
-    WatchVerdictRecord, WatchedTableRecord, WATCH_HELD, WATCH_PAUSED, WATCH_WATCHING,
+    WatchVerdictRecord, WatchViewRecord, WatchedTableRecord, WATCH_HELD, WATCH_PAUSED,
+    WATCH_WATCHING,
 };
 
 /// Most snapshots judged in one check; the rest wait for the next one.
@@ -760,4 +761,194 @@ pub fn card_for(w: &WatchedTableRecord, verdicts: &[WatchVerdictRecord]) -> Valu
         })
         .collect();
     build_card(&subject, &vs)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pinned views: an Iceberg view, in a catalog this instance manages, that reads the watched
+// table at its pin. Readers of the view (people, BI, other views) never see a held snapshot.
+// ---------------------------------------------------------------------------------------------
+
+/// `source_ref` is spliced into view SQL, so it must be a plain dotted name: 2 to 4 parts, each
+/// a letter or `_` followed by letters, digits or `_`.
+pub fn validate_source_ref(source_ref: &str) -> Result<()> {
+    let parts: Vec<&str> = source_ref.split('.').collect();
+    let ok_part = |p: &str| {
+        let mut c = p.chars();
+        matches!(c.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
+            && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    };
+    if !(2..=4).contains(&parts.len()) || !parts.iter().all(|p| ok_part(p)) {
+        return Err(IceAgeError::InvalidInput(format!(
+            "source_ref {source_ref:?} must be a dotted name such as partner.sales.payments \
+             (2 to 4 parts of letters, digits and _)"
+        )));
+    }
+    Ok(())
+}
+
+/// A schema's fields as (id, name, required, type), for comparing schemas across JSON forms.
+fn schema_shape(fields: &Value) -> Vec<(i64, String, bool, String)> {
+    fields
+        .as_array()
+        .map(|fs| {
+            fs.iter()
+                .map(|f| {
+                    (
+                        f["id"].as_i64().unwrap_or(-1),
+                        f["name"].as_str().unwrap_or_default().to_string(),
+                        f["required"].as_bool().unwrap_or(false),
+                        f["type"].to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The SQL of a pinned view. Spark and Sail both read `VERSION AS OF <snapshot id>`.
+pub fn pinned_view_sql(source_ref: &str, pin: i64) -> String {
+    format!("SELECT * FROM {source_ref} VERSION AS OF {pin}")
+}
+
+/// Create the view, or add a version that reads `pin`, in one atomic commit. The new schema
+/// is the schema of the pinned snapshot, so a column the producer adds after the pin does not
+/// appear in the view until the pin moves to it.
+pub async fn publish_view(
+    view_rest: &IcebergRestClient,
+    watched_md: &TableMetadata,
+    w: &WatchedTableRecord,
+    v: &WatchViewRecord,
+    pin: i64,
+) -> Result<()> {
+    validate_source_ref(&v.source_ref)?;
+    let snap = watched_md.snapshot_by_id(pin).ok_or_else(|| {
+        IceAgeError::Iceberg(format!(
+            "pinned snapshot {pin} is not in {}'s metadata (expired?)",
+            w.table_fqn
+        ))
+    })?;
+    let mut schema = schema_for(watched_md, snap)?.clone();
+    let (ns, name) = iceage_storage::iceberg::TableIdent::parse(&v.view_fqn)?;
+    let sql = pinned_view_sql(&v.source_ref, pin);
+    let now_ms = Utc::now().timestamp_millis();
+    let ns_parts: Vec<&str> = ns.split('.').collect();
+    let props = json!({
+        "iceage.watch_id": w.id,
+        "iceage.watched_catalog": w.catalog_id,
+        "iceage.watched_table": w.table_fqn,
+        "iceage.pinned_snapshot_id": pin.to_string(),
+        "comment": format!(
+            "Reads {} at snapshot {pin}, the pin of an IceAge watch. It moves only when a \
+             snapshot passes the watch or a person accepts one.",
+            w.table_fqn
+        ),
+    });
+    let representation = json!([{ "type": "sql", "sql": sql, "dialect": "spark" }]);
+    // The publish time makes every pin move its own view version, so the view's version log is
+    // the history of the pin (an identical version would be merged into the old one).
+    let summary = json!({
+        "engine-name": "iceage",
+        "iceage.pinned_snapshot_id": pin.to_string(),
+        "iceage.published_ms": now_ms.to_string(),
+    });
+    match view_rest.load_view(&ns, &name).await {
+        Err(IceAgeError::NotFound(_)) => {
+            if let Err(e) = view_rest.create_namespace(&ns, BTreeMap::new()).await {
+                if !matches!(e, IceAgeError::Conflict(_)) {
+                    tracing::debug!("create namespace {ns} for a pinned view: {e}");
+                }
+            }
+            schema.schema_id = 0;
+            let body = json!({
+                "name": name,
+                "schema": schema,
+                "view-version": {
+                    "version-id": 1,
+                    "timestamp-ms": now_ms,
+                    "schema-id": 0,
+                    "summary": summary,
+                    "representations": representation,
+                    "default-namespace": ns_parts,
+                },
+                "properties": props,
+            });
+            view_rest.create_view(&ns, &body).await?;
+        }
+        Err(e) => return Err(e),
+        Ok(loaded) => {
+            let md = &loaded["metadata"];
+            let uuid = md["view-uuid"].as_str().unwrap_or_default().to_string();
+            if md["properties"]["iceage.watch_id"].as_str() != Some(w.id.as_str()) {
+                return Err(IceAgeError::Conflict(format!(
+                    "view {} exists and was not published by this watch; IceAge will not \
+                     replace it",
+                    v.view_fqn
+                )));
+            }
+            let next_version = md["versions"]
+                .as_array()
+                .map(|vs| vs.iter().filter_map(|x| x["version-id"].as_i64()).max())
+                .unwrap_or_default()
+                .unwrap_or(0)
+                + 1;
+            // A catalog keeps one copy of identical schemas, so reuse a matching one by id and
+            // add the schema only when it is new.
+            let existing = md["schemas"].as_array().cloned().unwrap_or_default();
+            let wanted = schema_shape(&serde_json::to_value(&schema.fields)?);
+            let same = existing
+                .iter()
+                .find(|x| schema_shape(&x["fields"]) == wanted)
+                .and_then(|x| x["schema-id"].as_i64());
+            let mut updates = Vec::new();
+            let schema_ref = match same {
+                Some(id) => id,
+                None => {
+                    let next = existing
+                        .iter()
+                        .filter_map(|x| x["schema-id"].as_i64())
+                        .max()
+                        .unwrap_or(-1)
+                        + 1;
+                    schema.schema_id = next as i32;
+                    updates.push(json!({ "action": "add-schema", "schema": schema }));
+                    -1
+                }
+            };
+            updates.push(json!({ "action": "add-view-version", "view-version": {
+                "version-id": next_version,
+                "timestamp-ms": now_ms,
+                "schema-id": schema_ref,
+                "summary": summary,
+                "representations": representation,
+                "default-namespace": ns_parts,
+            }}));
+            updates.push(json!({ "action": "set-current-view-version", "view-version-id": -1 }));
+            updates.push(json!({ "action": "set-properties", "updates": props }));
+            let body = json!({
+                "requirements": [{ "type": "assert-view-uuid", "uuid": uuid }],
+                "updates": updates,
+            });
+            view_rest.commit_view(&ns, &name, &body).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn source_refs_are_plain_dotted_names() {
+        assert!(validate_source_ref("partner.sales.payments").is_ok());
+        assert!(validate_source_ref("sales.payments").is_ok());
+        assert!(validate_source_ref("payments").is_err());
+        assert!(validate_source_ref("a.b; DROP TABLE x").is_err());
+        assert!(validate_source_ref("a.`b`").is_err());
+        assert!(validate_source_ref("a.b.c.d.e").is_err());
+        assert_eq!(
+            pinned_view_sql("partner.sales.payments", 42),
+            "SELECT * FROM partner.sales.payments VERSION AS OF 42"
+        );
+    }
 }

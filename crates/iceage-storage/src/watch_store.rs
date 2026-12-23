@@ -74,6 +74,27 @@ pub struct WatchVerdictRecord {
     pub accepted_at: Option<String>,
 }
 
+/// An Iceberg view, in a catalog this instance manages, that reads a watched table at its pin:
+/// `SELECT * FROM <source_ref> VERSION AS OF <pin>`. IceAge re-points it only when the pin
+/// moves, so readers of the view never see a snapshot the watch holds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchViewRecord {
+    pub id: String,
+    pub watch_id: String,
+    /// The catalog the view is written to. Never a watch-only catalog.
+    pub catalog_id: String,
+    pub view_fqn: String,
+    /// How the reading engine names the watched table, for example `partner.sales.payments`.
+    pub source_ref: String,
+    /// The pin the view reads now; `None` until it is first published.
+    #[serde(with = "crate::db::snapshot_id_str", default)]
+    pub published_snapshot_id: Option<i64>,
+    pub published_at: Option<String>,
+    pub last_error: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
@@ -111,6 +132,19 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             accepted_at TEXT
         );
         CREATE INDEX IF NOT EXISTS watch_verdicts_by_watch ON watch_verdicts (watch_id, created_at);
+        CREATE TABLE IF NOT EXISTS watch_views (
+            id TEXT PRIMARY KEY,
+            watch_id TEXT NOT NULL,
+            catalog_id TEXT NOT NULL,
+            view_fqn TEXT NOT NULL,
+            source_ref TEXT NOT NULL,
+            published_snapshot_id INTEGER,
+            published_at TEXT,
+            last_error TEXT,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (catalog_id, view_fqn)
+        );
         ",
     )
     .map_err(map_sql)?;
@@ -160,6 +194,24 @@ fn verdict_from_row(r: &rusqlite::Row) -> rusqlite::Result<WatchVerdictRecord> {
         created_at: r.get(11)?,
         accepted_by: r.get(12)?,
         accepted_at: r.get(13)?,
+    })
+}
+
+const VIEW_COLS: &str = "id, watch_id, catalog_id, view_fqn, source_ref, published_snapshot_id, \
+    published_at, last_error, created_by, created_at";
+
+fn view_from_row(r: &rusqlite::Row) -> rusqlite::Result<WatchViewRecord> {
+    Ok(WatchViewRecord {
+        id: r.get(0)?,
+        watch_id: r.get(1)?,
+        catalog_id: r.get(2)?,
+        view_fqn: r.get(3)?,
+        source_ref: r.get(4)?,
+        published_snapshot_id: r.get(5)?,
+        published_at: r.get(6)?,
+        last_error: r.get(7)?,
+        created_by: r.get(8)?,
+        created_at: r.get(9)?,
     })
 }
 
@@ -224,6 +276,8 @@ impl StateDb {
         .map_err(map_sql)
     }
 
+    /// Deletes the watch, its verdicts and its view records. The Iceberg views themselves are
+    /// left in place, still reading the last pin.
     pub fn delete_watched_table(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -231,6 +285,8 @@ impl StateDb {
             params![id],
         )
         .map_err(map_sql)?;
+        conn.execute("DELETE FROM watch_views WHERE watch_id = ?1", params![id])
+            .map_err(map_sql)?;
         let n = conn
             .execute("DELETE FROM watched_tables WHERE id = ?1", params![id])
             .map_err(map_sql)?;
@@ -321,6 +377,98 @@ impl StateDb {
     }
 
     /// A catalog registered only to be watched: IceAge does not schedule or score its tables.
+    /// Insert or replace a pinned-view record. A view name already used by another watch in
+    /// the same catalog is a conflict.
+    pub fn upsert_watch_view(&self, v: &WatchViewRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let taken: Option<String> = conn
+            .query_row(
+                "SELECT id FROM watch_views WHERE catalog_id = ?1 AND view_fqn = ?2 AND id <> ?3",
+                params![v.catalog_id, v.view_fqn, v.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?;
+        if taken.is_some() {
+            return Err(iceage_core::IceAgeError::Conflict(format!(
+                "view {} in catalog {} is already published by a watch",
+                v.view_fqn, v.catalog_id
+            )));
+        }
+        conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO watch_views ({VIEW_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+            ),
+            params![
+                v.id,
+                v.watch_id,
+                v.catalog_id,
+                v.view_fqn,
+                v.source_ref,
+                v.published_snapshot_id,
+                v.published_at,
+                v.last_error,
+                v.created_by,
+                v.created_at
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn list_watch_views(&self, watch_id: &str) -> Result<Vec<WatchViewRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT {VIEW_COLS} FROM watch_views WHERE watch_id = ?1 ORDER BY created_at"
+            ))
+            .map_err(map_sql)?;
+        let rows = st
+            .query_map(params![watch_id], view_from_row)
+            .map_err(map_sql)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_sql)
+    }
+
+    pub fn get_watch_view(&self, id: &str) -> Result<Option<WatchViewRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT {VIEW_COLS} FROM watch_views WHERE id = ?1"),
+            params![id],
+            view_from_row,
+        )
+        .optional()
+        .map_err(map_sql)
+    }
+
+    pub fn delete_watch_view(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM watch_views WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    /// `ns.table` -> pin, for the watched tables of `catalog_id` that have a pin. Builds in that
+    /// catalog read these snapshots instead of `main`.
+    pub fn watch_input_pins(
+        &self,
+        catalog_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut st = conn
+            .prepare(
+                "SELECT table_fqn, pinned_snapshot_id FROM watched_tables \
+                 WHERE catalog_id = ?1 AND pinned_snapshot_id IS NOT NULL",
+            )
+            .map_err(map_sql)?;
+        let rows = st
+            .query_map(params![catalog_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(map_sql)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(map_sql)
+    }
+
     pub fn set_catalog_watch_only(&self, catalog_id: &str, watch_only: bool) -> Result<()> {
         if watch_only {
             self.put_kv(&watch_only_key(catalog_id), &serde_json::json!(true))
@@ -412,5 +560,43 @@ mod tests {
 
         assert!(db.delete_watched_table("w1").unwrap());
         assert!(db.list_watch_verdicts("w1", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn views_and_input_pins_follow_the_watch() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.upsert_watched_table(&watch("w1")).unwrap();
+        let v = WatchViewRecord {
+            id: "v1".into(),
+            watch_id: "w1".into(),
+            catalog_id: "ours".into(),
+            view_fqn: "partner.payments_pinned".into(),
+            source_ref: "partner.sales.payments".into(),
+            published_snapshot_id: None,
+            published_at: None,
+            last_error: None,
+            created_by: "alice".into(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        db.upsert_watch_view(&v).unwrap();
+        let mut other = v.clone();
+        other.id = "v2".into();
+        assert!(
+            db.upsert_watch_view(&other).is_err(),
+            "one view name per catalog"
+        );
+        let mut published = v.clone();
+        published.published_snapshot_id = Some(7);
+        db.upsert_watch_view(&published).unwrap();
+        let got = db.list_watch_views("w1").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].published_snapshot_id, Some(7));
+
+        let pins = db.watch_input_pins("theirs").unwrap();
+        assert_eq!(pins.get("sales.payments"), Some(&7));
+        assert!(db.watch_input_pins("ours").unwrap().is_empty());
+
+        assert!(db.delete_watched_table("w1").unwrap());
+        assert!(db.list_watch_views("w1").unwrap().is_empty());
     }
 }
