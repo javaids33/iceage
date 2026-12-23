@@ -170,6 +170,14 @@ def run(case):
         log(case, t, f"day{D}", "baseline")
         spark.sql(f"CALL b.system.rollback_to_snapshot('theirs.{case}', {snaps[9]})").collect()
         log(case, t, "rollback_to_day9", "change", what="rollback to the day-9 snapshot")
+    elif case == "c16":
+        # Pinned-build test: the consumer's IceAge-built table is merged during this wait, the
+        # change lands, then at least one scheduled rebuild runs while the watch holds the pin.
+        time.sleep(60)
+        append(t, cents(g.day(D)))
+        log(case, t, f"day{D}", "change", what="amount and fee in cents (the built table must keep the pin)")
+        time.sleep(90)
+        log(case, t, "held", "marker")
     elif case == "c15":
         append(t, cents(g.day(D)))
         log(case, t, f"day{D}", "change", what="amount and fee in cents (the watcher holds the pin at day 9)")

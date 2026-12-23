@@ -440,7 +440,11 @@ export interface PullRequest {
   diff_summary?: PrDiffSummary | null;
   blast_radius?: BlastRadiusResponse | null;
   approvals: Array<{ approver: string; approved_at: string } | string>;
-  approvals_detail?: Array<{ approver: string; approved_at: string | null }>;
+  approvals_detail?: PrApproval[];
+  /** Inputs the PR was built on pinned snapshots of, and where each stands now (detail only). */
+  input_pins?: PrInputPin[];
+  /** Upstream-change notices this PR answers (detail only). */
+  fixes_notices?: string[];
   /** main moved since the PR branch was built. */
   out_of_date?: boolean;
   workflow_runs?: WorkflowRun[];
@@ -448,6 +452,30 @@ export interface PullRequest {
   created_at: string;
   updated_at?: string;
   merged_at?: string | null;
+}
+
+/** What an approver weighed before approving; required of agent approvers. */
+export interface ApprovalAssessment {
+  risk: string;
+  summary: string;
+  factors: Array<{ name: string; finding: string; evidence?: string }>;
+  relied_on?: string[];
+}
+
+export interface PrApproval {
+  approver: string;
+  approved_at: string | null;
+  agent?: boolean;
+  assessment?: ApprovalAssessment | null;
+}
+
+export interface PrInputPin {
+  alias: string;
+  table: string;
+  pinned_snapshot_id: string;
+  main_snapshot_id?: string | null;
+  state: 'on_main' | 'merged' | 'waiting' | 'orphaned' | 'expired' | 'unknown' | string;
+  next_step: string;
 }
 
 export interface CreatePrInput {

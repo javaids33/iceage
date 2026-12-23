@@ -181,8 +181,30 @@ amounts in cents):
 - **Bug found in the first run.** When the schema had not changed, re-pointing failed: the catalog
   merges identical schemas, so a "last added schema" reference pointed at nothing. The view stayed
   on its first pin, which was safe but wrong. The fix reuses a matching schema by id.
-- **Built tables.** Reading a watched input at the pin is covered by a unit test; it was not run
-  live.
+
+**Pinned build, run live** (23 December 2026, case C16: the C4 change with pauses, so the
+consumer's table exists before the change and a scheduled rebuild runs while it is held):
+
+- **Set-up.**
+  - Spark wrote the partner's table `theirs.c16` into the same catalog as the consumer (catalog A).
+    IceAge builds only in a catalog it has a Sail engine for.
+  - IceAge had a data credential (the stack's admin key) and watched `theirs.c16`.
+  - The consumer table `mart_pb.c16_daily` was an IceAge SQL build over `{{src}}` = `theirs.c16`,
+    scheduled every minute. It was merged by a human approver.
+- **Timeline (UTC):**
+
+  | Time | Event | What the built table read |
+  | --- | --- | --- |
+  | 14:05:51 | The partner commits cents; the watch holds the pin at day 9 | |
+  | 14:06:20 | Rebuild after merge, 29 s after the cents commit (`inputs_changed`) | The day-9 pin: 9,913 rows, largest amount 1,360.72 |
+  | 14:07:00 | Scheduled rebuild while held (`schedule_due`) | The pin again; output `UNCHANGED`, nothing published |
+  | 14:07:38 | Agent accept: 403. Human accept: 200 | |
+  | 14:07:40 | Rebuild 2.6 s after the accept (`inputs_changed`) | 10,926 rows, largest amount 65,820: the same as the partner's table |
+
+- **While held**, the partner's latest snapshot had 10,926 rows and a largest amount of 65,820.
+- **Test catalog limit.** The REST fixture keeps its catalog in SQLite, which allows one writer at a
+  time. A Spark append and an IceAge commit at the same moment failed with `SQLITE_BUSY` on the first
+  attempt, so the run was timed to keep them apart. A production catalog does not have this limit.
 
 ## Where it works
 
@@ -192,7 +214,7 @@ amounts in cents):
 | Another team's table in your own organisation | Same mechanism; not separately tested |
 | Your own team's table, as a write-audit-publish gate: judge a branch snapshot before it is published | Idea |
 | A view, dashboard or query over a watched table | **Built and measured** through a pinned view, read by Spark. Your own views must be built on the pinned view, not on the producer's table |
-| A table IceAge builds (a materialized view) from a watched table in the same catalog | Built; covered by a unit test, not run live |
+| A table IceAge builds (a materialized view) from a watched table in the same catalog | **Built and measured**: rebuilds read the pin while held and moved 2.6 s after a human accept |
 | A materialized view another engine refreshes | It reads whatever it is pointed at: point it at the pinned view. Not tested |
 | Fast-moving tables | Measured at about 1 commit every 3 s with a 1 s poll. Streaming micro-batches would need a windowed S1. Not tested |
 

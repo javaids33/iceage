@@ -1,4 +1,4 @@
-import type { PrStatus, PullRequest } from '../api/types';
+import type { PrStatus, PullRequest, PrApproval } from '../api/types';
 
 /** Statuses counted as "open" (includes legacy values older databases may hold). */
 export const OPEN_PR_STATUSES: ReadonlyArray<string> = [
@@ -80,8 +80,8 @@ export function prStatusTone(status: PrStatus | string): PillTone {
   }
 }
 
-/** Approvals as {approver, approved_at}, using approvals_detail when the server sends it. */
-export function prApprovals(p: PullRequest): Array<{ approver: string; approved_at: string | null }> {
+/** Approvals as {approver, approved_at, agent?, assessment?}, using approvals_detail when the server sends it. */
+export function prApprovals(p: PullRequest): PrApproval[] {
   if (p.approvals_detail && p.approvals_detail.length > 0) return p.approvals_detail;
   return (p.approvals ?? []).map((a) =>
     typeof a === 'string' ? { approver: a, approved_at: null } : { approver: a.approver, approved_at: a.approved_at ?? null }

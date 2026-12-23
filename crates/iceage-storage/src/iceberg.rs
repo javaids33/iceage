@@ -1259,11 +1259,31 @@ impl IcebergRestClient {
             .collect();
         let wanted_set: HashSet<&str> = wanted.iter().map(String::as_str).collect();
         let meta = &loaded.metadata;
+        // The Iceberg type each input column would be written as; `None` when it has no direct
+        // Iceberg type (the column is then cast to the table's type, as before).
+        let written: BTreeMap<&str, serde_json::Value> = input_schema
+            .fields()
+            .iter()
+            .filter_map(|f| {
+                arrow_type_to_iceberg_json(f.data_type())
+                    .ok()
+                    .map(|t| (f.name().as_str(), t))
+            })
+            .collect();
+        // A schema can take the write as it is when it has exactly the input's columns, and
+        // each column's type is the written type or a wider one of the same kind (so the cast
+        // loses nothing).
         let same_names = |s: &IcebergSchema| {
             s.fields.len() == wanted_set.len()
-                && s.fields
-                    .iter()
-                    .all(|f| wanted_set.contains(f.name.as_str()))
+                && s.fields.iter().all(|f| {
+                    wanted_set.contains(f.name.as_str())
+                        && written.get(f.name.as_str()).is_none_or(|w| {
+                            matches!(
+                                type_fit(&f.field_type, w),
+                                TypeFit::Same | TypeFit::Narrower
+                            )
+                        })
+                })
         };
 
         // Which schemas may lend field ids or be reused as they are: the current schema and the
@@ -1310,9 +1330,26 @@ impl IcebergRestClient {
                         .unwrap_or(0),
                 ) + 1;
                 let mut fields = Vec::with_capacity(wanted.len());
+                let mut refused = Vec::new();
                 for af in input_schema.fields() {
                     match by_name.get(af.name().as_str()) {
-                        Some(existing) => fields.push((*existing).clone()),
+                        Some(existing) => {
+                            let mut field = (*existing).clone();
+                            if let Some(w) = written.get(af.name().as_str()) {
+                                match type_fit(&existing.field_type, w) {
+                                    TypeFit::Same | TypeFit::Narrower => {}
+                                    // Iceberg type promotion keeps the field id.
+                                    TypeFit::Promote => field.field_type = w.clone(),
+                                    TypeFit::Incompatible => refused.push(format!(
+                                        "{:?}: the table stores {} and this write produces {}",
+                                        af.name(),
+                                        type_label(&existing.field_type),
+                                        type_label(w)
+                                    )),
+                                }
+                            }
+                            fields.push(field);
+                        }
                         None => {
                             fields.push(IcebergField {
                                 id: next_id,
@@ -1324,6 +1361,15 @@ impl IcebergRestClient {
                             next_id += 1;
                         }
                     }
+                }
+                if !refused.is_empty() {
+                    return Err(IceAgeError::InvalidInput(format!(
+                        "table {fqn}: column type changed in a way Iceberg cannot apply in \
+                         place ({}). Iceberg can only widen int to long, float to double, or a \
+                         decimal's precision. Nothing was written: keep the old type in the code, \
+                         or write the new type to a new column",
+                        refused.join("; ")
+                    )));
                 }
                 let new_id = meta.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1;
                 requirements.push(serde_json::json!({
@@ -1691,6 +1737,51 @@ pub async fn attach_code(
     );
     rest.set_statistics(fqn, &stats_meta).await?;
     Ok(stats_meta)
+}
+
+/// How a column's type in a new write relates to the type the table already has for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeFit {
+    Same,
+    /// An Iceberg type promotion: int to long, float to double, a decimal's precision widened.
+    Promote,
+    /// The write is narrower than the table's type of the same kind; it is cast up losslessly.
+    Narrower,
+    /// Any other change: Iceberg cannot apply it in place.
+    Incompatible,
+}
+
+fn decimal_parts(t: &str) -> Option<(u32, u32)> {
+    let inner = t.strip_prefix("decimal(")?.strip_suffix(')')?;
+    let (p, s) = inner.split_once(',')?;
+    Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
+}
+
+/// Compares primitive types only; a nested table type is left as it is (`Same`).
+fn type_fit(table: &serde_json::Value, written: &serde_json::Value) -> TypeFit {
+    let (Some(t), Some(w)) = (table.as_str(), written.as_str()) else {
+        return TypeFit::Same;
+    };
+    let norm = |s: &str| s.trim().to_ascii_lowercase().replace(' ', "");
+    let (t, w) = (norm(t), norm(w));
+    if t == w {
+        return TypeFit::Same;
+    }
+    match (t.as_str(), w.as_str()) {
+        ("int", "long") | ("float", "double") => TypeFit::Promote,
+        ("long", "int") | ("double", "float") => TypeFit::Narrower,
+        _ => match (decimal_parts(&t), decimal_parts(&w)) {
+            (Some((tp, ts)), Some((wp, ws))) if ts == ws && wp > tp => TypeFit::Promote,
+            (Some((tp, ts)), Some((wp, ws))) if ts == ws && wp < tp => TypeFit::Narrower,
+            _ => TypeFit::Incompatible,
+        },
+    }
+}
+
+fn type_label(t: &serde_json::Value) -> String {
+    t.as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| t.to_string())
 }
 
 pub fn arrow_type_to_iceberg_json(dt: &DataType) -> Result<serde_json::Value> {
@@ -4470,6 +4561,31 @@ mod tests {
             rows[0].schema().field(0).name(),
             "id",
             "a snapshot id reads as written"
+        );
+    }
+
+    #[test]
+    fn type_fit_follows_iceberg_promotion_rules() {
+        use serde_json::json;
+        let fit = |t: &str, w: &str| type_fit(&json!(t), &json!(w));
+        assert_eq!(fit("double", "double"), TypeFit::Same);
+        assert_eq!(fit("decimal(18,2)", "decimal(18, 2)"), TypeFit::Same);
+        assert_eq!(fit("int", "long"), TypeFit::Promote);
+        assert_eq!(fit("float", "double"), TypeFit::Promote);
+        assert_eq!(fit("decimal(10, 2)", "decimal(18, 2)"), TypeFit::Promote);
+        assert_eq!(fit("long", "int"), TypeFit::Narrower);
+        assert_eq!(fit("decimal(18, 2)", "decimal(10, 2)"), TypeFit::Narrower);
+        assert_eq!(fit("double", "decimal(18, 2)"), TypeFit::Incompatible);
+        assert_eq!(
+            fit("decimal(18, 2)", "decimal(18, 4)"),
+            TypeFit::Incompatible
+        );
+        assert_eq!(fit("timestamp", "timestamptz"), TypeFit::Incompatible);
+        assert_eq!(fit("string", "long"), TypeFit::Incompatible);
+        // Nested table types are not compared.
+        assert_eq!(
+            type_fit(&json!({"type": "struct"}), &json!("long")),
+            TypeFit::Same
         );
     }
 

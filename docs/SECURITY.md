@@ -106,6 +106,7 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/prs/{id}/approve` | Approver | yes (handler) | `pr.approve` |
 | POST | `/api/prs/{id}/merge` | Approver | yes (handler) | `pr.merge` |
 | POST | `/api/prs/{id}/close` | Engineer | yes (handler; refusals by guard) | `pr.close` |
+| PATCH | `/api/prs/{id}` | Engineer | yes (guard) | `pr.edit` |
 | POST | `/api/prs/{id}/recheck` | Engineer | yes (handler) | `pr.recheck` |
 | POST | `/api/prs/{id}/update-branch` | Engineer | yes (handler) | `pr.update_branch` |
 | POST | `/api/workflows` | Admin | yes (guard) | `workflow.upsert` |

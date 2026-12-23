@@ -17,7 +17,7 @@ use iceage_core::bundle::Manifest;
 use iceage_core::{IceAgeError, Result};
 use iceage_exec::runner::pin_external_inputs;
 use iceage_storage::db::{PullRequestRecord, StateDb};
-use iceage_storage::iceberg::IcebergRestClient;
+use iceage_storage::iceberg::{IcebergRestClient, TableMetadata};
 
 use crate::alerts::AlertEngine;
 
@@ -83,6 +83,152 @@ fn pins_off_main(rec: &PinRecord, main_now: &BTreeMap<String, Option<i64>>) -> V
         .collect()
 }
 
+/// Where one pinned input snapshot stands against its input table, and what to do next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PinState {
+    pub alias: String,
+    pub table: String,
+    /// Snapshot ids as strings: they do not fit a JavaScript number.
+    pub pinned_snapshot_id: String,
+    pub main_snapshot_id: Option<String>,
+    /// `on_main`, `merged` (on main, which has moved on), `waiting` (on another branch),
+    /// `orphaned` (on no branch), `expired` (gone from the table) or `unknown`.
+    pub state: String,
+    pub next_step: String,
+}
+
+/// Snapshot ids from `start` back through its parents.
+fn ancestry(md: &TableMetadata, start: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        if out.contains(&id) {
+            break;
+        }
+        out.push(id);
+        cur = md.snapshot_by_id(id).and_then(|s| s.parent_snapshot_id);
+    }
+    out
+}
+
+/// Classify `pinned` against the table's `main` and its other branches and tags.
+pub fn classify_pin(md: &TableMetadata, pinned: i64) -> (&'static str, String) {
+    let main = md.current_snapshot().map(|s| s.snapshot_id);
+    if main == Some(pinned) {
+        return (
+            "on_main",
+            "Nothing to do: the pinned snapshot is the input's main.".into(),
+        );
+    }
+    if md.snapshot_by_id(pinned).is_none() {
+        return (
+            "expired",
+            "The pinned snapshot is no longer in the input table. Run update-branch to rebuild \
+             on main, or check in again pinned to a snapshot that exists."
+                .into(),
+        );
+    }
+    if main.is_some_and(|m| ancestry(md, m).contains(&pinned)) {
+        return (
+            "merged",
+            "The pinned snapshot is on main and main has moved on since. Run update-branch to \
+             rebuild on the latest main."
+                .into(),
+        );
+    }
+    let mut on: Vec<&str> = md
+        .refs
+        .iter()
+        .filter(|(name, r)| {
+            name.as_str() != "main"
+                && if r.ref_type == "tag" {
+                    r.snapshot_id == pinned
+                } else {
+                    ancestry(md, r.snapshot_id).contains(&pinned)
+                }
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    on.sort_unstable();
+    if !on.is_empty() {
+        return (
+            "waiting",
+            format!(
+                "The pinned snapshot is on {} and not on main yet. Wait for that change to \
+                 merge, then run update-branch.",
+                on.join(", ")
+            ),
+        );
+    }
+    (
+        "orphaned",
+        "The pinned snapshot is on no branch and not on main: the upstream change was rebuilt \
+         (for example merged while out of date) or closed. If it merged, run update-branch to \
+         rebuild on main; if it is still open, check in again pinned to its new head."
+            .into(),
+    )
+}
+
+fn pin_record(db: &StateDb, pr: &PullRequestRecord) -> Result<Option<PinRecord>> {
+    let Some(raw) = db.get_kv(&format!("{PINS_PREFIX}{}", pr.id))? else {
+        return Ok(None);
+    };
+    let Ok(rec) = serde_json::from_value::<PinRecord>(raw) else {
+        return Ok(None);
+    };
+    // A rebuild since (head snapshots changed) built the PR on main: the pins no longer apply.
+    Ok((rec.head_snapshots == pr.head_snapshots_json).then_some(rec))
+}
+
+/// The state of each input `pr` is pinned to; empty when it has no pins in force.
+pub async fn pin_states(
+    db: &StateDb,
+    rest: &IcebergRestClient,
+    pr: &PullRequestRecord,
+) -> Result<Vec<PinState>> {
+    let Some(rec) = pin_record(db, pr)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (alias, pinned) in &rec.pins {
+        let table = rec.inputs.get(alias).cloned().unwrap_or_default();
+        let (main, state, next_step) = match rest.load_table_fqn(&table).await {
+            Ok(l) => {
+                let (state, next) = classify_pin(&l.metadata, *pinned);
+                (
+                    l.metadata
+                        .current_snapshot()
+                        .map(|s| s.snapshot_id.to_string()),
+                    state.to_string(),
+                    next,
+                )
+            }
+            Err(e) => (
+                None,
+                "unknown".into(),
+                format!("Could not load {table}: {e}"),
+            ),
+        };
+        out.push(PinState {
+            alias: alias.clone(),
+            table,
+            pinned_snapshot_id: pinned.to_string(),
+            main_snapshot_id: main,
+            state,
+            next_step,
+        });
+    }
+    Ok(out)
+}
+
+/// The notices `pr_id` says it answers.
+pub fn fixed_notices(db: &StateDb, pr_id: &str) -> Result<Vec<String>> {
+    Ok(db
+        .get_kv(&format!("{FIXES_PREFIX}{pr_id}"))?
+        .and_then(|raw| serde_json::from_value(raw).ok())
+        .unwrap_or_default())
+}
+
 /// Refuses (`Conflict`) a PR built on input snapshots that are not on `main` now. A PR that was
 /// rebuilt since (its head snapshots changed) is built on current `main` and passes.
 pub async fn check_pinned_inputs(
@@ -90,38 +236,35 @@ pub async fn check_pinned_inputs(
     rest: &IcebergRestClient,
     pr: &PullRequestRecord,
 ) -> Result<()> {
-    let key = format!("{PINS_PREFIX}{}", pr.id);
-    let Some(raw) = db.get_kv(&key)? else {
+    let Some(rec) = pin_record(db, pr)? else {
         return Ok(());
     };
-    let Ok(rec) = serde_json::from_value::<PinRecord>(raw) else {
-        return Ok(());
-    };
-    if rec.head_snapshots != pr.head_snapshots_json {
-        return Ok(());
-    }
     let mut main_now = BTreeMap::new();
-    for alias in rec.pins.keys() {
+    let mut why = BTreeMap::new();
+    for (alias, pinned) in &rec.pins {
         let Some(fqn) = rec.inputs.get(alias) else {
             continue;
         };
-        let snap = rest
-            .load_table_fqn(fqn)
-            .await?
-            .metadata
-            .current_snapshot()
-            .map(|s| s.snapshot_id);
-        main_now.insert(alias.clone(), snap);
+        let md = rest.load_table_fqn(fqn).await?.metadata;
+        main_now.insert(alias.clone(), md.current_snapshot().map(|s| s.snapshot_id));
+        let (state, next) = classify_pin(&md, *pinned);
+        why.insert(format!("{alias}={pinned}"), format!("{state}: {next}"));
     }
     let off = pins_off_main(&rec, &main_now);
     if off.is_empty() {
         return Ok(());
     }
+    let detail: Vec<String> = off
+        .iter()
+        .map(|p| match why.get(p) {
+            Some(w) => format!("{p} ({w})"),
+            None => p.clone(),
+        })
+        .collect();
     Err(IceAgeError::Conflict(format!(
-        "PR #{} cannot merge: inputs pinned to snapshots that are not on main: {}; run \
-         update-branch after the upstream change merges",
+        "PR #{} cannot merge: inputs pinned to snapshots that are not on main: {}",
         pr.number,
-        off.join(", ")
+        detail.join("; ")
     )))
 }
 
@@ -202,6 +345,34 @@ mod tests {
             ("c".to_string(), Some(3)),
         ]);
         assert!(pins_off_main(&rec, &all_on_main).is_empty());
+    }
+
+    #[test]
+    fn a_pin_is_classified_by_where_it_sits_in_the_input_table() {
+        // 1 <- 2 <- 3 (main); 2 <- 4 (branch pr_9); 5 on no branch; tag t on 1.
+        let md: TableMetadata = serde_json::from_value(serde_json::json!({
+            "current-snapshot-id": 3,
+            "snapshots": [
+                {"snapshot-id": 1, "sequence-number": 1},
+                {"snapshot-id": 2, "parent-snapshot-id": 1, "sequence-number": 2},
+                {"snapshot-id": 3, "parent-snapshot-id": 2, "sequence-number": 3},
+                {"snapshot-id": 4, "parent-snapshot-id": 2, "sequence-number": 4},
+                {"snapshot-id": 5, "parent-snapshot-id": 1, "sequence-number": 5}
+            ],
+            "refs": {
+                "main": {"snapshot-id": 3, "type": "branch"},
+                "pr_9": {"snapshot-id": 4, "type": "branch"},
+                "t": {"snapshot-id": 1, "type": "tag"}
+            }
+        }))
+        .unwrap();
+        let state = |id| classify_pin(&md, id).0;
+        assert_eq!(state(3), "on_main");
+        assert_eq!(state(2), "merged");
+        assert_eq!(state(4), "waiting");
+        assert!(classify_pin(&md, 4).1.contains("pr_9"));
+        assert_eq!(state(5), "orphaned");
+        assert_eq!(state(99), "expired");
     }
 
     #[test]
@@ -408,7 +579,12 @@ mod tests {
             )),
             "{msg}"
         );
-        assert!(msg.contains("run update-branch after the upstream change merges"));
+        // It says where the pin is and what to do next.
+        assert!(
+            msg.contains("waiting: The pinned snapshot is on up_pr and not on main yet")
+                && msg.contains("then run update-branch"),
+            "{msg}"
+        );
 
         // The upstream change merges: raw.orders main moves on.
         let in2 = write_arrow_snapshot(

@@ -197,7 +197,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/migrations/{id}/retire", post(retire_migration))
         // Pull Requests & A/B
         .route("/api/prs", get(list_prs).post(create_pr))
-        .route("/api/prs/{id}", get(get_pr))
+        .route("/api/prs/{id}", get(get_pr).patch(edit_pr_handler))
         .route("/api/prs/{id}/approve", post(approve_pr_handler))
         .route("/api/prs/{id}/merge", post(merge_pr_handler))
         .route("/api/prs/{id}/close", post(close_pr_handler))
@@ -2724,6 +2724,12 @@ struct PullRequestDto {
     created_at: String,
     updated_at: String,
     merged_at: Option<String>,
+    /// Inputs this PR was built on pinned snapshots of, and where each stands now (detail only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_pins: Option<Vec<input_pins::PinState>>,
+    /// Upstream-change notices this PR answers; merging it resolves them (detail only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixes_notices: Option<Vec<String>>,
 }
 
 fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) -> PullRequestDto {
@@ -2923,6 +2929,8 @@ fn map_pr_to_dto(pr: PullRequestRecord, wf_runs: Option<Vec<WorkflowRunDto>>) ->
         created_at: pr.created_at,
         updated_at: pr.updated_at,
         merged_at: pr.merged_at,
+        input_pins: None,
+        fixes_notices: None,
     }
 }
 
@@ -3082,7 +3090,96 @@ async fn get_pr(
             map_workflow_run(r, &wf_names, steps)
         })
         .collect();
-    Ok(Json(map_pr_to_dto(pr, Some(runs))))
+    let pins = match state.catalog_record(&pr.catalog_id) {
+        Ok(cat) => {
+            let rest = state.rest_client(&cat);
+            match input_pins::pin_states(&state.db, &rest, &pr).await {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!("pin states for PR #{}: {e}", pr.number);
+                    None
+                }
+            }
+        }
+        Err(_) => None,
+    };
+    let fixes = input_pins::fixed_notices(&state.db, &pr.id).ok();
+    let mut dto = map_pr_to_dto(pr, Some(runs));
+    dto.input_pins = pins.filter(|p| !p.is_empty());
+    dto.fixes_notices = fixes.filter(|f| !f.is_empty());
+    Ok(Json(dto))
+}
+
+#[derive(Debug, Deserialize)]
+struct EditPrInput {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+const MAX_PR_TITLE_CHARS: usize = 300;
+const MAX_PR_DESCRIPTION_CHARS: usize = 50_000;
+
+/// Change an open PR's title or description. The code under review is unchanged, so approvals
+/// stand; the audit log records the edit. An Engineer may edit only PRs they opened.
+async fn edit_pr_handler(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    Json(req): Json<EditPrInput>,
+) -> ApiResult<Json<PullRequestDto>> {
+    user.require(Role::Engineer, "pr.edit")?;
+    if req.title.is_none() && req.description.is_none() {
+        return Err(ApiError::bad_request("Give a title, a description or both"));
+    }
+    let mut pr = state
+        .db
+        .get_pull_request(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
+    if user.role() < Role::Approver && pr.author != user.subject() {
+        return Err(ApiError::from(IceAgeError::Forbidden(format!(
+            "role '{}' may edit only pull requests it opened; PR {} was opened by another user",
+            user.role().as_str(),
+            pr.number
+        ))));
+    }
+    if !iceage_core::pr_rules::is_open_status(&pr.status) {
+        return Err(ApiError::from(IceAgeError::Conflict(format!(
+            "PR #{} is {}; only open PRs can be edited",
+            pr.number,
+            pr.status.to_ascii_lowercase()
+        ))));
+    }
+    let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
+    if let Some(t) = req.title {
+        let t = t.trim();
+        if t.is_empty() || t.chars().count() > MAX_PR_TITLE_CHARS {
+            return Err(ApiError::bad_request(format!(
+                "A title must be 1 to {MAX_PR_TITLE_CHARS} characters"
+            )));
+        }
+        pr.title = t.to_string();
+    }
+    if let Some(d) = req.description {
+        if d.chars().count() > MAX_PR_DESCRIPTION_CHARS {
+            return Err(ApiError::bad_request(format!(
+                "A description must be at most {MAX_PR_DESCRIPTION_CHARS} characters"
+            )));
+        }
+        pr.description = d;
+    }
+    pr.updated_at = Utc::now().to_rfc3339();
+    if !state
+        .db
+        .update_pull_request_if(&pr, &read_status, &read_updated_at)?
+    {
+        return Err(ApiError::from(IceAgeError::Conflict(format!(
+            "PR #{} changed while it was being edited; reload it and try again",
+            pr.number
+        ))));
+    }
+    Ok(Json(map_pr_to_dto(pr, None)))
 }
 
 async fn create_pr(

@@ -188,6 +188,18 @@ alerts in this setup anyway.
   that fixes it, and shows renamed columns as NULL-vs-value row changes.
 - `fixes_notices` is not returned by `GET /api/prs/{n}`; the SQL endpoint ignores `branch`.
 
+**Changed after the pilot (23 December 2026).** These change the system under test; the results above
+are as measured.
+- A declared type change is no longer dropped. An Iceberg promotion (int to long, float to double, a
+  wider decimal) evolves the schema; any other change is refused with a message naming the column and
+  both types. Checked live: a `DECIMAL(18,2)` declaration on a double column was refused.
+- `PATCH /api/prs/{id}` edits an open PR's title and description (an Engineer only their own PRs).
+- `GET /api/prs/{id}` returns `input_pins`, with each pin's state (`on_main`, `merged`, `waiting`,
+  `orphaned`, `expired`) and the next step, and `fixes_notices`. The merge refusal gives the same
+  state and next step.
+- Not changed: the PR-bot does not re-review after `update-branch` (that is the agent harness, not
+  IceAge), and the web console still does not show an approval's assessment.
+
 ## What would come next
 
 Per the pre-registration, full runs (3 seeds) are allowed for scenarios where A1 and A2 differ in M1 or

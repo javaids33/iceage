@@ -137,6 +137,7 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/prs/{id}/approve", Approver, "pr.approve", "pull_request", Handler),
     rule("POST", "/api/prs/{id}/merge", Approver, "pr.merge", "pull_request", Handler),
     rule("POST", "/api/prs/{id}/close", Engineer, "pr.close", "pull_request", HandlerSuccess),
+    rule("PATCH", "/api/prs/{id}", Engineer, "pr.edit", "pull_request", Guard),
     rule("POST", "/api/prs/{id}/recheck", Engineer, "pr.recheck", "pull_request", Handler),
     rule("POST", "/api/prs/{id}/update-branch", Engineer, "pr.update_branch", "pull_request", Handler),
     // Workflows: a definition is CI configuration (steps, schedules, plugin calls).
@@ -2152,6 +2153,43 @@ mod router_tests {
                 merged_at: None,
             })
             .unwrap();
+    }
+
+    /// An agent can fix its own PR's description without closing and reopening the PR; it
+    /// cannot edit another author's PR, and a viewer cannot edit at all.
+    #[tokio::test]
+    async fn authors_edit_their_own_open_pr_text_and_no_one_elses() {
+        let srv = enforced_server().await;
+        open_pr_record(&srv.state, "pr-e");
+        let alice = token_with(&srv.state, "alice", Role::Engineer, true, None);
+        let bob = token_for(&srv.state, "bob", Role::Engineer);
+        let viewer = token_for(&srv.state, "vera", Role::Viewer);
+        let body = serde_json::json!({"description": "Rebuilt on main; numbers updated."});
+        let (s, _) = srv
+            .send("PATCH", "/api/prs/pr-e", &viewer, body.clone())
+            .await;
+        assert_eq!(s, S::FORBIDDEN);
+        let (s, b) = srv.send("PATCH", "/api/prs/pr-e", &bob, body.clone()).await;
+        assert_eq!(s, S::FORBIDDEN, "{b}");
+        let (s, b) = srv.send("PATCH", "/api/prs/pr-e", &alice, body).await;
+        assert_eq!(s, S::OK, "{b}");
+        assert_eq!(b["description"], "Rebuilt on main; numbers updated.");
+        assert_eq!(b["title"], "t");
+        let (s, _) = srv
+            .send(
+                "PATCH",
+                "/api/prs/pr-e",
+                &alice,
+                serde_json::json!({"title": "  "}),
+            )
+            .await;
+        assert_eq!(s, S::BAD_REQUEST);
+        let edits = srv
+            .events("alice")
+            .into_iter()
+            .filter(|e| e.action == "pr.edit" && e.outcome == "SUCCESS")
+            .count();
+        assert_eq!(edits, 1);
     }
 
     fn assessment() -> serde_json::Value {
