@@ -170,6 +170,14 @@ def run(case):
         log(case, t, f"day{D}", "baseline")
         spark.sql(f"CALL b.system.rollback_to_snapshot('theirs.{case}', {snaps[9]})").collect()
         log(case, t, "rollback_to_day9", "change", what="rollback to the day-9 snapshot")
+    elif case == "c15":
+        append(t, cents(g.day(D)))
+        log(case, t, f"day{D}", "change", what="amount and fee in cents (the watcher holds the pin at day 9)")
+        time.sleep(8)
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        spark.sql(f"CALL b.system.expire_snapshots(table => 'theirs.{case}', "
+                  f"older_than => TIMESTAMP '{now}', retain_last => 1)").collect()
+        log(case, t, "expire", "change", what="expire snapshots: the held pin (day 9) expires", pin_expiry=True)
     OUT.write(json.dumps({"case": case, "table": case, "step": "done", "kind": "done",
                           "logged_ms": int(time.time() * 1000)}) + "\n")
 

@@ -427,7 +427,7 @@ pub struct ChannelBackportRecord {
 }
 
 pub struct StateDb {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 fn next_pr_number_locked(conn: &Connection) -> Result<i64> {
@@ -451,7 +451,7 @@ fn next_pr_number_locked(conn: &Connection) -> Result<i64> {
     Ok(max_num.unwrap_or(0) + 1)
 }
 
-fn map_sql(e: rusqlite::Error) -> IceAgeError {
+pub(crate) fn map_sql(e: rusqlite::Error) -> IceAgeError {
     IceAgeError::Sqlite(e.to_string())
 }
 
@@ -984,6 +984,7 @@ impl StateDb {
         // backporting every old channel. Channels set to true after this runs are kept. The marker
         // is a kv_state key rather than a schema_migrations version so it cannot collide with a
         // version number another branch adds.
+        crate::watch_store::migrate(&conn)?;
         // One IMMEDIATE transaction for the check, the UPDATE and the marker: two processes
         // opening the same 0.1.x database at once serialize here (the second waits on the busy
         // timeout, then sees the marker), so neither fails start-up on the marker's key nor

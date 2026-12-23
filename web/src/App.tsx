@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Code2,
+  Eye,
   FolderGit2,
   Gauge,
   GitBranch,
@@ -63,6 +64,7 @@ import { IntegrationsTab } from './pages/IntegrationsTab';
 import { LineageMigrationsTab } from './pages/LineageMigrationsTab';
 import { PluginsTab } from './pages/PluginsTab';
 import { PullRequestsTab } from './pages/PullRequestsTab';
+import { UpstreamWatchTab } from './pages/UpstreamWatchTab';
 import { SettingsTab, type SettingsSubTab } from './pages/SettingsTab';
 import { errorMessage, humanizeError, plural } from './utils/format';
 import { buildHumanQueue } from './utils/humanQueue';
@@ -77,6 +79,7 @@ const TAB_IDS: NavTabId[] = [
   'actions',
   'channels',
   'integrations',
+  'watch',
   'health',
   'lineage',
   'plugins',
@@ -547,6 +550,7 @@ export const App: React.FC = () => {
       go('actions', 'Workflows / Actions', <PlayCircle size={14} />, 'ci runs'),
       go('channels', 'Release Channels (LTS)', <Radio size={14} />, 'lts sunset consumers backport'),
       go('integrations', 'Integrations', <Webhook size={14} />, 'ingest connectors'),
+      go('watch', 'Upstream Watch', <Eye size={14} />, 'watched upstream tables pin hold partner metadata agent card'),
       go('health', 'Asset Health', <HeartPulse size={14} />, 'score freshness quality'),
       go('lineage', 'Lineage & Migrations', <GitFork size={14} />, 'blast radius'),
       go('plugins', 'Plugins', <Puzzle size={14} />),
@@ -868,6 +872,8 @@ export const App: React.FC = () => {
             notify={notify}
           />
         )}
+
+        {activeTab === 'watch' && <UpstreamWatchTab notify={notify} />}
 
         {activeTab === 'health' && (
           <AssetHealthTab

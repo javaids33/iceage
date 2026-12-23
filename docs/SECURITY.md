@@ -127,6 +127,12 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/alerts/{id}/ack` | Engineer | yes (guard) | `alert.ack` |
 | POST | `/api/alerts/{id}/resolve` | Engineer | yes (guard) | `alert.resolve` |
 | POST | `/api/notices` | Viewer | yes (guard) | `notice.create` |
+| POST | `/api/watched-tables` | Engineer | yes (guard) | `watch.create` |
+| DELETE | `/api/watched-tables/{id}` | Engineer | yes (guard) | `watch.delete` |
+| POST | `/api/watched-tables/{id}/check` | Engineer | yes (guard) | `watch.check` |
+| POST | `/api/watched-tables/{id}/accept` | Approver | yes (guard) | `watch.accept` |
+| POST | `/api/watched-tables/{id}/status` | Engineer | yes (guard) | `watch.status` |
+| POST | `/api/catalogs/{id}/watch-only` | Admin | yes (guard) | `catalog.watch_only` |
 | POST | `/api/webhooks` | Admin | yes (guard) | `webhook.upsert` |
 | DELETE | `/api/webhooks/{id}` | Admin | yes (guard) | `webhook.delete` |
 | POST | `/api/webhooks/{id}/test` | Admin | yes (guard) | `webhook.test` |
@@ -299,7 +305,8 @@ covered (see above).
 - **`agent: true`** is refused with 403 (`TOKEN_LIMITED`, audited as `DENIED`) on `pr.merge`,
   `table.revert`, `alert.ack`, `alert.resolve`, `integration.run`, `guardrail.update`, token, role
   binding and key administration (`token.*`, `role_binding.*`, `key.*`), `scheduler.pause`,
-  `scheduler.resume`, `branch.fast_forward` and `branch.drop`, whatever its role. The list is
+  `scheduler.resume`, `branch.fast_forward`, `branch.drop` and `watch.accept` (moving a held
+  pin of a watched upstream table), whatever its role. The list is
   `AGENT_FORBIDDEN_ACTIONS` in `crates/iceage-server/src/guard.rs`. An agent can still open PRs and
   approve them.
 - **`scopes`** limits a token to the write routes whose action name is listed (the action column

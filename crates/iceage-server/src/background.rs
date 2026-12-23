@@ -155,6 +155,10 @@ pub async fn run_background_tick(state: &AppState) {
 
     let scope = scheduler_namespace_scope();
     for cat in &catalogs {
+        // Someone else's catalog, registered only to watch tables in it: no builds, no scores.
+        if state.db.is_catalog_watch_only(&cat.id).unwrap_or(false) {
+            continue;
+        }
         let rest = state.rest_client(cat);
         let sail = state.sail_client(cat).ok().flatten();
 
@@ -223,6 +227,8 @@ pub async fn run_background_tick(state: &AppState) {
         }
     }
 
+    tick_watched_tables(state, &catalogs, &router).await;
+
     if let Ok(integrations) = state.db.list_integrations() {
         let now = Utc::now();
         for integ in integrations {
@@ -262,6 +268,69 @@ pub async fn run_background_tick(state: &AppState) {
     }
 
     state.scheduler.record_tick();
+}
+
+/// Seconds between checks of one watched table (`ICEAGE_WATCH_INTERVAL_SECS`, default 30).
+fn watch_interval_secs() -> i64 {
+    std::env::var("ICEAGE_WATCH_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n: &i64| *n > 0)
+        .unwrap_or(30)
+}
+
+/// Check every watched table that is due. A held table is still checked, so new snapshots get
+/// verdicts, but its pin waits for a human.
+async fn tick_watched_tables(
+    state: &AppState,
+    catalogs: &[iceage_storage::db::CatalogRecord],
+    router: &iceage_storage::routes::StorageRouter,
+) {
+    let Ok(watches) = state.db.list_watched_tables() else {
+        return;
+    };
+    let now = Utc::now();
+    let interval = chrono::Duration::seconds(watch_interval_secs());
+    for w in watches {
+        if w.status == iceage_storage::watch_store::WATCH_PAUSED {
+            continue;
+        }
+        let due = w
+            .last_checked_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .is_none_or(|t| now - t.with_timezone(&Utc) >= interval);
+        if !due {
+            continue;
+        }
+        let Some(cat) = catalogs.iter().find(|c| c.id == w.catalog_id) else {
+            continue;
+        };
+        let rest = state.rest_client(cat);
+        let ctx = iceage_ops::watch::WatchContext {
+            db: state.db.clone(),
+            rest: &rest,
+            router,
+            alerts: &state.alerts,
+        };
+        match iceage_ops::watch::check_watch(&ctx, &w.id).await {
+            Ok(r) if !r.judged.is_empty() => {
+                let held = r.judged.iter().filter(|v| v.decision == "HOLD").count();
+                tracing::info!(
+                    watch = %w.id,
+                    table = %w.table_fqn,
+                    judged = r.judged.len(),
+                    held,
+                    status = %r.status,
+                    "watched table checked"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(watch = %w.id, table = %w.table_fqn, "watch check failed: {e}")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

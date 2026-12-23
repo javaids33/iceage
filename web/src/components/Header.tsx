@@ -20,6 +20,7 @@ import {
   Sun,
   Webhook,
   X,
+  Eye,
 } from 'lucide-react';
 import type { AlertItem, CatalogConfig, HealthzResponse } from '../api/types';
 
@@ -32,6 +33,7 @@ export type NavTabId =
   | 'prs'
   | 'actions'
   | 'integrations'
+  | 'watch'
   | 'health'
   | 'lineage'
   | 'plugins'
@@ -165,6 +167,7 @@ export const Header: React.FC<HeaderProps> = ({
       testId: 'tab-integrations',
       icon: <Webhook size={15} />,
     },
+    { id: 'watch', label: 'Upstream Watch', testId: 'tab-watch', icon: <Eye size={15} /> },
     {
       id: 'health',
       label: 'Asset Health',

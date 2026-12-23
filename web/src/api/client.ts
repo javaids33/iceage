@@ -1,5 +1,11 @@
 import type {
   AddConsumerInput,
+  WatchAcceptReport,
+  WatchCard,
+  WatchCheckReport,
+  WatchContract,
+  WatchDetail,
+  WatchedTable,
   AlertItem,
   ApiToken,
   AuditChainVerification,
@@ -603,6 +609,28 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ force }),
     }),
+
+  // Watched upstream tables
+  listWatches: async (): Promise<WatchedTable[]> =>
+    unwrapArray<WatchedTable>(await request('/api/watched-tables'), 'watched_tables'),
+  getWatch: (id: string) => request<WatchDetail>(`/api/watched-tables/${enc(id)}?limit=100`),
+  registerWatch: (input: { catalog_id: string; table_fqn: string; contract: WatchContract }) =>
+    request<WatchedTable>('/api/watched-tables', { method: 'POST', body: JSON.stringify(input) }),
+  checkWatch: (id: string) =>
+    request<WatchCheckReport>(`/api/watched-tables/${enc(id)}/check`, { method: 'POST', body: '{}' }),
+  acceptWatch: (id: string, snapshotId?: string) =>
+    request<WatchAcceptReport>(`/api/watched-tables/${enc(id)}/accept`, {
+      method: 'POST',
+      body: JSON.stringify(snapshotId ? { snapshot_id: snapshotId } : {}),
+    }),
+  setWatchStatus: (id: string, status: 'paused' | 'watching') =>
+    request<WatchedTable>(`/api/watched-tables/${enc(id)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+  deleteWatch: (id: string) =>
+    request<{ deleted: boolean }>(`/api/watched-tables/${enc(id)}`, { method: 'DELETE' }),
+  getWatchCard: (id: string) => request<WatchCard>(`/api/watched-tables/${enc(id)}/card`),
 
   // GitOps
   gitopsBundle: () => request<GitOpsBundle>('/api/gitops/bundle'),

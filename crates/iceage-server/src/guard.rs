@@ -165,6 +165,13 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/alerts/{id}/resolve", Engineer, "alert.resolve", "alert", Guard),
     // An upstream team's heads-up: stored as an alert, clipped, never acted on.
     rule("POST", "/api/notices", Viewer, "notice.create", "alert", Guard),
+    // Watched upstream tables: judged from metadata; only a human accepts a held snapshot.
+    rule("POST", "/api/watched-tables", Engineer, "watch.create", "watched_table", Guard),
+    rule("DELETE", "/api/watched-tables/{id}", Engineer, "watch.delete", "watched_table", Guard),
+    rule("POST", "/api/watched-tables/{id}/check", Engineer, "watch.check", "watched_table", Guard),
+    rule("POST", "/api/watched-tables/{id}/accept", Approver, "watch.accept", "watched_table", Guard),
+    rule("POST", "/api/watched-tables/{id}/status", Engineer, "watch.status", "watched_table", Guard),
+    rule("POST", "/api/catalogs/{id}/watch-only", Admin, "catalog.watch_only", "catalog", Guard),
     rule("POST", "/api/webhooks", Admin, "webhook.upsert", "webhook", Guard),
     rule("DELETE", "/api/webhooks/{id}", Admin, "webhook.delete", "webhook", Guard),
     rule("POST", "/api/webhooks/{id}/test", Admin, "webhook.test", "webhook", Guard),
@@ -195,6 +202,7 @@ pub const AGENT_FORBIDDEN_ACTIONS: &[&str] = &[
     "scheduler.resume",
     "branch.fast_forward",
     "branch.drop",
+    "watch.accept",
 ];
 
 /// Why a token's `agent` flag or `scopes` refuse this route, if they do. Role is checked apart.

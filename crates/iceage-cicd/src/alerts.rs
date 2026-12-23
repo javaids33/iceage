@@ -65,6 +65,8 @@ pub enum AlertCategory {
     Integration,
     Migration,
     UpstreamChange,
+    /// A watched upstream table changed in a way its consumer's contract does not accept.
+    UpstreamDrift,
 }
 
 impl AlertCategory {
@@ -79,6 +81,7 @@ impl AlertCategory {
             Self::Integration => "integration",
             Self::Migration => "migration",
             Self::UpstreamChange => "upstream_change",
+            Self::UpstreamDrift => "upstream_drift",
         }
     }
 
@@ -93,6 +96,7 @@ impl AlertCategory {
             "integration" => Ok(Self::Integration),
             "migration" => Ok(Self::Migration),
             "upstream_change" => Ok(Self::UpstreamChange),
+            "upstream_drift" => Ok(Self::UpstreamDrift),
             other => Err(IceAgeError::InvalidInput(format!(
                 "unknown alert category {other:?}"
             ))),

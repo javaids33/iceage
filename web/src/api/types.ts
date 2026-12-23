@@ -1025,3 +1025,94 @@ export interface SeedMultibranchResponse {
   prs: Array<{ id: string; number: number; status: string; branch: string; [k: string]: unknown }>;
   gitops_repo: { id?: string; name?: string; [k: string]: unknown } | null;
 }
+
+// ---------------------------------------------------------------------------
+// Watched upstream tables (iceage-ops/src/watch.rs)
+// ---------------------------------------------------------------------------
+
+export interface WatchFinding {
+  rule: string;
+  what: string;
+  column?: string;
+}
+
+export interface WatchFindings {
+  facts: WatchFinding[];
+  signals: WatchFinding[];
+  blind: WatchFinding[];
+  info: WatchFinding[];
+  notes: string[];
+}
+
+export interface WatchContract {
+  used_columns?: string[];
+  key?: string | null;
+  ranges?: Record<string, { min?: number | null; max?: number | null }>;
+  allowed_values?: Record<string, string[]>;
+  warmup_appends?: number;
+}
+
+export interface WatchedTable {
+  id: string;
+  catalog_id: string;
+  table_fqn: string;
+  contract_json: WatchContract;
+  status: 'watching' | 'held' | 'paused' | string;
+  pinned_snapshot_id: string | null;
+  last_seen_snapshot_id: string | null;
+  table_uuid: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  last_checked_at: string | null;
+  last_error: string | null;
+}
+
+export interface WatchVerdict {
+  id: string;
+  watch_id: string;
+  snapshot_id: string;
+  parent_snapshot_id: string | null;
+  operation: string | null;
+  committed_at_ms: number;
+  decision: 'ADVANCE' | 'HOLD' | string;
+  findings_json: WatchFindings;
+  manifest_bytes: number;
+  judge_ms: number;
+  created_at: string;
+  accepted_by: string | null;
+  accepted_at: string | null;
+}
+
+export interface WatchDetail {
+  watched_table: WatchedTable;
+  verdicts: WatchVerdict[];
+}
+
+export interface WatchCheckReport {
+  watch_id: string;
+  table_fqn: string;
+  status: string;
+  pinned_snapshot_id: string | null;
+  current_snapshot_id: string | null;
+  judged: Array<{ snapshot_id: string | null; operation: string | null; decision: string; findings: WatchFindings }>;
+  remaining: number;
+}
+
+export interface WatchAcceptReport {
+  watch_id: string;
+  pinned_snapshot_id: string | null;
+  accepted_verdicts: number;
+  absorbed_snapshots: number;
+  status: string;
+}
+
+/** The table card: what an agent reads to explain a watched table. */
+export type WatchCard = Record<string, unknown> & {
+  table: string;
+  status: string;
+  pinned_snapshot_id: string | null;
+  open_holds: number;
+  rules: Record<string, string>;
+  cannot_see: string[];
+};

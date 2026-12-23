@@ -6,6 +6,7 @@ pub mod error;
 pub mod guard;
 pub mod routes;
 pub mod state;
+pub mod watch_api;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -457,6 +457,10 @@ pub struct Identity {
     pub display_name: String,
     pub title: String,
     pub description: String,
+    /// An agent's identity: refused the actions only a human may take (accepting a held
+    /// snapshot of a watched table).
+    #[serde(default)]
+    pub agent: bool,
 }
 
 /// Everything one visitor's playground knows. It lives in that visitor's browser tab only
@@ -496,6 +500,9 @@ pub struct State {
     /// Audit events from this index on happened after seeding; the timeline reads them back.
     #[serde(default)]
     pub history_audit_mark: usize,
+    /// The partner's table the visitor watches (`upstream.rs`), seeded on first use.
+    #[serde(default)]
+    pub upstream: Option<crate::upstream::UpstreamSim>,
 }
 
 pub const STATE_FORMAT: &str = "iceage-playground/1";
@@ -530,6 +537,7 @@ impl State {
             },
             history: Vec::new(),
             history_audit_mark: 0,
+            upstream: None,
         }
     }
 

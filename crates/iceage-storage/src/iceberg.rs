@@ -1981,6 +1981,9 @@ pub struct ManifestListEntry {
     /// Sequence number of the manifest; inherited by its ADDED entries.
     pub sequence_number: i64,
     pub partition_spec_id: i32,
+    /// Snapshot that added the manifest (`added_snapshot_id`); inherited by entries whose own
+    /// snapshot id is null.
+    pub added_snapshot_id: Option<i64>,
 }
 
 /// A live (ADDED or EXISTING) entry of a manifest.
@@ -2113,7 +2116,7 @@ fn resolve_snapshot<'a>(
     })
 }
 
-async fn read_manifest_list(
+pub async fn read_manifest_list(
     router: &StorageRouter,
     snap: &Snapshot,
 ) -> Result<Vec<ManifestListEntry>> {
@@ -3267,14 +3270,14 @@ fn generate_snapshot_id() -> i64 {
     }
 }
 
-fn avro_field<'a>(
+pub(crate) fn avro_field<'a>(
     fields: &'a [(String, apache_avro::types::Value)],
     name: &str,
 ) -> Option<&'a apache_avro::types::Value> {
     fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
 }
 
-fn avro_as_str(v: &apache_avro::types::Value) -> Option<&str> {
+pub(crate) fn avro_as_str(v: &apache_avro::types::Value) -> Option<&str> {
     match v {
         apache_avro::types::Value::String(s) => Some(s.as_str()),
         apache_avro::types::Value::Enum(_, s) => Some(s.as_str()),
@@ -3283,7 +3286,7 @@ fn avro_as_str(v: &apache_avro::types::Value) -> Option<&str> {
     }
 }
 
-fn avro_as_i32(v: &apache_avro::types::Value) -> Option<i32> {
+pub(crate) fn avro_as_i32(v: &apache_avro::types::Value) -> Option<i32> {
     match v {
         apache_avro::types::Value::Int(n) => Some(*n),
         apache_avro::types::Value::Union(_, inner) => avro_as_i32(inner),
@@ -3291,7 +3294,7 @@ fn avro_as_i32(v: &apache_avro::types::Value) -> Option<i32> {
     }
 }
 
-fn avro_as_i64(v: &apache_avro::types::Value) -> Option<i64> {
+pub(crate) fn avro_as_i64(v: &apache_avro::types::Value) -> Option<i64> {
     match v {
         apache_avro::types::Value::Long(n) => Some(*n),
         apache_avro::types::Value::Int(n) => Some(*n as i64),
@@ -3323,6 +3326,7 @@ pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>> {
                 partition_spec_id: avro_field(&fields, "partition_spec_id")
                     .and_then(avro_as_i32)
                     .unwrap_or(0),
+                added_snapshot_id: avro_field(&fields, "added_snapshot_id").and_then(avro_as_i64),
             });
         }
     }
