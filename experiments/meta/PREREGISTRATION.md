@@ -156,6 +156,17 @@ always a problem.
   and F7 apply.
 - **Expected results** for C4, C10, C11, C13 and C14 are unchanged. Cents is about 100×.
 
+## Amendment 2 (before any run)
+
+Found while writing the watcher, before any data existed.
+
+**Problem.** Date and time columns advance by design, and so does an increasing key. Each sets a new
+maximum on every append.
+
+**Changes:**
+- **F5 and S2** skip date and time columns and the declared key.
+- **F4 still applies** to the key.
+
 ## Limits stated now
 
 - One seed and synthetic data.
