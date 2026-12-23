@@ -109,7 +109,8 @@ merged right after.
 **Silent wrong data (S4, S5, S6).** In A1 the healer depends on an alert:
 - **S4 and S6:** no alert fired in 12 minutes, so the healer never started.
 - **S5:** only `payments_mirror` alerted (its `unique` gate failed). The healer found all five doubled
-  tables and fixed them, but the human merged the fixes about 12 minutes after the break.
+  tables and fixed them. The fixes merged one by one between 7.9 and 14.2 minutes after the break, each
+  after a rebuild because main kept moving, so doubled totals were published for most of the window.
 
 In A2 the FDE ran each consumer's own code against the proposed upstream snapshot (canary), found the
 wrong values before merge, sent notices, and opened a safer alternative upstream PR:
@@ -166,7 +167,7 @@ alerts in this setup anyway.
   00:17:34, so the healer started about 5 minutes late. The S7/A1 step-1 healer started about 2.5
   minutes late. This inflates A1's M2 in S7 and S8, two of the three scenarios where H1's M2 condition held.
 - **Slow human review.** Human decisions in A1 and A2 often came several minutes after the agents
-  finished, because one simulated human served up to 6 cells. S5/A1's fixes merged after its window.
+  finished, because one simulated human served up to 6 cells. Two of S5/A1's five fixes merged after its window.
 - **S6/A2:** the producer merged 70 s after the 10-minute deadline.
 - **S8/A2:** the FDE advised waiting or not merging at all. The checklist merged at READY, for
   comparability across arms.
