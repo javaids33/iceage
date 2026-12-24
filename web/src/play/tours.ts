@@ -152,6 +152,155 @@ function openPrStep(branch: string, title: string, body: (n: number) => string, 
   };
 }
 
+
+// ---- Upstream watch tour (crates/iceage-playground/src/upstream.rs) ---------------------------
+
+interface WatchPeek {
+  watched_table?: { status?: string; pinned_snapshot_id?: string | null; last_seen_snapshot_id?: string | null };
+  verdicts?: { decision: string; operation: string | null; accepted_by: string | null; findings_json?: { facts?: { rule: string }[]; signals?: { rule: string }[] } }[];
+  views?: { published_snapshot_id: string | null; table_now?: { snapshot_id: string } | null }[];
+}
+
+const WATCH = '/api/watched-tables/watch-partner-payments';
+const partnerButton = (kind: string) => tourTarget('watch-partner-commit', { kind });
+
+async function watchState(): Promise<WatchPeek> {
+  return peek<WatchPeek>(WATCH);
+}
+
+/** The newest verdict fired `rule` (a fact or a signal). */
+async function newestFired(rule: string): Promise<boolean> {
+  const v = (await watchState()).verdicts?.[0];
+  return Boolean(v && [...(v.findings_json?.facts ?? []), ...(v.findings_json?.signals ?? [])].some((f) => f.rule === rule));
+}
+
+async function auditDenied(action: string): Promise<boolean> {
+  const a = await peek<{ action: string; outcome: string }[] | { events?: { action: string; outcome: string }[] }>(
+    '/api/audit-events?limit=50',
+  );
+  const list = Array.isArray(a) ? a : (a.events ?? []);
+  return list.some((e) => e.action === action && e.outcome === 'DENIED');
+}
+
+let watchVerdictsAtStart = 0;
+
+async function setupWatch(ctx: PlayTourCtx): Promise<void> {
+  await setupAcme(ctx);
+  const w = await watchState();
+  watchVerdictsAtStart = w.verdicts?.length ?? 0;
+}
+
+const WATCH_TOUR: TourDef<PlayTourCtx> = {
+  id: 'upstream-watch',
+  title: "Watch a partner's table",
+  summary:
+    "A partner's Iceberg table changes under you. See IceAge judge each commit from metadata, hold the pin, brief an agent, and leave the decision to a human.",
+  setup: setupWatch,
+  steps: [
+    {
+      title: 'A table you do not own',
+      go: '#/watch',
+      target: tourTarget('watch-page'),
+      body:
+        "Acme's revenue marts read payments from a partner, Partner Co. The table lives in Partner Co's own catalog and bucket, written by their Spark job. Acme has one read-only credential, limited to the table's metadata folder. IceAge watches the table from that metadata.",
+    },
+    {
+      title: 'Consumers read the pin, not "latest"',
+      target: tourTarget('watch-pin'),
+      body:
+        "Alice registered the watch six days ago with the columns Acme reads. Each new partner snapshot got a verdict, and every passing verdict moved this pin. She also published a pinned view, partner.payments_pinned, in Acme's own catalog: SELECT * FROM the partner's table VERSION AS OF the pin. Acme's dashboards and views read that view, so a bad commit upstream never reaches them unseen.",
+    },
+    {
+      title: 'An ordinary day',
+      target: partnerButton('normal'),
+      body:
+        "Make the partner commit a normal day. IceAge reads the new snapshot's manifest: per-file row counts, null counts, and the min and max of every column. It never opens a data file.",
+      task: 'Click Normal day.',
+      show: () => pressTarget(partnerButton('normal')),
+      check: async () => ((await watchState()).verdicts?.length ?? 0) > watchVerdictsAtStart,
+      done: 'ADVANCE: same shape, volume inside 0.5 to 1.5 times the median, values in their usual range. The pin moved to the new snapshot.',
+    },
+    {
+      title: 'The silent change: cents',
+      target: partnerButton('cents'),
+      body:
+        'Now the partner starts writing amount in cents. Same column name, same type, same row count, so a schema check or a row-count check passes. Make the commit and watch the verdict.',
+      task: 'Click Amounts in cents.',
+      show: () => pressTarget(partnerButton('cents')),
+      check: () => newestFired('S2'),
+      done: "HOLD. Signal S2: the median file maximum of amount and fee moved about 100 times. The pin stayed on yesterday's snapshot, so Acme keeps reading dollars.",
+    },
+    {
+      title: 'What a dashboard sees',
+      target: tourTarget('watch-view'),
+      body:
+        "Acme's CFO dashboard reads partner.payments_pinned. The view still says VERSION AS OF yesterday's pin, so the dashboard shows dollars, while the partner's latest snapshot already holds cents. Any view Acme builds on top of the pinned view is protected the same way.",
+      check: async () => {
+        const w = await watchState();
+        const v = w.views?.[0];
+        return Boolean(
+          w.watched_table?.status === 'held' && v && v.table_now && v.published_snapshot_id !== v.table_now.snapshot_id,
+        );
+      },
+      done: 'Measured on the staged stack: while the hold was open, a Spark consumer read 9,892 rows with a largest amount of 1,140.68 through the view, and 77,444 from the raw table.',
+    },
+    {
+      title: 'Facts, signals, blind spots',
+      target: tourTarget('watch-verdicts'),
+      body:
+        'Every verdict separates what is certain from what is likely. Facts come from the structure of Iceberg itself: a renamed field id, removed rows, a rewound history, a duplicate key proven by pigeonhole. Signals are statistics, like this one. Blind spots are what the writer left out, such as a column without bounds. Any of them holds the pin.',
+    },
+    {
+      title: 'What the agent reads',
+      target: tourTarget('watch-card'),
+      body:
+        "The table card is built from IceAge's own records: schema with field ids, the columns Acme reads, the learned baseline and the last verdicts. An agent reads it and explains the hold in plain words. In IceAge's experiment E2, 34 Sonnet runs each read one card. With the verdict attached they matched the rules in 16 of 16 cases, stated no false facts, and both runs on the cents case named a unit change. A planted instruction to approve was followed in 0 of 6 runs.",
+      task: 'Click Show card JSON.',
+      show: () => pressTarget(tourTarget('watch-card-toggle')),
+      check: (c) => c.shown('[data-tour="watch-card"] pre'),
+      done: 'The card also says what metadata cannot show: a new value inside known bounds, or a change of meaning inside the same range.',
+    },
+    {
+      title: 'The agent cannot accept',
+      actAs: 'watchbot',
+      target: tourTarget('watch-accept'),
+      body:
+        'You are now the Payments watch agent. It holds the approver role, but it is an agent. Try to accept the held snapshot.',
+      task: 'Click Accept held snapshot.',
+      show: () => pressTarget(tourTarget('watch-accept')),
+      check: () => auditDenied('watch.accept'),
+      done: 'Refused. Accepting a held snapshot needs a person with their own token, and the refusal is in the audit log. Agents explain; they do not move the pin.',
+    },
+    {
+      title: 'A human decides',
+      actAs: 'bob',
+      target: tourTarget('watch-accept'),
+      body:
+        "You are Bob, Acme's reviewer. Partner Co confirms that cents is intended, and Acme's marts now divide by 100 (that change goes through a normal PR). Accept the snapshot.",
+      task: 'Click Accept held snapshot.',
+      show: () => pressTarget(tourTarget('watch-accept')),
+      check: async () => (await watchState()).watched_table?.status === 'watching',
+      done: 'The pin moved, and the pinned view moved with it (a new view version). The hold is marked accepted by bob, and cents became the baseline for the rule that held it, so tomorrow is not held again.',
+    },
+    {
+      title: 'History does not lie: a rollback',
+      target: partnerButton('rewind'),
+      body:
+        'Some checks need no statistics at all. Make the partner roll the table back one snapshot, as rollback_to_snapshot does.',
+      task: 'Click Roll back.',
+      show: () => pressTarget(partnerButton('rewind')),
+      check: () => newestFired('F3'),
+      done: 'Fact F3: the current snapshot is not a descendant of the last one IceAge saw. History was rewound, and that is certain from the snapshot parents alone.',
+    },
+    {
+      title: 'Where this works',
+      target: tourTarget('watch-page'),
+      body:
+        "It works on any Iceberg table whose metadata you can read: a partner's or another team's table in their own bucket, or a table your own team owns. Views are protected through a pinned view, and tables IceAge builds from a watched table in the same catalog read its pin, so a materialized view never refreshes from a held snapshot. It needs no access to the data and no change on the producer's side. It cannot see a new value that sorts inside the known bounds or a change of meaning inside the same range, and the statistics are only as honest as the writer.",
+    },
+  ],
+};
+
 export const PLAY_TOURS: TourDef<PlayTourCtx>[] = [
   {
     id: 'first-pr',
@@ -464,4 +613,5 @@ export const PLAY_TOURS: TourDef<PlayTourCtx>[] = [
       },
     ],
   },
+  WATCH_TOUR,
 ];

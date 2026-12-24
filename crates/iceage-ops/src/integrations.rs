@@ -671,6 +671,29 @@ async fn write_integration_batches(
     write_arrow_snapshot(rest, router, target_table, None, batches, snap_props).await
 }
 
+/// Why a dependent must not be rebuilt now that its lock is held, if it must not: a target was
+/// put on hold, could not be reloaded, or its `main` moved since `mains_seen` was read (a merge
+/// landed while this run waited; rebuilding the code read before would overwrite it).
+async fn changed_under_lock(
+    rest: &IcebergRestClient,
+    targets: &[String],
+    mains_seen: &BTreeMap<String, Option<i64>>,
+) -> Option<String> {
+    for t in targets {
+        match rest.load_table_fqn(t).await {
+            Ok(l) if l.metadata.is_held() => return Some(format!("{t} was put on hold")),
+            Ok(l) => {
+                let now = l.metadata.current_snapshot().map(|s| s.snapshot_id);
+                if mains_seen.get(t).copied().flatten() != now {
+                    return Some(format!("main on {t} moved while this run waited"));
+                }
+            }
+            Err(e) => return Some(format!("{t} could not be reloaded under the lock: {e}")),
+        }
+    }
+    None
+}
+
 async fn trigger_downstream_pipeline(
     ctx: &IntegrationExecContext<'_>,
     integ: &IntegrationRecord,
@@ -727,9 +750,52 @@ async fn trigger_downstream_pipeline(
             continue;
         }
         let branch = format!("integ_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        // The code above was read before the lock. Note where each target's main was, so a
+        // merge that lands while this run waits for the lock is not overwritten by old code.
+        let mut mains_seen = BTreeMap::new();
+        for t in &targets {
+            let main = if t == &dep.id {
+                loaded.metadata.current_snapshot().map(|s| s.snapshot_id)
+            } else {
+                match ctx.rest.load_table_fqn(t).await {
+                    Ok(l) => l.metadata.current_snapshot().map(|s| s.snapshot_id),
+                    Err(_) => None,
+                }
+            };
+            mains_seen.insert(t.clone(), main);
+        }
         let table_guard = lock_tables(ctx.rest.base_url(), &targets).await;
-        let res =
-            rebuild_dependent(ctx, &lineage, &dep.id, &code, &manifest, &targets, &branch).await;
+        if let Some(why) = changed_under_lock(ctx.rest, &targets, &mains_seen).await {
+            drop(table_guard);
+            out.skipped = true;
+            out.errors.push(format!(
+                "{primary}: not rebuilt: {why}; the next run builds its current code"
+            ));
+            continue;
+        }
+        // Same rule as the scheduler, under the lock: a table warned about an upstream change
+        // that is now on main keeps its last good data until its fix merges or the notice is
+        // resolved; otherwise it is built on exactly the inputs pinned here.
+        let pins = match iceage_cicd::scheduler::pin_inputs_unless_waiting(
+            &ctx.cicd(),
+            &manifest,
+            &targets,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(w) => {
+                drop(table_guard);
+                out.skipped = true;
+                out.errors
+                    .push(format!("{primary}: waiting for an upstream fix: {w}"));
+                continue;
+            }
+        };
+        let res = rebuild_dependent(
+            ctx, &lineage, &dep.id, &code, &manifest, &targets, &branch, pins,
+        )
+        .await;
         // Whatever happened, the temporary branch must not outlive the run.
         let bridge = CatalogBridge {
             catalog_id: ctx.catalog_id,
@@ -743,6 +809,10 @@ async fn trigger_downstream_pipeline(
         drop(table_guard);
         match res {
             Ok(Rebuild::Held) => {}
+            Ok(Rebuild::SchemaBlocked(msg)) => {
+                out.skipped = true;
+                out.errors.push(format!("{primary}: {msg}"));
+            }
             Ok(Rebuild::Uncountable(t, e)) => {
                 // One view that cannot be counted does not stop the other dependents.
                 let msg = redact_secrets(&e.to_string());
@@ -853,13 +923,34 @@ enum Rebuild {
     /// The base rows of this target cannot be counted exactly, so the row-delta guardrail would
     /// see a guess: nothing done.
     Uncountable(String, IceAgeError),
+    /// The build would publish a schema change nobody reviewed: not merged, target held.
+    SchemaBlocked(String),
     /// Built, checked and merged.
     Done,
+}
+
+impl IntegrationExecContext<'_> {
+    fn cicd(&self) -> iceage_cicd::pr::CicdContext<'_> {
+        iceage_cicd::pr::CicdContext {
+            db: self.db.clone(),
+            catalog_id: self.catalog_id,
+            rest: self.rest,
+            router: self.router,
+            sail: self.sail,
+            keyring: self.keyring,
+            plugins: self.plugins.clone(),
+            alerts: self.alerts,
+            hooks: self.hooks,
+            workflows: self.workflows,
+            polyglot: self.polyglot.clone(),
+        }
+    }
 }
 
 /// Build one dependent on `branch`, run its workflows, fast-forward `main`, then its post-merge
 /// rules. Returns [`Rebuild::Held`] or [`Rebuild::Uncountable`] when nothing was done. The caller
 /// drops `branch` whatever this returns.
+#[allow(clippy::too_many_arguments)]
 async fn rebuild_dependent(
     ctx: &IntegrationExecContext<'_>,
     lineage: &LineageGraph,
@@ -868,6 +959,7 @@ async fn rebuild_dependent(
     manifest: &Manifest,
     targets: &[String],
     branch: &str,
+    pins: BTreeMap<String, i64>,
 ) -> Result<Rebuild> {
     let mut base_snapshots = BTreeMap::new();
     let mut base_rows = BTreeMap::new();
@@ -926,7 +1018,7 @@ async fn rebuild_dependent(
             polyglot: ctx.polyglot.clone(),
             fuel: None,
             fail_on_gate: true,
-            pins_override: None,
+            pins_override: Some(pins),
         },
     )
     .await?;
@@ -970,6 +1062,27 @@ async fn rebuild_dependent(
     let mut head_snapshots = BTreeMap::new();
     for o in &build_res.outputs {
         head_snapshots.insert(o.target.clone(), o.snapshot_id);
+    }
+    // Like a scheduled rebuild, a rebuild after an integration sync must not publish a schema
+    // change nobody reviewed.
+    let mut gate_errors = Vec::new();
+    if let Some(msg) = iceage_cicd::scheduler::schema_gate(
+        &ctx.cicd(),
+        &bridge,
+        targets,
+        branch,
+        &base_snapshots,
+        &head_snapshots,
+        "integration",
+        &mut gate_errors,
+    )
+    .await
+    {
+        let mut m = msg;
+        if !gate_errors.is_empty() {
+            m = format!("{m} ({})", gate_errors.join("; "));
+        }
+        return Ok(Rebuild::SchemaBlocked(m));
     }
     for t in targets {
         let expected_base = base_snapshots.get(t).copied();
@@ -3052,6 +3165,59 @@ with open(os.path.join(os.environ['IN_DIR'], 'src.jsonl')) as f:
     /// the rows and snapshot it really wrote, `last_run_at` moves (so a scheduled sync does not
     /// re-run every tick), downstream is FAILED separately, the temporary `integ_*` branch is
     /// dropped, and the failing table backs off with one alert. A failing ingest backs off too.
+    /// A dependent whose main moved, or that was put on hold, while the run waited for its lock
+    /// is not rebuilt from the code read before the lock.
+    #[tokio::test]
+    async fn a_dependent_that_changed_while_waiting_for_its_lock_is_not_rebuilt() {
+        let (rest_url, _st) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = |v: i64| {
+            RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![Field::new(
+                    "id",
+                    DataType::Int64,
+                    false,
+                )])),
+                vec![Arc::new(Int64Array::from(vec![v]))],
+            )
+            .unwrap()
+        };
+        let t = "mart.dep".to_string();
+        let s1 = write_arrow_snapshot(
+            &rest,
+            &router,
+            &t,
+            Some("main"),
+            &[batch(1)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let seen = BTreeMap::from([(t.clone(), Some(s1))]);
+        let targets = [t.clone()];
+        assert_eq!(changed_under_lock(&rest, &targets, &seen).await, None);
+        // A merge lands while the run waits.
+        write_arrow_snapshot(
+            &rest,
+            &router,
+            &t,
+            Some("main"),
+            &[batch(2)],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let why = changed_under_lock(&rest, &targets, &seen).await.unwrap();
+        assert!(why.contains("moved"), "{why}");
+        // A table that cannot be loaded is not rebuilt either.
+        let gone = ["mart.missing".to_string()];
+        assert!(changed_under_lock(&rest, &gone, &BTreeMap::new())
+            .await
+            .is_some());
+    }
+
     #[tokio::test]
     async fn downstream_failure_keeps_ingest_record_drops_branch_and_backs_off() {
         if !iceage_exec::polyglot::available_runtimes().await.python {

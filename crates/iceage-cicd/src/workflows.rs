@@ -648,6 +648,7 @@ impl WorkflowEngine {
                 let report = evaluate_guardrails(
                     &self.db,
                     &GuardrailEvalInput {
+                        agent_approvers: Vec::new(),
                         catalog_id: ctx.catalog_id.to_string(),
                         targets: target_inputs,
                         bundle_signed: artifacts.bundle_signed,
@@ -661,6 +662,7 @@ impl WorkflowEngine {
                         approvals: ctx.approvals.clone(),
                         schema_change_approved: !ctx.approvals.is_empty(),
                         author: ctx.author.clone(),
+                        requested_by: None,
                     },
                 )?;
 

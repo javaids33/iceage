@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bell,
+  Bot,
   Cloud,
   FolderGit2,
   UserCog,
@@ -35,6 +36,7 @@ import { CodeDiffView } from '../components/CodeDiffView';
 import type { SettingsSubTabId } from '../components/Header';
 import { AccessAuditPanel } from './AccessAuditPanel';
 import { GitOpsPanel } from './GitOpsPanel';
+import { AgentsPanel } from './AgentsPanel';
 import { errorMessage, formatTimestamp, shortSha } from '../utils/format';
 
 export type SettingsSubTab = SettingsSubTabId;
@@ -303,6 +305,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     { id: 'alerts', label: 'Alerts & Webhooks', icon: <Bell size={14} /> },
     { id: 'access', label: 'Access & Audit', icon: <UserCog size={14} /> },
     { id: 'gitops', label: 'GitOps', icon: <FolderGit2 size={14} /> },
+    { id: 'agents', label: 'Agents (experimental)', icon: <Bot size={14} /> },
   ];
 
   return (
@@ -323,6 +326,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       </div>
 
       {subTab === 'access' && <AccessAuditPanel onIdentityChanged={onRefreshAll} notify={notify} />}
+
+      {subTab === 'agents' && <AgentsPanel notify={notify} />}
 
       {subTab === 'gitops' && <GitOpsPanel gitRepos={gitRepos} onRefreshAll={onRefreshAll} notify={notify} />}
 

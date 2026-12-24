@@ -566,7 +566,10 @@ fn acme_seed_is_consistent() {
         .iter()
         .map(|i| i["subject"].as_str().unwrap())
         .collect();
-    assert_eq!(subjects, ["alice", "ken", "mei", "bob", "dave", "carol"]);
+    assert_eq!(
+        subjects,
+        ["alice", "ken", "mei", "bob", "dave", "carol", "watchbot"]
+    );
 
     let statuses: Vec<(String, String)> = pg
         .state
@@ -993,4 +996,17 @@ fn a_bundle_signed_for_another_table_is_a_target_mismatch() {
     assert_eq!(pg.code_status(fqn, code), "SIGNED_VERIFIED");
     // The same validly signed bundle, copied onto a snapshot of a table it does not target.
     assert_eq!(pg.code_status("exec.kpi_daily", code), "TARGET_MISMATCH");
+}
+
+#[test]
+fn an_agent_with_the_approver_role_cannot_merge() {
+    let mut pg = Playground::new_at("acme", T0).unwrap();
+    let ltv = pr_no(&pg, "feat_ltv_v2");
+    let path = format!("/api/prs/{ltv}/merge");
+    let (s, body) = call(&mut pg, "watchbot", "POST", &path, Value::Null);
+    assert_eq!(s, 403, "{body}");
+    assert_eq!(body["code"], "TOKEN_LIMITED");
+    assert_eq!(pr_status(&mut pg, ltv), "READY");
+    let (s, body) = call(&mut pg, "bob", "POST", &path, Value::Null);
+    assert_eq!(s, 200, "{body}");
 }

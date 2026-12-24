@@ -440,7 +440,11 @@ export interface PullRequest {
   diff_summary?: PrDiffSummary | null;
   blast_radius?: BlastRadiusResponse | null;
   approvals: Array<{ approver: string; approved_at: string } | string>;
-  approvals_detail?: Array<{ approver: string; approved_at: string | null }>;
+  approvals_detail?: PrApproval[];
+  /** Inputs the PR was built on pinned snapshots of, and where each stands now (detail only). */
+  input_pins?: PrInputPin[];
+  /** Upstream-change notices this PR answers (detail only). */
+  fixes_notices?: string[];
   /** main moved since the PR branch was built. */
   out_of_date?: boolean;
   workflow_runs?: WorkflowRun[];
@@ -448,6 +452,30 @@ export interface PullRequest {
   created_at: string;
   updated_at?: string;
   merged_at?: string | null;
+}
+
+/** What an approver weighed before approving; required of agent approvers. */
+export interface ApprovalAssessment {
+  risk: string;
+  summary: string;
+  factors: Array<{ name: string; finding: string; evidence?: string }>;
+  relied_on?: string[];
+}
+
+export interface PrApproval {
+  approver: string;
+  approved_at: string | null;
+  agent?: boolean;
+  assessment?: ApprovalAssessment | null;
+}
+
+export interface PrInputPin {
+  alias: string;
+  table: string;
+  pinned_snapshot_id: string;
+  main_snapshot_id?: string | null;
+  state: 'on_main' | 'merged' | 'waiting' | 'orphaned' | 'expired' | 'unknown' | string;
+  next_step: string;
 }
 
 export interface CreatePrInput {
@@ -1024,4 +1052,239 @@ export interface SeedMultibranchResponse {
   channels: string[];
   prs: Array<{ id: string; number: number; status: string; branch: string; [k: string]: unknown }>;
   gitops_repo: { id?: string; name?: string; [k: string]: unknown } | null;
+}
+
+// ---------------------------------------------------------------------------
+// Watched upstream tables (iceage-ops/src/watch.rs)
+// ---------------------------------------------------------------------------
+
+export interface WatchFinding {
+  rule: string;
+  what: string;
+  column?: string;
+}
+
+export interface WatchFindings {
+  facts: WatchFinding[];
+  signals: WatchFinding[];
+  blind: WatchFinding[];
+  info: WatchFinding[];
+  notes: string[];
+}
+
+export interface WatchContract {
+  used_columns?: string[];
+  key?: string | null;
+  ranges?: Record<string, { min?: number | null; max?: number | null }>;
+  allowed_values?: Record<string, string[]>;
+  warmup_appends?: number;
+  /** Hold every replace, even one whose totals, nulls and bounds match. */
+  hold_replace?: boolean;
+}
+
+export interface WatchedTable {
+  id: string;
+  catalog_id: string;
+  table_fqn: string;
+  contract_json: WatchContract;
+  status: 'watching' | 'held' | 'paused' | string;
+  pinned_snapshot_id: string | null;
+  last_seen_snapshot_id: string | null;
+  table_uuid: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  last_checked_at: string | null;
+  last_error: string | null;
+}
+
+export interface WatchVerdict {
+  id: string;
+  watch_id: string;
+  snapshot_id: string;
+  parent_snapshot_id: string | null;
+  operation: string | null;
+  committed_at_ms: number;
+  decision: 'ADVANCE' | 'HOLD' | string;
+  findings_json: WatchFindings;
+  manifest_bytes: number;
+  judge_ms: number;
+  created_at: string;
+  accepted_by: string | null;
+  accepted_at: string | null;
+}
+
+/** What a query sees at a snapshot (playground only: computed from file statistics). */
+export interface WatchReads {
+  snapshot_id: string;
+  rows: number | null;
+  max_amount: number | null;
+}
+
+/** A view IceAge keeps at the watch's pin: SELECT * FROM source_ref VERSION AS OF pin. */
+export interface WatchView {
+  id: string;
+  watch_id: string;
+  catalog_id: string;
+  view_fqn: string;
+  source_ref: string;
+  published_snapshot_id: string | null;
+  published_at: string | null;
+  last_error: string | null;
+  created_by: string;
+  created_at: string;
+  /** Playground only. */
+  versions?: { version: number; pin: string; at: string }[];
+  reads?: WatchReads;
+  table_now?: WatchReads | null;
+}
+
+export interface WatchDetail {
+  watched_table: WatchedTable;
+  verdicts: WatchVerdict[];
+  views?: WatchView[];
+}
+
+export interface WatchCheckReport {
+  watch_id: string;
+  table_fqn: string;
+  status: string;
+  pinned_snapshot_id: string | null;
+  current_snapshot_id: string | null;
+  judged: Array<{ snapshot_id: string | null; operation: string | null; decision: string; findings: WatchFindings }>;
+  remaining: number;
+}
+
+export interface WatchAcceptReport {
+  watch_id: string;
+  pinned_snapshot_id: string | null;
+  accepted_verdicts: number;
+  absorbed_snapshots: number;
+  status: string;
+}
+
+/** The table card: what an agent reads to explain a watched table. */
+export type WatchCard = Record<string, unknown> & {
+  table: string;
+  status: string;
+  pinned_snapshot_id: string | null;
+  open_holds: number;
+  rules: Record<string, string>;
+  cannot_see: string[];
+};
+
+// ---- Experimental agents (locked until an admin sets a model provider and key) ----
+
+export type AgentProvider = 'anthropic' | 'openai' | 'openai_compatible' | 'ollama';
+
+export interface AgentSkill {
+  id: string;
+  version: string;
+  title: string;
+  job: string;
+  optimized_for: string;
+  evidence: string[];
+  sends: string;
+  never: string[];
+  licence?: string | null;
+  publisher?: string | null;
+  source: string;
+}
+
+export interface AgentConfigView {
+  enabled: boolean;
+  provider: AgentProvider;
+  base_url: string;
+  model: string;
+  key_source: string;
+  max_output_tokens: number;
+  daily_token_limit: number;
+  request_timeout_secs: number;
+  ollama_think: boolean;
+  skills: Record<string, string>;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export interface AgentsState {
+  experimental: boolean;
+  forbidden: boolean;
+  unlocked: boolean;
+  config: AgentConfigView | null;
+  providers: AgentProvider[];
+  jobs: string[];
+  skills: AgentSkill[];
+  tokens_today: number;
+}
+
+export interface AgentConfigInput {
+  enabled: boolean;
+  provider: AgentProvider;
+  base_url?: string;
+  model: string;
+  api_key?: string;
+  api_key_env?: string;
+  max_output_tokens?: number;
+  daily_token_limit?: number;
+  request_timeout_secs?: number;
+  ollama_think?: boolean;
+  skills?: Record<string, string>;
+}
+
+export interface AgentRun {
+  id: string;
+  job: string;
+  skill: string;
+  subject_kind: string;
+  subject_id: string;
+  provider: string;
+  model: string;
+  status: string;
+  input_tokens: number;
+  output_tokens: number;
+  duration_ms: number;
+  error?: string | null;
+  created_by: string;
+  created_at: string;
+}
+
+export interface HoldExplanation {
+  headline: string;
+  what_changed: string[];
+  why_it_matters: string;
+  blind_spots: string[];
+  ask_the_producer: string[];
+  next_steps: string[];
+}
+
+export interface ExplainResult {
+  cached: boolean;
+  verdict: { decision: string; decided_by: string; held_snapshots: string[]; pinned_snapshot_id?: string | null };
+  explanation: HoldExplanation;
+  run: AgentRun;
+}
+
+export type AgentImpact = 'none' | 'unclear' | 'changes_values' | 'breaks';
+
+export interface CoordinatedDependent {
+  fqn: string;
+  impact: AgentImpact;
+  model_impact?: AgentImpact | null;
+  floor: AgentImpact;
+  reason: string;
+  notice?: string;
+  fix_sql?: string | null;
+  confidence?: string;
+  fix_refused?: string | null;
+}
+
+export interface CoordinationReport {
+  pr_number?: number;
+  summary_for_upstream?: string;
+  dependents: CoordinatedDependent[];
+  notices: Array<{ fqn: string; notice_id: string; impact: AgentImpact }>;
+  fix_prs: Array<{ fqn: string; pr_id: string; pr_number: number; status: string }>;
+  fix_errors?: Array<{ fqn: string; error: string }>;
+  model_error?: string;
+  run?: AgentRun;
 }

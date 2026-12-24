@@ -73,6 +73,25 @@ Verdict key: **works** (ran it, did what it says), **partly** (runs, with the pr
 | 20 | Audit / retention jobs | none. `audit_events`, `alerts`, `asset_health_snapshots`, `webhook_deliveries`, `integration_runs`, `kv_state` all grow without limit | — | — | — | — | `iceage audit verify` checks the hash chain | — | **no** |
 | 21 | Pause / resume | `POST /api/scheduler/pause` / `resume`, Admin only (`routes.rs:4539-4577`) | in-memory flag (`state.rs:113`, `135-141`) | audit event | pause does not stop a tick already running; **not persisted**; the paused node stops renewing the lease, so another node would take over | — | status `paused` | pause endpoint tests (`crates/iceage-server/src/lib.rs:859`, `917`) | **partly**. On `fix/scheduler-safety` the flag is stored in `kv_state` and survives a restart (measured, 3.14) |
 
+### 2.1 Scoping an instance, re-runs after a fix, and schema changes (experiment branch)
+
+- `ICEAGE_SCHEDULER_NAMESPACES` (comma-separated, for example `mart,app`; unset or empty = all
+  namespaces). The scheduler and the health loop of this instance only look at these namespaces,
+  so two instances sharing one catalog do not rebuild each other's tables or raise health and
+  unsigned-write alerts for them. The scope is logged once at startup.
+- Merging a PR whose target has an open build-failure streak marks it; the next tick builds it at
+  once (no backoff) with reason `forced_after_fix_merge`. A success resolves the failure alert.
+- A scheduled build whose columns or types differ from `main` is not fast-forwarded unless the
+  target's guardrail `schema_change_policy` is `allow`. The run is recorded as
+  `SCHEMA_CHANGE_BLOCKED`, the table is put on hold, and one drift alert (warning) lists the
+  added, removed and retyped columns and says a reviewed PR is needed.
+- The gate sets two table properties: `table-code.hold=true` and `iceage.hold_reason=schema_change`.
+  When a PR merges into a table carrying that reason, `merge_pr` removes both properties and
+  resolves the gate's drift alert (the log says the reviewed PR #N published the schema); the next
+  scheduled build compares against the new `main`. Holds without that reason (post-merge check,
+  revert, manual) are never released by a merge. The manual release
+  (`POST /tables/{fqn}/hold {hold:false}`) removes the reason property too.
+
 ## 3. Live run (measured)
 
 ### 3.1 Setup

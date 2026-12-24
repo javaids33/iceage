@@ -75,6 +75,9 @@ pub struct HealthEvalContext<'a> {
     pub keyring: &'a Keyring,
     pub alerts: &'a AlertEngine,
     pub now: Option<DateTime<Utc>>,
+    /// Evaluate only these namespaces (`None` = all). Set from `ICEAGE_SCHEDULER_NAMESPACES` so an
+    /// instance raises no health or unsigned-write alerts for tables it does not manage.
+    pub namespaces: Option<&'a [String]>,
 }
 
 pub fn list_latest_health(
@@ -150,6 +153,9 @@ pub async fn evaluate_catalog_health(ctx: &HealthEvalContext<'_>) -> Result<Heal
     };
     for ns_parts in nss {
         let ns = ns_parts.join(".");
+        if ctx.namespaces.is_some_and(|only| !only.contains(&ns)) {
+            continue;
+        }
         let tables = match ctx.rest.list_tables(&ns).await {
             Ok(t) => t,
             Err(IceAgeError::NotFound(_)) => {
@@ -1593,6 +1599,7 @@ mod tests {
             keyring: &kr,
             alerts: &alerts,
             now: Some(now),
+            namespaces: None,
         })
         .await
         .unwrap();
@@ -1781,6 +1788,7 @@ mod tests {
             keyring: &kr,
             alerts: &alerts,
             now: Some(now),
+            namespaces: None,
         };
 
         // Tick 1: emits alert(s) and delivers webhook
@@ -1822,6 +1830,7 @@ mod tests {
             keyring: kr,
             alerts,
             now: Some(now),
+            namespaces: None,
         }
     }
 

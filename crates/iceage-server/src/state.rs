@@ -330,13 +330,19 @@ impl AppState {
             .rest_clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache
+        let client = cache
             .entry(key)
             .or_insert_with(|| {
                 IcebergRestClient::new(&cat.uri, &cat.auth_type, cat.auth_config_json.clone())
                     .with_warehouse(&cat.warehouse)
             })
-            .clone()
+            .clone();
+        drop(cache);
+        // Builds in this catalog read a watched table at its pin, not at `main`.
+        match self.db.watch_input_pins(&cat.id) {
+            Ok(pins) if !pins.is_empty() => client.with_input_pins(pins),
+            _ => client,
+        }
     }
 
     pub fn sail_client(&self, cat: &CatalogRecord) -> Result<Option<SailClient>> {

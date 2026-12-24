@@ -167,6 +167,13 @@ pub struct ActorContext {
     pub auth_method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_id: Option<String>,
+    /// The credential belongs to an AI agent: it may not take the actions listed in
+    /// `iceage-server::guard`, whatever its role.
+    #[serde(default)]
+    pub agent: bool,
+    /// When set, the credential may only call write routes whose action name is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
 }
 
 impl ActorContext {
@@ -176,6 +183,8 @@ impl ActorContext {
             role: Role::Admin,
             auth_method: "dev_default".to_string(),
             token_id: None,
+            agent: false,
+            scopes: None,
         }
     }
 

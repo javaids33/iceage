@@ -83,13 +83,19 @@ pub struct ExecContext<'a> {
     pub plugins: Option<Arc<dyn PluginExecutor>>,
 }
 
-/// Pin all external `manifest.inputs` to their current `main` snapshot IDs.
+/// Pin all external `manifest.inputs` to their current `main` snapshot IDs, or to the pin of a
+/// watched table when the catalog client carries one.
 pub async fn pin_external_inputs(
     rest: &IcebergRestClient,
     manifest: &Manifest,
 ) -> Result<BTreeMap<String, i64>> {
     let mut pins = BTreeMap::new();
     for (alias, fqn) in &manifest.inputs {
+        // A watched input is read at its pin: a snapshot the watch holds is never built from.
+        if let Some(pinned) = rest.input_pin(fqn) {
+            pins.insert(alias.clone(), pinned);
+            continue;
+        }
         let loaded = rest.load_table_fqn(fqn).await?;
         let snap = loaded
             .metadata
@@ -687,6 +693,20 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_watched_input_is_read_at_its_pin_without_asking_the_catalog() {
+        let manifest: iceage_core::bundle::Manifest = serde_json::from_value(serde_json::json!({
+            "name": "m", "version": "1", "kind": "sql", "target": "mart.t",
+            "inputs": {"src": "sales.payments"}
+        }))
+        .unwrap();
+        // Nothing listens here: a catalog call would fail the test.
+        let rest = IcebergRestClient::new("http://127.0.0.1:9", "none", serde_json::json!({}))
+            .with_input_pins(BTreeMap::from([("sales.payments".to_string(), 77)]));
+        let pins = pin_external_inputs(&rest, &manifest).await.unwrap();
+        assert_eq!(pins, BTreeMap::from([("src".to_string(), 77)]));
+    }
 
     #[test]
     fn resolve_bundle_names_chains_inputs_and_outputs() {
@@ -2122,5 +2142,106 @@ with open(os.path.join(os.environ["IN_DIR"], "src.jsonl")) as f:
             guard["mart.parted"].refs.contains_key("pr_7"),
             "pre-existing branch is kept"
         );
+    }
+
+    /// A build that changes a column's declared type is never written into the old type
+    /// silently: an Iceberg promotion (int to long) evolves the schema and keeps the field id,
+    /// a narrower type of the same kind is cast up, and any other change (double to decimal) is
+    /// refused with nothing written.
+    #[tokio::test]
+    async fn a_declared_type_change_is_promoted_or_refused_never_dropped() {
+        let (rest_url, _state) = spawn_mock_iceberg_rest().await;
+        let rest = IcebergRestClient::new(&rest_url, "none", serde_json::json!({}));
+        let router = StorageRouter::default()
+            .with_memory_store("s3://othersite/", Arc::new(InMemory::new()));
+        let batch = |n: DataType, amount: DataType| {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("n", n.clone(), true),
+                Field::new("amount", amount.clone(), true),
+            ]));
+            let n_col: arrow::array::ArrayRef = match n {
+                DataType::Int32 => Arc::new(arrow::array::Int32Array::from(vec![1, 2])),
+                _ => Arc::new(Int64Array::from(vec![1, 2])),
+            };
+            let a_col: arrow::array::ArrayRef = match amount {
+                DataType::Float32 => Arc::new(arrow::array::Float32Array::from(vec![1.5, 2.25])),
+                DataType::Decimal128(p, s) => Arc::new(
+                    arrow::array::Decimal128Array::from(vec![150, 225])
+                        .with_precision_and_scale(p, s)
+                        .unwrap(),
+                ),
+                _ => Arc::new(Float64Array::from(vec![1.5, 2.25])),
+            };
+            RecordBatch::try_new(schema, vec![n_col, a_col]).unwrap()
+        };
+        let write = |b: RecordBatch| {
+            let (rest, router) = (&rest, &router);
+            async move {
+                write_arrow_snapshot(rest, router, "mart.t", Some("main"), &[b], BTreeMap::new())
+                    .await
+            }
+        };
+        let types = || async {
+            let md = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+            md.current_schema()
+                .unwrap()
+                .fields
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        f.id,
+                        f.field_type.as_str().unwrap().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        write(batch(DataType::Int32, DataType::Float64))
+            .await
+            .unwrap();
+        let first = types().await;
+        assert_eq!(first[0].2, "int");
+        assert_eq!(first[1].2, "double");
+
+        // A narrower float into the double column: cast up, schema unchanged.
+        write(batch(DataType::Int32, DataType::Float32))
+            .await
+            .unwrap();
+        assert_eq!(types().await, first);
+
+        // double -> decimal is not an Iceberg promotion: refused, nothing written.
+        let snaps_before = rest
+            .load_table_fqn("mart.t")
+            .await
+            .unwrap()
+            .metadata
+            .snapshots
+            .len();
+        let err = write(batch(DataType::Int32, DataType::Decimal128(18, 2)))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, IceAgeError::InvalidInput(_))
+                && msg.contains("\"amount\"")
+                && msg.contains("double")
+                && msg.contains("decimal(18, 2)"),
+            "{msg}"
+        );
+        assert_eq!(types().await, first);
+        let md = rest.load_table_fqn("mart.t").await.unwrap().metadata;
+        assert_eq!(md.snapshots.len(), snaps_before);
+
+        // int -> long is a promotion: the schema evolves and the field id stays.
+        write(batch(DataType::Int64, DataType::Float64))
+            .await
+            .unwrap();
+        let promoted = types().await;
+        assert_eq!(
+            promoted[0],
+            ("n".to_string(), first[0].1, "long".to_string())
+        );
+        assert_eq!(promoted[1], first[1]);
     }
 }

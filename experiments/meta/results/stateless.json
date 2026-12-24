@@ -1,0 +1,128 @@
+[
+ {
+  "table": "c0",
+  "snapshots_in_metadata": 20,
+  "new_files": 1,
+  "existing_files": 19,
+  "range_changes": []
+ },
+ {
+  "table": "c1",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": []
+ },
+ {
+  "table": "c10",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": [
+   "fee: new max 3165.0 vs existing max 41.28"
+  ]
+ },
+ {
+  "table": "c11",
+  "snapshots_in_metadata": 2,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": [
+   "amount: new max 80831.0 vs existing max 2510.13",
+   "fee: new max 2374.0 vs existing max 73.09"
+  ]
+ },
+ {
+  "table": "c12",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 9,
+  "range_changes": []
+ },
+ {
+  "table": "c13",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": [
+   "amount: new max 70206.0 vs existing max 1479.71",
+   "fee: new max 2066.0 vs existing max 43.21"
+  ]
+ },
+ {
+  "table": "c14",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": [
+   "amount: new max 108818.0 vs existing max 2549.48",
+   "fee: new max 3186.0 vs existing max 74.23"
+  ]
+ },
+ {
+  "table": "c2",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": []
+ },
+ {
+  "table": "c3",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": []
+ },
+ {
+  "table": "c4",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": [
+   "amount: new max 77444.0 vs existing max 1140.68",
+   "fee: new max 2276.0 vs existing max 33.38"
+  ]
+ },
+ {
+  "table": "c5",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": []
+ },
+ {
+  "table": "c6",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": []
+ },
+ {
+  "table": "c6b",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": []
+ },
+ {
+  "table": "c7",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 10,
+  "range_changes": []
+ },
+ {
+  "table": "c8",
+  "snapshots_in_metadata": 11,
+  "new_files": 1,
+  "existing_files": 9,
+  "range_changes": []
+ },
+ {
+  "table": "c9",
+  "snapshots_in_metadata": 11,
+  "new_files": 10,
+  "existing_files": 0,
+  "range_changes": []
+ }
+]

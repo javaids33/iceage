@@ -154,6 +154,16 @@ Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding
   minimum role (configuration such as catalogs, storage routes, webhooks and plugins needs Admin;
   opening PRs and running workflows needs Engineer; approving and merging needs Approver), and each
   change or refusal is audited. [docs/SECURITY.md](docs/SECURITY.md) lists every route.
+- **Tables you do not own (0.2 preview).** Watch a partner's or vendor's Iceberg table: rules
+  read each new snapshot's summary and column statistics, without reading data files, and hold a
+  suspicious change so your readers, views and builds stay on the snapshot a person accepted.
+  Before an upstream PR merges, a canary builds each downstream table's own code on the PR's
+  snapshot. [docs/WATCHED_TABLES.md](docs/WATCHED_TABLES.md) has the measured runs.
+- **Agents, experimental (0.2 preview).** Off until an admin brings a key for the provider they
+  choose (Anthropic, OpenAI, Ollama or an OpenAI-compatible endpoint). They explain a hold and
+  coordinate downstream fixes before an upstream merge; they never approve, merge or change a
+  verdict. [docs/AGENTS.md](docs/AGENTS.md) says what is sent to the provider and what has not been
+  measured yet.
 - **Single instance in v0.1.** The scheduler takes a leader lease with a fencing token, so only one
   process fires cron jobs. `ICEAGE_DATABASE_URL` is parsed and probed (`--profile ha` starts
   Postgres), but all state, including the lease, is still stored in SQLite. Run exactly one IceAge

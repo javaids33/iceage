@@ -17,6 +17,7 @@ pub mod history;
 pub mod model;
 pub mod scenarios;
 pub mod sql;
+pub mod upstream;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 

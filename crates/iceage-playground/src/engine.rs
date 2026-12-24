@@ -1448,6 +1448,7 @@ impl Playground {
         let report = rules::evaluate(
             &self.state.guardrails,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: self.state.catalog.id.clone(),
                 targets: target_inputs(
                     &targets,
@@ -1467,6 +1468,7 @@ impl Playground {
                 schema_change_approved: !spec.approvals.is_empty(),
                 approvals: spec.approvals.clone(),
                 author: Some(spec.author.to_string()),
+                requested_by: None,
             },
         );
 
@@ -1599,6 +1601,8 @@ impl Playground {
             pr.approvals.push(Approval {
                 approver: approver_clean.to_string(),
                 approved_at: Some(now.to_rfc3339()),
+                agent: false,
+                assessment: None,
             });
         }
         pr.updated_at = now.to_rfc3339();
@@ -1622,6 +1626,7 @@ impl Playground {
         let mut report = rules::evaluate(
             &self.state.guardrails,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: pr.catalog_id.clone(),
                 targets: target_inputs(
                     &pr.targets,
@@ -1641,6 +1646,7 @@ impl Playground {
                 schema_change_approved: !names.is_empty(),
                 approvals: names,
                 author: Some(pr.author.clone()),
+                requested_by: None,
             },
         );
         for prev_v in &prev_violations {
@@ -1841,6 +1847,7 @@ impl Playground {
         let report = rules::evaluate(
             &self.state.guardrails,
             &GuardrailEvalInput {
+                agent_approvers: Vec::new(),
                 catalog_id: self.state.catalog.id.clone(),
                 targets: target_inputs(
                     &pr.targets,
@@ -1860,6 +1867,7 @@ impl Playground {
                 schema_change_approved: !approvals.is_empty(),
                 approvals,
                 author: Some(pr.author.clone()),
+                requested_by: None,
             },
         );
         if !report.passed {

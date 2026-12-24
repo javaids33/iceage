@@ -48,6 +48,7 @@ fn identity(subject: &str, role: &str, name: &str, title: &str, desc: &str) -> I
         display_name: name.into(),
         title: title.into(),
         description: desc.into(),
+        agent: false,
     }
 }
 
@@ -488,6 +489,16 @@ impl Playground {
                 "Finance analyst",
                 "Reads the CFO dashboard through the finance-v1 LTS line. Read-only.",
             ),
+            Identity {
+                agent: true,
+                ..identity(
+                    "watchbot",
+                    "approver",
+                    "Payments watch agent",
+                    "AI agent, explains upstream holds",
+                    "Reads the table card of the partner's payments table and explains holds. An agent token: it can never accept a held snapshot.",
+                )
+            },
         ];
         let day_ms = 86_400_000;
         let hour = 3_600_000;

@@ -64,6 +64,9 @@ pub enum AlertCategory {
     BranchAge,
     Integration,
     Migration,
+    UpstreamChange,
+    /// A watched upstream table changed in a way its consumer's contract does not accept.
+    UpstreamDrift,
 }
 
 impl AlertCategory {
@@ -77,6 +80,8 @@ impl AlertCategory {
             Self::BranchAge => "branch_age",
             Self::Integration => "integration",
             Self::Migration => "migration",
+            Self::UpstreamChange => "upstream_change",
+            Self::UpstreamDrift => "upstream_drift",
         }
     }
 
@@ -90,6 +95,8 @@ impl AlertCategory {
             "branch_age" => Ok(Self::BranchAge),
             "integration" => Ok(Self::Integration),
             "migration" => Ok(Self::Migration),
+            "upstream_change" => Ok(Self::UpstreamChange),
+            "upstream_drift" => Ok(Self::UpstreamDrift),
             other => Err(IceAgeError::InvalidInput(format!(
                 "unknown alert category {other:?}"
             ))),
@@ -218,7 +225,10 @@ impl AlertEngine {
         new_alert: NewAlert,
     ) -> Result<Option<(AlertRecord, Vec<WebhookDeliveryRecord>)>> {
         let category_str = new_alert.category.as_str();
-        let open_alerts = self.db.list_alerts(Some("OPEN"))?;
+        let open_alerts = self.db.list_open_alerts_about(
+            new_alert.catalog_id.as_deref(),
+            new_alert.asset_fqn.as_deref(),
+        )?;
         if let Some(key) = new_alert.dedup_key() {
             let existing = open_alerts.iter().find(|a| {
                 a.catalog_id == new_alert.catalog_id
@@ -309,7 +319,7 @@ impl AlertEngine {
     ) -> Result<usize> {
         let mut resolved = 0;
         for status in ["OPEN", "ACKED"] {
-            for a in self.db.list_alerts(Some(status))? {
+            for a in self.db.list_all_alerts_in(status)? {
                 if a.catalog_id.as_deref() == catalog_id
                     && a.asset_fqn.as_deref() == asset_fqn
                     && a.details_json.get(DEDUP_KEY_FIELD).and_then(|v| v.as_str())

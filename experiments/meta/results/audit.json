@@ -1,0 +1,13 @@
+{
+ "files": 182,
+ "columns_checked": 1275,
+ "mismatches": [],
+ "absent_bounds": [
+  {
+   "table": "c10",
+   "col": "amount"
+  }
+ ],
+ "truncated_ok": 0,
+ "bounds_in_pre_promotion_type": 20
+}

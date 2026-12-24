@@ -1,5 +1,18 @@
 import type {
   AddConsumerInput,
+  AgentConfigInput,
+  AgentConfigView,
+  AgentRun,
+  AgentsState,
+  CoordinationReport,
+  ExplainResult,
+  WatchAcceptReport,
+  WatchCard,
+  WatchCheckReport,
+  WatchContract,
+  WatchDetail,
+  WatchedTable,
+  WatchView,
   AlertItem,
   ApiToken,
   AuditChainVerification,
@@ -602,6 +615,55 @@ export const api = {
     request<ReleaseChannel>(`/api/channels/${enc(id)}/retire`, {
       method: 'POST',
       body: JSON.stringify({ force }),
+    }),
+
+  // Experimental agents
+  getAgents: () => request<AgentsState>('/api/agents'),
+  saveAgentConfig: (input: AgentConfigInput) =>
+    request<{ config: AgentConfigView }>('/api/agents/config', { method: 'PUT', body: JSON.stringify(input) }),
+  testAgents: () =>
+    request<{ ok: boolean; followed_format: boolean; model: string; input_tokens: number; output_tokens: number; duration_ms: number }>(
+      '/api/agents/test',
+      { method: 'POST', body: '{}' },
+    ),
+  listAgentRuns: (limit = 50) =>
+    request<{ runs: AgentRun[]; tokens_today: number }>(`/api/agents/runs?limit=${limit}`),
+  explainWatch: (id: string, refresh = false) =>
+    request<ExplainResult>(`/api/watched-tables/${enc(id)}/explain`, {
+      method: 'POST',
+      body: JSON.stringify({ refresh }),
+    }),
+  coordinatePr: (id: string) =>
+    request<CoordinationReport>(`/api/prs/${enc(id)}/coordinate`, { method: 'POST', body: '{}' }),
+  getPrCoordination: (id: string) =>
+    request<{ run: AgentRun | null; output: CoordinationReport | null }>(`/api/prs/${enc(id)}/coordinate`),
+
+  // Watched upstream tables
+  listWatches: async (): Promise<WatchedTable[]> =>
+    unwrapArray<WatchedTable>(await request('/api/watched-tables'), 'watched_tables'),
+  getWatch: (id: string) => request<WatchDetail>(`/api/watched-tables/${enc(id)}?limit=100`),
+  registerWatch: (input: { catalog_id: string; table_fqn: string; contract: WatchContract }) =>
+    request<WatchedTable>('/api/watched-tables', { method: 'POST', body: JSON.stringify(input) }),
+  checkWatch: (id: string) =>
+    request<WatchCheckReport>(`/api/watched-tables/${enc(id)}/check`, { method: 'POST', body: '{}' }),
+  acceptWatch: (id: string, snapshotId?: string) =>
+    request<WatchAcceptReport>(`/api/watched-tables/${enc(id)}/accept`, {
+      method: 'POST',
+      body: JSON.stringify(snapshotId ? { snapshot_id: snapshotId } : {}),
+    }),
+  setWatchStatus: (id: string, status: 'paused' | 'watching') =>
+    request<WatchedTable>(`/api/watched-tables/${enc(id)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+  deleteWatch: (id: string) =>
+    request<{ deleted: boolean }>(`/api/watched-tables/${enc(id)}`, { method: 'DELETE' }),
+  getWatchCard: (id: string) => request<WatchCard>(`/api/watched-tables/${enc(id)}/card`),
+  createWatchView: (id: string, body: { catalog_id: string; view_fqn: string; source_ref?: string }) =>
+    request<WatchView>(`/api/watched-tables/${enc(id)}/views`, { method: 'POST', body: JSON.stringify(body) }),
+  deleteWatchView: (id: string, viewId: string) =>
+    request<{ deleted: boolean; view_dropped: boolean }>(`/api/watched-tables/${enc(id)}/views/${enc(viewId)}`, {
+      method: 'DELETE',
     }),
 
   // GitOps

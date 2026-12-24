@@ -29,6 +29,10 @@ pub struct GuardrailRecord {
     pub require_approvals: i64,
     #[serde(default)]
     pub require_independent_approver: bool,
+    /// Approvals needed from non-agent (human) approvers; agent approvals still count toward
+    /// `require_approvals`.
+    #[serde(default)]
+    pub require_human_approvals: i64,
     pub updated_at: String,
 }
 
@@ -229,6 +233,8 @@ pub struct UpsertGuardrailRequest {
     pub require_approvals: i64,
     #[serde(default)]
     pub require_independent_approver: bool,
+    #[serde(default)]
+    pub require_human_approvals: i64,
 }
 
 fn default_true() -> bool {
@@ -282,6 +288,11 @@ pub fn guardrail_from_request(
             "require_approvals must be >= 0".into(),
         ));
     }
+    if req.require_human_approvals < 0 {
+        return Err(IceAgeError::InvalidInput(
+            "require_human_approvals must be >= 0".into(),
+        ));
+    }
     if let Some(pct) = req.max_row_delta_percent {
         if pct < 0.0 || !pct.is_finite() {
             return Err(IceAgeError::InvalidInput(
@@ -301,6 +312,7 @@ pub fn guardrail_from_request(
         max_branch_age_hours: req.max_branch_age_hours,
         require_approvals: req.require_approvals,
         require_independent_approver: req.require_independent_approver,
+        require_human_approvals: req.require_human_approvals,
         updated_at,
     })
 }
@@ -319,6 +331,7 @@ pub fn default_guardrail() -> GuardrailRecord {
         max_branch_age_hours: 24,
         require_approvals: 0,
         require_independent_approver: false,
+        require_human_approvals: 0,
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -382,6 +395,9 @@ pub fn resolve(all: &[GuardrailRecord], catalog_id: &str, targets: &[String]) ->
         merged.max_branch_age_hours = merged.max_branch_age_hours.min(g.max_branch_age_hours);
         merged.require_approvals = merged.require_approvals.max(g.require_approvals);
         merged.require_independent_approver |= g.require_independent_approver;
+        merged.require_human_approvals = merged
+            .require_human_approvals
+            .max(g.require_human_approvals);
         merged.max_row_delta_percent = match (merged.max_row_delta_percent, g.max_row_delta_percent)
         {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -434,8 +450,23 @@ pub struct GuardrailEvalInput {
     pub branch_created_at: DateTime<Utc>,
     pub now: DateTime<Utc>,
     pub approvals: Vec<String>,
+    /// The subset of `approvals` given with an agent token (they do not count toward
+    /// `require_human_approvals`).
+    pub agent_approvers: Vec<String>,
     pub schema_change_approved: bool,
     pub author: Option<String>,
+    /// For a PR an agent opened (author `agent:...`): the person or token that asked for it. Their
+    /// approval does not count as the human approval such a PR always needs.
+    pub requested_by: Option<String>,
+}
+
+/// Authors of PRs that a model wrote. Such a PR always needs one human approval from someone
+/// other than the person who asked for it, whatever the guardrail says.
+pub fn is_agent_author(author: &str) -> bool {
+    author
+        .trim()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("agent:"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -451,6 +482,8 @@ pub struct GuardrailViolation {
 /// (failed gates, bad signatures, breaking changes under `block_breaking`).
 pub fn is_review_pending(v: &GuardrailViolation) -> bool {
     v.rule == "require_approvals"
+        || v.rule == "require_human_approvals"
+        || v.rule == "agent_pr_human_approval"
         || v.rule == "check_weakening"
         || (v.rule == "schema_change_policy" && v.message.contains("requires explicit"))
 }
@@ -612,7 +645,8 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let mut self_approvals_filtered = 0usize;
-    let distinct_approvers: BTreeSet<&str> = input
+    // Names compare without letter case everywhere: "Alice" and "alice" are one approver.
+    let distinct_approvers: BTreeSet<String> = input
         .approvals
         .iter()
         .map(|s| s.trim())
@@ -628,12 +662,26 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
             }
             true
         })
+        .map(str::to_ascii_lowercase)
         .collect();
+    // People only: an agent's approval never stands in for a person's.
+    let human_approvers = distinct_approvers
+        .iter()
+        .filter(|a| {
+            !is_agent_author(a)
+                && !input
+                    .agent_approvers
+                    .iter()
+                    .any(|g| g.trim().eq_ignore_ascii_case(a))
+        })
+        .count();
+    // A schema change under `require_approval` needs a person's approval. Callers that pass no
+    // approver names (only the flag) keep the flag.
     let effective_schema_approved = if policy.require_independent_approver && author_norm.is_some()
     {
-        !distinct_approvers.is_empty()
+        human_approvers > 0
     } else {
-        input.schema_change_approved || !distinct_approvers.is_empty()
+        human_approvers > 0 || (input.schema_change_approved && input.approvals.is_empty())
     };
 
     // 1. require_signed_bundle (+ require_active_signer)
@@ -834,6 +882,57 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
         });
     }
 
+    // 8. require_human_approvals
+    if (human_approvers as i64) < policy.require_human_approvals {
+        violations.push(GuardrailViolation {
+            rule: "require_human_approvals".into(),
+            target: None,
+            message: format!(
+                "PR has {human_approvers} human approval(s), requires at least {} (agent approvals do not count)",
+                policy.require_human_approvals
+            ),
+        });
+    }
+
+    // 9. A PR a model wrote needs a person, whatever the policy: one approval that is neither an
+    //    agent's nor from whoever asked the agent for this PR.
+    if author_norm.is_some_and(is_agent_author) {
+        let requester = input
+            .requested_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let people = input
+            .approvals
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .filter(|a| {
+                !input
+                    .agent_approvers
+                    .iter()
+                    .any(|g| g.trim().eq_ignore_ascii_case(a))
+            })
+            .filter(|a| !is_agent_author(a))
+            .filter(|a| author_norm.is_none_or(|au| !a.eq_ignore_ascii_case(au)))
+            .filter(|a| requester.is_none_or(|r| !a.eq_ignore_ascii_case(r)))
+            .collect::<BTreeSet<_>>()
+            .len();
+        if people == 0 {
+            violations.push(GuardrailViolation {
+                rule: "agent_pr_human_approval".into(),
+                target: None,
+                message: format!(
+                    "an agent wrote this PR, so it needs an approval from a person{}; agent \
+                     approvals do not count",
+                    requester
+                        .map(|r| format!(" other than {r}, who asked for it"))
+                        .unwrap_or_default()
+                ),
+            });
+        }
+    }
+
     GuardrailReport {
         passed: violations.is_empty(),
         policy_scope: policy.scope.clone(),
@@ -915,5 +1014,178 @@ mod type_change_tests {
     fn parses_decimal_with_spaces() {
         assert_eq!(parse_decimal("decimal(10, 2)"), Some((10, 2)));
         assert_eq!(parse_decimal("decimal(10,2"), None);
+    }
+}
+
+#[cfg(test)]
+mod human_approval_tests {
+    use super::*;
+
+    fn policy(scope: &str, approvals: i64, human: i64, independent: bool) -> GuardrailRecord {
+        GuardrailRecord {
+            scope: scope.into(),
+            require_signed_bundle: false,
+            require_approvals: approvals,
+            require_human_approvals: human,
+            require_independent_approver: independent,
+            ..default_guardrail()
+        }
+    }
+
+    fn input(approvals: &[&str], agents: &[&str], author: &str) -> GuardrailEvalInput {
+        GuardrailEvalInput {
+            catalog_id: "c".into(),
+            targets: vec![TargetGuardrailInput {
+                target: "ns.t".into(),
+                schema_diff: SchemaDiff::none(),
+                base_rows: None,
+                head_rows: None,
+                weakened_checks: vec![],
+            }],
+            bundle_signed: true,
+            signer_status: None,
+            signature_error: None,
+            gates_passed: true,
+            gate_failures: vec![],
+            git_provenance: None,
+            branch_created_at: Utc::now(),
+            now: Utc::now(),
+            approvals: approvals.iter().map(|s| s.to_string()).collect(),
+            agent_approvers: agents.iter().map(|s| s.to_string()).collect(),
+            schema_change_approved: !approvals.is_empty(),
+            author: Some(author.into()),
+            requested_by: None,
+        }
+    }
+
+    fn rules(r: &GuardrailReport) -> Vec<&str> {
+        r.violations.iter().map(|v| v.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn agent_approvals_count_toward_approvals_but_not_human_approvals() {
+        let all = [policy("global", 2, 1, false)];
+        let r = evaluate(&all, &input(&["bot", "bot2"], &["bot", "bot2"], "alice"));
+        assert_eq!(rules(&r), ["require_human_approvals"]);
+        assert!(is_review_pending(&r.violations[0]));
+        let r = evaluate(&all, &input(&["bot", "bob"], &["bot"], "alice"));
+        assert!(r.passed, "{:?}", r.violations);
+    }
+
+    #[test]
+    fn an_agent_pr_needs_a_person_other_than_its_requester_whatever_the_policy() {
+        let all = vec![policy("global", 0, 0, false)];
+        let mut i = input(&[], &[], "agent:coordinate-downstream");
+        i.requested_by = Some("alice".into());
+        let r = evaluate(&all, &i);
+        assert_eq!(rules(&r), ["agent_pr_human_approval"]);
+        assert!(is_review_pending(&r.violations[0]));
+        // The requester, an agent token and the author itself do not count.
+        i.approvals = vec![
+            "alice".into(),
+            "bot".into(),
+            "agent:coordinate-downstream".into(),
+        ];
+        i.agent_approvers = vec!["bot".into()];
+        assert_eq!(rules(&evaluate(&all, &i)), ["agent_pr_human_approval"]);
+        // Another person does.
+        i.approvals.push("bob".into());
+        assert!(evaluate(&all, &i).passed);
+        // A person's own PR under the same policy needs nothing.
+        assert!(evaluate(&all, &input(&[], &[], "carol")).passed);
+    }
+
+    /// A schema change under `require_approval` needs a person: an agent's approval, however
+    /// many, does not clear it. Approver names compare without letter case.
+    #[test]
+    fn agent_names_are_recognised_in_any_letter_case() {
+        assert!(
+            is_agent_author("agent:x")
+                && is_agent_author(" Agent:Bot")
+                && is_agent_author("AGENT:y")
+        );
+        assert!(!is_agent_author("agent") && !is_agent_author("agentx:y") && !is_agent_author("é"));
+        let all = vec![policy("global", 0, 0, false)];
+        let mut i = input(&["Agent:Bot"], &[], "agent:coordinate-downstream");
+        i.requested_by = Some("alice".into());
+        assert_eq!(rules(&evaluate(&all, &i)), ["agent_pr_human_approval"]);
+    }
+
+    #[test]
+    fn a_schema_change_needs_a_persons_approval_and_names_ignore_case() {
+        let all = [policy("global", 2, 0, false)]; // default policy: require_approval
+        let changed = |approvals: &[&str], agents: &[&str]| {
+            let mut i = input(approvals, agents, "alice");
+            i.targets[0].schema_diff = SchemaDiff {
+                has_any_changes: true,
+                classification: "additive_nullable".into(),
+                ..SchemaDiff::none()
+            };
+            i
+        };
+        let r = evaluate(
+            &all,
+            &changed(&["bot", "agent:fixer"], &["bot", "agent:fixer"]),
+        );
+        assert!(
+            rules(&r).contains(&"schema_change_policy"),
+            "{:?}",
+            r.violations
+        );
+        let r = evaluate(&all, &changed(&["bot", "bob"], &["bot"]));
+        assert!(r.passed, "{:?}", r.violations);
+        // "Bob" and "bob" are one approver, not two.
+        let r = evaluate(&all, &changed(&["Bob", "bob"], &[]));
+        assert!(
+            rules(&r).contains(&"require_approvals"),
+            "{:?}",
+            r.violations
+        );
+    }
+
+    #[test]
+    fn human_approvals_respect_independent_approver() {
+        let all = [policy("global", 0, 1, true)];
+        let r = evaluate(&all, &input(&["alice", "bot"], &["bot"], "alice"));
+        assert_eq!(rules(&r), ["require_human_approvals"]);
+        let r = evaluate(&all, &input(&["alice", "bob"], &[], "alice"));
+        assert!(r.passed);
+    }
+
+    #[test]
+    fn default_zero_changes_nothing() {
+        let r = evaluate(
+            &[policy("global", 0, 0, false)],
+            &input(&["bot"], &["bot"], "alice"),
+        );
+        assert!(r.passed);
+    }
+
+    #[test]
+    fn scopes_merge_with_max() {
+        let all = [
+            policy("ns:a", 0, 2, false),
+            policy("table:a.t", 0, 1, false),
+        ];
+        let merged = resolve(&all, "c", &["a.t".to_string()]);
+        assert_eq!(merged.require_human_approvals, 1);
+        let all = [
+            policy("table:a.t", 0, 1, false),
+            policy("table:a.u", 0, 3, false),
+        ];
+        let merged = resolve(&all, "c", &["a.t".to_string(), "a.u".to_string()]);
+        assert_eq!(merged.require_human_approvals, 3);
+    }
+
+    #[test]
+    fn negative_value_is_refused_and_missing_field_defaults_to_zero() {
+        let req: UpsertGuardrailRequest =
+            serde_json::from_value(serde_json::json!({"scope": "global"})).unwrap();
+        assert_eq!(req.require_human_approvals, 0);
+        let req: UpsertGuardrailRequest = serde_json::from_value(
+            serde_json::json!({"scope": "global", "require_human_approvals": -1}),
+        )
+        .unwrap();
+        assert!(guardrail_from_request(req, "id".into(), "t".into()).is_err());
     }
 }
