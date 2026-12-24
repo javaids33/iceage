@@ -1,6 +1,6 @@
 # Watched tables: judging a table you do not own from its Iceberg metadata
 
-Experimental, on branch `explore/fde-staging`. This page keeps two things apart: what was
+Experimental, in the 0.2 preview. This page keeps two things apart: what was
 **measured** and what is an **idea**.
 
 ## What it is
@@ -16,9 +16,13 @@ never reads a data file. Every new snapshot gets a verdict:
 The pin is the snapshot your own tables should read. Only a person can accept a held snapshot.
 Agents can read the table card and explain a hold, but they cannot move the pin:
 
-- `watch.accept` is an Approver action.
-- It is on the agent-forbidden list, so an agent token gets `403 TOKEN_LIMITED` even when it holds
-  the approver role.
+- `watch.accept` is an Approver action, and it names the held snapshot it accepts. IceAge refuses
+  a snapshot it has not judged, or one with an unjudged snapshot between it and the pin. Holds on
+  later snapshots stay held.
+- Agent tokens are limited to an allow-list of writes that does not include `watch.accept`, so an
+  agent token gets `403 TOKEN_LIMITED` even when it holds the approver role.
+- Deleting a watch (which releases its holds) needs an Approver who is not an agent, and the
+  answer says how many open holds it released.
 
 Findings come in four kinds:
 
@@ -34,16 +38,17 @@ Findings come in four kinds:
 | Rule | Kind | Fires when |
 | --- | --- | --- |
 | F1 | fact / info | A column you read is renamed, dropped or narrowed (by field id). Added columns and widenings are info only |
-| F2 | fact | An overwrite or delete removed live rows |
+| F2 | fact | An overwrite or delete removed live rows, or the snapshot added row-level delete files |
 | F3 | fact | The current snapshot is not a descendant of the last one seen (rollback), or the table uuid changed (replaced) |
 | F4 | fact | A file holds more key values than its key range can fit, so a duplicate key is certain |
 | F5 | fact / info | A value leaves a range or value set you declared in the contract, or a string column's bounds move past everything seen. A new numeric extreme with no declared range is info only |
-| F6 | fact | A `replace` (compaction) changed the total row count |
-| F7 | blind | A column you read has no bounds in the new files |
+| F6 | fact / blind | A `replace` (compaction) is not a pure rewrite: the total rows change, the rows added differ from the rows removed, a used column's null count changes, or the new files' bounds fall outside the removed files' bounds. Missing statistics on either side is blind |
+| F7 | blind | A column you read has no bounds, or no null count, in the new files |
 | F8 | fact | The pinned snapshot was expired by the producer, so reads at the pin now fail |
 | S1 | signal | Rows added fall outside 0.5–1.5× the median append |
 | S2 | signal | The median file upper bound of a numeric column falls outside 0.2–5× the baseline (catches unit changes such as dollars to cents) |
 | S3 | signal | The null fraction of a column rises by more than 0.2 |
+| F9 | blind | The snapshot's operation is not `append`, `overwrite`, `delete` or `replace`, or its manifests change the table through entries that are not data files this snapshot added or removed |
 | (gap) | blind | Snapshots between the last one seen and now were expired before IceAge saw them |
 
 - Signals need a warm-up of 3 appends. Declared rules (ranges, allowed values) need none.
@@ -60,16 +65,17 @@ Findings come in four kinds:
 | `POST /api/watched-tables` `{catalog_id, table_fqn, contract}` | register (the current snapshot becomes the pin) | Engineer |
 | `GET /api/watched-tables/{id}?limit=` | watch and its newest verdicts | any authenticated user |
 | `POST /api/watched-tables/{id}/check` | check now | Engineer |
-| `POST /api/watched-tables/{id}/accept` `{snapshot_id?}` | accept held snapshots, move the pin | Approver, never an agent |
+| `POST /api/watched-tables/{id}/accept` `{snapshot_id}` | accept a held snapshot, move the pin to it | Approver, never an agent |
 | `POST /api/watched-tables/{id}/status` `{status: watching\|paused}` | pause or resume | Engineer |
-| `DELETE /api/watched-tables/{id}` | stop watching | Engineer |
+| `DELETE /api/watched-tables/{id}` | stop watching (releases its holds) | Approver, never an agent |
 | `GET /api/watched-tables/{id}/card` | the table card an agent reads | any authenticated user |
 | `POST /api/watched-tables/{id}/views` `{catalog_id, view_fqn, source_ref?}` | publish a pinned view (below) | Engineer |
 | `DELETE /api/watched-tables/{id}/views/{view_id}` | stop publishing it and drop the view | Engineer |
 | `POST /api/catalogs/{id}/watch-only` `{watch_only}` | mark a catalog watch-only: no scheduler, no health checks, no writes | Admin |
 
 The contract names the columns you read, an optional key, optional declared `ranges` and
-`allowed_values`, and `warmup_appends`.
+`allowed_values`, `warmup_appends`, and `hold_replace` (default false: hold every `replace`, even
+one that passes every check below; see "What it cannot see").
 
 ```json
 {"used_columns": ["payment_id", "amount", "currency"], "key": "payment_id",
@@ -223,9 +229,15 @@ consumer's table exists before the change and a scheduled rebuild runs while it 
 - A new value that sorts inside the known bounds, for example a new currency between two known
   ones. Declaring `allowed_values` does not help here, because the bounds stay the same.
 - A change of meaning inside the same range: rounding, time zone, a different definition.
+- A `replace` that rewrites values inside the old bounds. A compaction that keeps the totals, the
+  null counts and the bounds passes, with a note that values inside the bounds were not checked.
+  Set `hold_replace` in the contract to hold every `replace` for a person to accept instead.
 - Truncated string bounds. Iceberg may truncate long string bounds, which makes them coarse.
 - Statistics written wrongly. The bounds are only as honest as the producer's writer. E2 found them
   exact for Spark, which is one writer.
+- Row-level deletes in detail. A snapshot that adds delete files is held (F2) without IceAge
+  reading which rows they delete.
+- Manifests of unusual size. IceAge reads each new manifest in full; it puts no cap on its size.
 
 ## Playground
 

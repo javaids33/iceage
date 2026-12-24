@@ -225,6 +225,181 @@ fn last_unchanged_run(
     Some((at, pins))
 }
 
+/// The input snapshots a rebuild of `manifest` will read, or why it must not run now.
+///
+/// Call it with the targets' table lock held, and build with exactly these pins
+/// (`pins_override`). The pins are taken first and the wait checked after, so an upstream change
+/// that lands in between is either seen by the check or not read by the build. A target whose
+/// upstream change is on main while the fix for it is still an open PR keeps its last good data:
+/// rebuilding it would run the old code on the changed input. The same holds while a notice about
+/// that change is unresolved, fix or not. Forced runs wait too. If the wait cannot be checked,
+/// the run waits.
+pub async fn pin_inputs_unless_waiting(
+    ctx: &CicdContext<'_>,
+    manifest: &iceage_core::bundle::Manifest,
+    targets: &[String],
+) -> std::result::Result<BTreeMap<String, i64>, String> {
+    let pins = pin_external_inputs(ctx.rest, manifest)
+        .await
+        .map_err(|e| format!("{} (could not pin inputs: {e})", targets.join(",")))?;
+    for t in targets {
+        let why =
+            match crate::input_pins::fix_pr_waiting(&ctx.db, ctx.rest, ctx.catalog_id, t).await {
+                Ok(Some(n)) => Some(format!("fix PR #{n}")),
+                Ok(None) => crate::input_pins::open_notice_waiting(
+                    &ctx.db,
+                    ctx.rest,
+                    ctx.alerts,
+                    ctx.catalog_id,
+                    t,
+                )
+                .await
+                .unwrap_or_else(|e| Some(format!("could not check notices: {e}"))),
+                Err(e) => Some(format!("could not check for a fix PR: {e}")),
+            };
+        if let Some(why) = why {
+            return Err(format!("{t} ({why})"));
+        }
+    }
+    Ok(pins)
+}
+
+/// A rebuild of `targets` must not publish a schema change nobody reviewed. Unless a target's
+/// guardrail allows schema changes, drop `branch`, hold each changed target and raise one alert.
+/// Returns the message when the build was blocked.
+#[allow(clippy::too_many_arguments)]
+pub async fn schema_gate(
+    ctx: &CicdContext<'_>,
+    bridge: &CatalogBridge<'_>,
+    targets: &[String],
+    branch: &str,
+    base_snapshots: &BTreeMap<String, i64>,
+    head_snapshots: &BTreeMap<String, i64>,
+    reason: &str,
+    errors: &mut Vec<String>,
+) -> Option<String> {
+    let primary = targets.first()?.clone();
+    let mut schema_changes: Vec<TargetColumnChanges> = Vec::new();
+    // A schema that cannot be read is not a schema that did not change: such a run is not
+    // published (fail closed) and is tried again next tick, without a hold.
+    let mut unreadable: Vec<String> = Vec::new();
+    for t in targets {
+        let Some(&head) = head_snapshots.get(t) else {
+            continue;
+        };
+        let Some(&base) = base_snapshots.get(t) else {
+            // A table with no main snapshot yet: its first build, nothing to compare.
+            continue;
+        };
+        let l = match ctx.rest.load_table_fqn(t).await {
+            Ok(l) => l,
+            Err(e) => {
+                unreadable.push(format!(
+                    "{t}: could not load the table to compare schemas: {e}"
+                ));
+                continue;
+            }
+        };
+        let shape = |id: i64| {
+            l.metadata.snapshot_schema(id).map(|sc| {
+                sc.fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.field_type.to_string()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (Some(b), Some(h)) = (shape(base), shape(head)) else {
+            unreadable.push(format!(
+                "{t}: the schema of snapshot {base} or {head} is not in the table metadata"
+            ));
+            continue;
+        };
+        if b == h {
+            continue;
+        }
+        let allowed =
+            crate::guardrails::resolve_guardrail_for_target(&ctx.db, ctx.catalog_id, Some(t))
+                .map(|g| g.schema_change_policy == "allow")
+                .unwrap_or(false);
+        if !allowed {
+            let (a, r, c) = column_changes(&b, &h);
+            schema_changes.push((t.clone(), a, r, c));
+        }
+    }
+    if schema_changes.is_empty() && !unreadable.is_empty() {
+        for t in targets {
+            let _ = bridge.drop_branch(t, branch).await;
+        }
+        let msg = format!(
+            "Not published: the schema check could not run ({}). The next tick tries again.",
+            unreadable.join("; ")
+        );
+        return Some(msg);
+    }
+    if schema_changes.is_empty() {
+        return None;
+    }
+    let mut held = Vec::new();
+    for t in targets {
+        let _ = bridge.drop_branch(t, branch).await;
+    }
+    for (t, ..) in &schema_changes {
+        let mut props = BTreeMap::new();
+        props.insert(
+            iceage_storage::iceberg::HOLD_PROPERTY.to_string(),
+            "true".to_string(),
+        );
+        props.insert(
+            HOLD_REASON_PROPERTY.to_string(),
+            HOLD_REASON_SCHEMA_CHANGE.to_string(),
+        );
+        match ctx.rest.set_properties(t, props).await {
+            Ok(_) => held.push(t.clone()),
+            Err(e) => errors.push(format!("{t}: hold failed: {e}")),
+        }
+    }
+    let desc: Vec<String> = schema_changes
+        .iter()
+        .map(|(t, a, r, c)| {
+            format!(
+                "{t}: added [{}]; removed [{}]; retyped [{}]",
+                a.join(", "),
+                r.join(", "),
+                c.join(", ")
+            )
+        })
+        .collect();
+    let msg = format!(
+        "Unreviewed rebuild would change the schema, so it was not published and the table was put on hold. {} A reviewed PR is needed to publish this schema change.",
+        desc.join(" | ")
+    );
+    tracing::warn!(catalog = %ctx.catalog_id, targets = ?targets, "{msg}");
+    if let Err(e) = ctx.alerts.emit(
+        NewAlert {
+            severity: AlertSeverity::Warning,
+            category: AlertCategory::Drift,
+            catalog_id: Some(ctx.catalog_id.to_string()),
+            asset_fqn: Some(primary.clone()),
+            title: format!(
+                "Scheduled rebuild blocked: schema change on {}",
+                targets.join(", ")
+            ),
+            message: msg.clone(),
+            details_json: serde_json::json!({
+                "reason": reason,
+                "changes": schema_changes.iter().map(|(t, a, r, c)| serde_json::json!({
+                    "target": t, "added": a, "removed": r, "retyped": c
+                })).collect::<Vec<_>>(),
+                "held": held,
+            }),
+        }
+        .with_dedup_key(schema_gate_dedup_key(&primary)),
+    ) {
+        tracing::warn!("failed to raise schema-change alert: {e}");
+    }
+    Some(msg)
+}
+
 pub async fn tick_schedules(
     ctx: &CicdContext<'_>,
     namespace_filter: Option<&[String]>,
@@ -393,34 +568,6 @@ pub async fn tick_schedules(
                 // After failures, wait out the backoff (a forced run does not).
                 let primary = targets.first().cloned().unwrap_or_else(|| fqn.clone());
                 if !force && !after_fix {
-                    // A target whose upstream change is on main while the fix for it is still an
-                    // open PR keeps its last good data: rebuilding it now would run the old code on
-                    // the changed input. If that cannot be checked, try again next tick.
-                    // The same holds while a notice about that change is unresolved, fix or not.
-                    let mut waiting = None;
-                    for t in &targets {
-                        let why =
-                            match crate::input_pins::fix_pr_waiting(&ctx.db, ctx.rest, t).await {
-                                Ok(Some(n)) => Some(format!("fix PR #{n}")),
-                                Ok(None) => crate::input_pins::open_notice_waiting(
-                                    &ctx.db,
-                                    ctx.rest,
-                                    ctx.catalog_id,
-                                    t,
-                                )
-                                .await
-                                .unwrap_or_else(|e| Some(format!("could not check notices: {e}"))),
-                                Err(e) => Some(format!("could not check for a fix PR: {e}")),
-                            };
-                        if let Some(why) = why {
-                            waiting = Some(format!("{t} ({why})"));
-                            break;
-                        }
-                    }
-                    if let Some(w) = waiting {
-                        report.skipped_waiting_upstream.push(w);
-                        continue;
-                    }
                     // Build failures back off; so does a bundle whose result was discarded
                     // three times in a row because main kept moving.
                     if let Some(streak) = job_state::in_backoff(
@@ -485,9 +632,6 @@ pub async fn tick_schedules(
             report.skipped_busy.push(targets.join(","));
             continue;
         };
-        for t in &targets {
-            let _ = ctx.db.delete_kv(&fix_merge_key(ctx.catalog_id, t));
-        }
         let started_at = Utc::now().to_rfc3339();
         let record_run = |status: &str, error: Option<String>, snaps: &BTreeMap<String, i64>| {
             record_scheduled_run(
@@ -525,6 +669,20 @@ pub async fn tick_schedules(
                 }
             };
 
+        // Under the lock: the inputs this run reads, and whether it must wait for an upstream fix.
+        let pins = match pin_inputs_unless_waiting(ctx, &manifest, &targets).await {
+            Ok(p) => p,
+            Err(w) => {
+                report.skipped_waiting_upstream.push(w);
+                continue;
+            }
+        };
+        // The run goes ahead: only now is a forced rebuild after a fix merge used up. A run
+        // that was skipped above keeps the mark and is forced again next tick.
+        for t in &targets {
+            let _ = ctx.db.delete_kv(&fix_merge_key(ctx.catalog_id, t));
+        }
+
         let bridge = CatalogBridge {
             catalog_id: ctx.catalog_id,
             rest: ctx.rest,
@@ -551,7 +709,7 @@ pub async fn tick_schedules(
                 polyglot: ctx.polyglot.clone(),
                 fuel: None,
                 fail_on_gate: true,
-                pins_override: None,
+                pins_override: Some(pins.clone()),
             },
         )
         .await
@@ -663,98 +821,19 @@ pub async fn tick_schedules(
             continue;
         }
 
-        // A scheduled rebuild must not publish a schema change nobody reviewed: unless the
-        // target's guardrail allows schema changes, discard the build and hold the table.
-        let mut schema_changes: Vec<TargetColumnChanges> = Vec::new();
-        for t in &targets {
-            let (Some(&base), Some(&head)) = (base_snapshots.get(t), head_snapshots.get(t)) else {
-                continue;
-            };
-            let Ok(l) = ctx.rest.load_table_fqn(t).await else {
-                continue;
-            };
-            let shape = |id: i64| {
-                l.metadata.snapshot_schema(id).map(|sc| {
-                    sc.fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.field_type.to_string()))
-                        .collect::<Vec<_>>()
-                })
-            };
-            let (Some(b), Some(h)) = (shape(base), shape(head)) else {
-                continue;
-            };
-            if b == h {
-                continue;
-            }
-            let allowed =
-                crate::guardrails::resolve_guardrail_for_target(&ctx.db, ctx.catalog_id, Some(t))
-                    .map(|g| g.schema_change_policy == "allow")
-                    .unwrap_or(false);
-            if !allowed {
-                let (a, r, c) = column_changes(&b, &h);
-                schema_changes.push((t.clone(), a, r, c));
-            }
-        }
-        if !schema_changes.is_empty() {
-            let mut held = Vec::new();
-            for t in &targets {
-                let _ = bridge.drop_branch(t, &branch).await;
-            }
-            for (t, ..) in &schema_changes {
-                let mut props = BTreeMap::new();
-                props.insert(
-                    iceage_storage::iceberg::HOLD_PROPERTY.to_string(),
-                    "true".to_string(),
-                );
-                props.insert(
-                    HOLD_REASON_PROPERTY.to_string(),
-                    HOLD_REASON_SCHEMA_CHANGE.to_string(),
-                );
-                match ctx.rest.set_properties(t, props).await {
-                    Ok(_) => held.push(t.clone()),
-                    Err(e) => report.errors.push(format!("{t}: hold failed: {e}")),
-                }
-            }
-            let desc: Vec<String> = schema_changes
-                .iter()
-                .map(|(t, a, r, c)| {
-                    format!(
-                        "{t}: added [{}]; removed [{}]; retyped [{}]",
-                        a.join(", "),
-                        r.join(", "),
-                        c.join(", ")
-                    )
-                })
-                .collect();
-            let msg = format!(
-                "Scheduled rebuild would change the schema, so it was not published and the table was put on hold. {} A reviewed PR is needed to publish this schema change.",
-                desc.join(" | ")
-            );
-            tracing::warn!(catalog = %ctx.catalog_id, targets = ?targets, "{msg}");
-            if let Err(e) = ctx.alerts.emit(
-                NewAlert {
-                    severity: AlertSeverity::Warning,
-                    category: AlertCategory::Drift,
-                    catalog_id: Some(ctx.catalog_id.to_string()),
-                    asset_fqn: Some(primary.clone()),
-                    title: format!(
-                        "Scheduled rebuild blocked: schema change on {}",
-                        targets.join(", ")
-                    ),
-                    message: msg.clone(),
-                    details_json: serde_json::json!({
-                        "reason": reason,
-                        "changes": schema_changes.iter().map(|(t, a, r, c)| serde_json::json!({
-                            "target": t, "added": a, "removed": r, "retyped": c
-                        })).collect::<Vec<_>>(),
-                        "held": held,
-                    }),
-                }
-                .with_dedup_key(schema_gate_dedup_key(&primary)),
-            ) {
-                tracing::warn!("failed to raise schema-change alert: {e}");
-            }
+        // A scheduled rebuild must not publish a schema change nobody reviewed.
+        if let Some(msg) = schema_gate(
+            ctx,
+            &bridge,
+            &targets,
+            &branch,
+            &base_snapshots,
+            &head_snapshots,
+            &reason,
+            &mut report.errors,
+        )
+        .await
+        {
             report.errors.push(format!("{}: {msg}", targets.join(",")));
             record_run(RUN_SCHEMA_CHANGE_BLOCKED, Some(msg), &head_snapshots);
             continue;

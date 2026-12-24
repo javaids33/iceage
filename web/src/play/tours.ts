@@ -266,7 +266,7 @@ const WATCH_TOUR: TourDef<PlayTourCtx> = {
       target: tourTarget('watch-accept'),
       body:
         'You are now the Payments watch agent. It holds the approver role, but it is an agent. Try to accept the held snapshot.',
-      task: 'Click Accept current snapshot.',
+      task: 'Click Accept held snapshot.',
       show: () => pressTarget(tourTarget('watch-accept')),
       check: () => auditDenied('watch.accept'),
       done: 'Refused. Accepting a held snapshot needs a person with their own token, and the refusal is in the audit log. Agents explain; they do not move the pin.',
@@ -277,7 +277,7 @@ const WATCH_TOUR: TourDef<PlayTourCtx> = {
       target: tourTarget('watch-accept'),
       body:
         "You are Bob, Acme's reviewer. Partner Co confirms that cents is intended, and Acme's marts now divide by 100 (that change goes through a normal PR). Accept the snapshot.",
-      task: 'Click Accept current snapshot.',
+      task: 'Click Accept held snapshot.',
       show: () => pressTarget(tourTarget('watch-accept')),
       check: async () => (await watchState()).watched_table?.status === 'watching',
       done: 'The pin moved, and the pinned view moved with it (a new view version). The hold is marked accepted by bob, and cents became the baseline for the rule that held it, so tomorrow is not held again.',

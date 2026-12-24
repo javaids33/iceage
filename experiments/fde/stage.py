@@ -186,7 +186,7 @@ def setup_consumer(cell: Cell, srv: dict) -> dict:
         "consumer-de": token(admin, "consumer-de-agent", "engineer", agent=True),
         "healer": token(admin, "healer-agent", "engineer", agent=True),
         "prbot": token(admin, "prbot-agent", "approver", agent=True),
-        "partner": token(admin, "producer-fde-partner", "viewer", agent=True,
+        "partner": token(admin, "producer-fde-partner", "engineer", agent=True,
                          scopes=["table.canary", "notice.create"]),
         "observer": token(admin, "observer", "viewer", scopes=[]),
     }

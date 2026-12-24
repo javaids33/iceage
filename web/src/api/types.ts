@@ -1078,6 +1078,8 @@ export interface WatchContract {
   ranges?: Record<string, { min?: number | null; max?: number | null }>;
   allowed_values?: Record<string, string[]>;
   warmup_appends?: number;
+  /** Hold every replace, even one whose totals, nulls and bounds match. */
+  hold_replace?: boolean;
 }
 
 export interface WatchedTable {

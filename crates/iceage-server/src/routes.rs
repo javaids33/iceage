@@ -1407,6 +1407,23 @@ struct CheckinResponseDto {
 
 /// Refuses `fixes_notices` ids that are not open upstream-change notices (or that come with a
 /// check-in that opens no PR to merge).
+/// Branch names a caller may not choose: `main` (a build there would publish without review) and
+/// the prefixes IceAge gives its own branches (PRs, A/B trials, scheduled and integration runs,
+/// canaries), so a caller cannot take over or pre-seed another run's branch.
+pub(crate) fn check_caller_branch_name(b: &str) -> ApiResult<()> {
+    validate_identifier(b, false)?;
+    const RESERVED: [&str; 5] = ["pr_", "try_", "sched_", "integ_", "canary_"];
+    let lower = b.to_ascii_lowercase();
+    if lower == "main" || RESERVED.iter().any(|p| lower.starts_with(p)) {
+        return Err(ApiError::bad_request(format!(
+            "branch name {b:?} is reserved: choose a name that is not main and does not start with \
+             {}",
+            RESERVED.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn check_fixed_notices(state: &AppState, ids: &[String], opens_pr: bool) -> ApiResult<()> {
     if ids.is_empty() {
         return Ok(());
@@ -1423,11 +1440,12 @@ fn check_fixed_notices(state: &AppState, ids: &[String], opens_pr: bool) -> ApiR
             input_pins::MAX_FIXED_NOTICES
         )));
     }
-    let known = state.alerts.list_alerts(None)?;
+    // Look each id up directly: a list of recent alerts would miss an older notice.
     for id in ids {
-        let is_notice = known
-            .iter()
-            .any(|a| &a.id == id && a.category == AlertCategory::UpstreamChange.as_str());
+        let is_notice = state
+            .db
+            .get_alert_by_id(id)?
+            .is_some_and(|a| a.category == AlertCategory::UpstreamChange.as_str());
         if !is_notice {
             return Err(ApiError::bad_request(format!(
                 "fixes_notices: {id:?} is not an upstream-change notice"
@@ -1445,13 +1463,28 @@ async fn checkin_table(
 ) -> ApiResult<Json<CheckinResponseDto>> {
     user.require(Role::Engineer, "table.checkin")?;
     validate_identifier(&fqn, true)?;
+    let opening = req.open_pr.unwrap_or(true);
+    // A build that opens no PR is reviewed by nobody: agent tokens must open one.
+    if !opening && user.0.agent {
+        return Err(ApiError::forbidden(
+            "agent tokens must open a PR to check in (open_pr cannot be false)",
+        ));
+    }
+    if let Some(b) = req
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        check_caller_branch_name(b)?;
+    }
+    check_fixed_notices(&state, &req.fixes_notices, opening)?;
     let cat = state.catalog_record(&catalog_id)?;
     let rest = state.rest_client(&cat);
     let router = state.router()?;
     let sail = state.sail_client(&cat)?;
     let keyring = state.keyring()?;
     let (_key_rec, signing_key) = state.load_signing_key(req.signing_key_id.as_deref())?;
-    check_fixed_notices(&state, &req.fixes_notices, req.open_pr.unwrap_or(true))?;
 
     let (payload, signed_props, bundle_sha, git_repo_id, git_ref, git_commit_sha) =
         if let Some(ref fg) = req.from_git {
@@ -1515,8 +1548,34 @@ async fn checkin_table(
         let pins = input_pins::with_current_pins(&rest, &manifest, &req.input_pins).await?;
         Some((pins, manifest.inputs))
     };
+    // Notices the PR answers must be about its own tables; checked before it is opened.
+    if !req.fixes_notices.is_empty() {
+        let targets = Bundle::unpack(&payload)?.manifest()?.targets();
+        input_pins::validate_fixed_notices(&state.db, &cat.id, &targets, &req.fixes_notices)?;
+    }
+    // A PR built on pinned snapshots gets its pins recorded under its branch before it exists,
+    // so it can never be without them.
+    let branch_name = match (&pins, req.branch_name.clone()) {
+        (Some((p, inputs)), b) if opening => {
+            let b = b.unwrap_or_else(|| {
+                format!(
+                    "pr_pinned_{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..12]
+                )
+            });
+            let named: BTreeMap<String, i64> = p
+                .iter()
+                .filter(|(a, _)| req.input_pins.contains_key(*a))
+                .map(|(a, id)| (a.clone(), *id))
+                .collect();
+            input_pins::record_input_pins_for_branch(&state.db, &b, &named, inputs, None)?;
+            Some(b)
+        }
+        (_, b) => b,
+    };
 
-    if req.open_pr.unwrap_or(true) {
+    let pinned_branch = branch_name.clone();
+    if opening {
         let cicd_ctx = CicdContext {
             db: state.db.clone(),
             catalog_id: &cat.id,
@@ -1538,10 +1597,10 @@ async fn checkin_table(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| format!("Update {fqn} (v{})", req.version)),
                 description: req.pr_description.unwrap_or_default(),
-                author: user.subject().to_string(),
+                author: user.actor_name(),
                 payload,
                 signed_props,
-                branch_name: req.branch_name,
+                branch_name,
                 git_repo_id,
                 git_ref,
                 git_commit_sha,
@@ -1551,11 +1610,23 @@ async fn checkin_table(
                 pins_override: pins.as_ref().map(|(p, _)| p.clone()),
             },
         )
-        .await?;
+        .await;
+        let details = match details {
+            Ok(d) => d,
+            Err(e) => {
+                // No PR came of it: its branch's pins must not attach to a later PR.
+                if let (Some(_), Some(b)) = (&pins, &pinned_branch) {
+                    let _ = state
+                        .db
+                        .delete_kv(&format!("{}{b}", input_pins::BRANCH_PINS_PREFIX));
+                }
+                return Err(e.into());
+            }
+        };
         if let Some((_, inputs)) = &pins {
-            input_pins::record_input_pins(&state.db, &details.pr, &req.input_pins, inputs)?;
+            input_pins::record_input_pins(&state.db, &details.pr, &req.input_pins, inputs, None)?;
         }
-        input_pins::link_fixed_notices(&state.db, &details.pr.id, &req.fixes_notices)?;
+        input_pins::link_fixed_notices(&state.db, &details.pr, &req.fixes_notices)?;
         record_audit(
             &state,
             &user,
@@ -2079,7 +2150,7 @@ async fn canary_table_handler(
     Path((catalog_id, fqn)): Path<(String, String)>,
     body: Option<Json<CanaryInput>>,
 ) -> ApiResult<Json<CanaryResponseDto>> {
-    user.require(Role::Viewer, "table.canary")?;
+    user.require(Role::Engineer, "table.canary")?;
     validate_identifier(&fqn, true)?;
     let (requested, base_requested) = body.map(|b| (b.0.pins, b.0.base_pins)).unwrap_or_default();
     let cat = state.catalog_record(&catalog_id)?;
@@ -3091,7 +3162,7 @@ fn pr_author(user: &AuthenticatedUser, requested: Option<&str>) -> String {
     let real_credential = matches!(user.auth_method.as_str(), "pat" | "bootstrap_token");
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) if !real_credential => name.to_string(),
-        _ => user.subject().to_string(),
+        _ => user.actor_name(),
     }
 }
 
@@ -3160,7 +3231,9 @@ async fn edit_pr_handler(
         .db
         .get_pull_request(&id)?
         .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
-    if user.role() < Role::Approver && pr.author != user.subject() {
+    // An agent edits only its own PRs, whatever its role: a description is what reviewers and
+    // the coordinator read.
+    if (user.role() < Role::Approver || user.0.agent) && pr.author != user.actor_name() {
         return Err(ApiError::from(IceAgeError::Forbidden(format!(
             "role '{}' may edit only pull requests it opened; PR {} was opened by another user",
             user.role().as_str(),
@@ -3332,7 +3405,13 @@ async fn create_pr(
             author: author.clone(),
             payload,
             signed_props,
-            branch_name: req.branch_name,
+            branch_name: match req.branch_name {
+                Some(b) if !b.trim().is_empty() => {
+                    check_caller_branch_name(b.trim())?;
+                    Some(b.trim().to_string())
+                }
+                _ => None,
+            },
             git_repo_id: None,
             git_ref: None,
             git_commit_sha: None,
@@ -3474,20 +3553,8 @@ async fn merge_pr_handler(
         workflows: &state.workflows,
         polyglot: state.polyglot.clone(),
     };
-    // A PR built on input snapshots that are not on main yet must be rebuilt first.
-    input_pins::check_pinned_inputs(&state.db, &rest, &pr_rec)
-        .await
-        .map_err(ApiError::from)
-        .inspect_err(|e| {
-            crate::auth::audit_refusal(
-                &state,
-                &user,
-                "pr.merge",
-                "pull_request",
-                Some(id.clone()),
-                e,
-            )
-        })?;
+    // merge_pr refuses a PR built on input snapshots that are not on main, and resolves the
+    // notices the PR answered.
     let merged = merge_pr(&cicd_ctx, &id)
         .await
         .map_err(ApiError::from)
@@ -3501,15 +3568,14 @@ async fn merge_pr_handler(
                 e,
             )
         })?;
-    // The merge is done; a failure here must not undo it.
-    let resolved_notices = input_pins::resolve_fixed_notices(&state.db, &state.alerts, &merged.id)
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                "PR {} merged but its notices were not resolved: {e}",
-                merged.id
-            );
-            Vec::new()
-        });
+    let resolved_key = format!("{}{}", iceage_cicd::pr::RESOLVED_ON_MERGE_PREFIX, merged.id);
+    let resolved_notices = state
+        .db
+        .get_kv(&resolved_key)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let _ = state.db.delete_kv(&resolved_key);
     record_audit(
         &state,
         &user,
@@ -3549,7 +3615,7 @@ async fn close_pr_handler(
         .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
     // An Engineer may close or reject only PRs they opened; Approver and Admin may close any.
     let reject_requested = body.as_ref().and_then(|b| b.reject).unwrap_or(false);
-    if user.role() < Role::Approver && pr_rec.author != user.subject() {
+    if (user.role() < Role::Approver || user.0.agent) && pr_rec.author != user.actor_name() {
         let action = if reject_requested {
             "pr.reject"
         } else {
@@ -4136,7 +4202,7 @@ async fn open_pr_from_git(
             )));
         }
     }
-    let author = user.subject().to_string();
+    let author = user.actor_name();
     if let Some(ref t) = req.target {
         validate_identifier(t, true)?;
     }
@@ -4208,7 +4274,13 @@ async fn open_pr_from_git(
             author: author.clone(),
             payload: packaged.bundle.pack()?,
             signed_props: packaged.signed_props,
-            branch_name: req.branch_name,
+            branch_name: match req.branch_name {
+                Some(b) if !b.trim().is_empty() => {
+                    check_caller_branch_name(b.trim())?;
+                    Some(b.trim().to_string())
+                }
+                _ => None,
+            },
             git_repo_id: Some(repo.id),
             git_ref: Some(req.git_ref),
             git_commit_sha: Some(packaged.provenance.commit_sha),
@@ -5115,6 +5187,9 @@ async fn create_notice_handler(
         .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
         .map(|u| text(u, 2000));
     let details = serde_json::json!({
+        // A notice posted here warns; it never holds the table's refreshes. Only IceAge's own
+        // canary, run by the coordinator on a PR in this catalog, can make a notice hold.
+        "holds": false,
         "upstream": {
             "instance": text(&req.upstream.instance, 200),
             "table": text(&req.upstream.table, 300),

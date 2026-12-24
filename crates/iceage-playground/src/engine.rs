@@ -1468,6 +1468,7 @@ impl Playground {
                 schema_change_approved: !spec.approvals.is_empty(),
                 approvals: spec.approvals.clone(),
                 author: Some(spec.author.to_string()),
+                requested_by: None,
             },
         );
 
@@ -1645,6 +1646,7 @@ impl Playground {
                 schema_change_approved: !names.is_empty(),
                 approvals: names,
                 author: Some(pr.author.clone()),
+                requested_by: None,
             },
         );
         for prev_v in &prev_violations {
@@ -1865,6 +1867,7 @@ impl Playground {
                 schema_change_approved: !approvals.is_empty(),
                 approvals,
                 author: Some(pr.author.clone()),
+                requested_by: None,
             },
         );
         if !report.passed {

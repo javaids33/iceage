@@ -259,6 +259,7 @@ mod tests {
                 approvals: vec!["alice".into(), "alice".into()], // only 1 distinct < 2
                 schema_change_approved: false,
                 author: Some("alice".into()),
+                requested_by: None,
             },
         )
         .unwrap();
@@ -310,6 +311,7 @@ mod tests {
                 approvals: vec!["alice".into(), "bob".into()],
                 schema_change_approved: false,
                 author: Some("charlie".into()),
+                requested_by: None,
             },
         )
         .unwrap();
@@ -343,6 +345,7 @@ mod tests {
                 approvals: vec!["alice".into(), "bob".into()],
                 schema_change_approved: true,
                 author: Some("alice".into()),
+                requested_by: None,
             },
         )
         .unwrap();
@@ -478,6 +481,7 @@ mod weakened_check_tests {
                 approvals,
                 schema_change_approved: false,
                 author: Some("alice".into()),
+                requested_by: None,
             },
         )
         .unwrap()

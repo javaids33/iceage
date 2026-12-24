@@ -118,6 +118,9 @@ def main():
         s, out = bot.put("/api/agents/config", {"enabled": True, "provider": "openai_compatible",
                                                  "base_url": "http://127.0.0.1:11434/v1", "model": "x"})
         step("agent_token_configure_refused", status=s)
+        # Agent tokens may only do the writes on IceAge's allow-list; GitOps import is not on it.
+        s, out = bot.post("/api/gitops/import", {})
+        step("agent_token_gitops_refused", status=s, code=(out or {}).get("code") if isinstance(out, dict) else None)
         s, out = admin.post("/api/agents/test")
         step("connection_test", status=s, result=out)
 
@@ -129,6 +132,13 @@ def main():
         if s != 200:
             return
         fixes = rep.get("fix_prs", [])
+        s, alerts = admin.get("/api/alerts")
+        step("notices_raised", notices=[{
+            "asset": a.get("asset_fqn"), "status": a.get("status"),
+            "holds": (a.get("details") or {}).get("holds"),
+            "pr_id_recorded": bool(((a.get("details") or {}).get("upstream") or {}).get("pr_id")),
+            "marked_model_written": str(a.get("message", "")).startswith("[model-written, unverified]"),
+        } for a in alerts if a.get("category") == "upstream_change"])
         for f in fixes:
             try:
                 pr = stage.wait_pr(ceng, f["pr_number"], seconds=420)
@@ -147,7 +157,23 @@ def main():
         # The upstream change merges (two people approve). Then nobody touches the fixes for
         # HOLD_SECONDS, so the scheduler has several ticks in which it could publish the old code
         # on the new input; then each fix is rebuilt on main and merged.
-        if True:
+        if "--close-upstream" in sys.argv:
+            # The upstream team abandons the change: its notices must be released at once, with an
+            # alert, and the pinned fixes can never merge.
+            s, o = phum.post(f"/api/prs/{r['pr_number']}/close", {})
+            step("upstream_closed", status=s)
+            s, alerts = admin.get("/api/alerts")
+            step("notices_after_close", notices=[{
+                "asset": a.get("asset_fqn"), "status": a.get("status"), "title": a.get("title"),
+                "holds": (a.get("details") or {}).get("holds")}
+                for a in alerts if a.get("category") == "upstream_change"])
+            for f in fixes:
+                chum.post(f"/api/prs/{f['pr_number']}/approve")
+                s3, o3 = chum.post(f"/api/prs/{f['pr_number']}/merge")
+                step("fix_merge_after_close_refused", number=f["pr_number"], merge=s3, body=str(o3)[:300])
+            time.sleep(HOLD_SECONDS)
+            step("hold_window_over", seconds=HOLD_SECONDS)
+        else:
             phum.ok("POST", f"/api/prs/{r['pr_number']}/approve")
             chum.ok("POST", f"/api/prs/{r['pr_number']}/approve")
             s, o = phum.post(f"/api/prs/{r['pr_number']}/merge")

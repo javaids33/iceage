@@ -196,7 +196,7 @@ pub async fn set_watch_status_handler(
         (WATCH_PAUSED, WATCH_WATCHING) => {
             let open_hold = state
                 .db
-                .list_watch_verdicts(&id, 10_000)?
+                .list_open_watch_holds(&id)?
                 .iter()
                 .any(|v| v.decision == "HOLD" && v.accepted_by.is_none());
             if open_hold {
@@ -225,12 +225,38 @@ pub async fn delete_watch_handler(
     user: AuthenticatedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    user.require(Role::Engineer, "watch.delete")?;
+    // Without the watch, builds read the table's current snapshot, judged or not; registering it
+    // again vouches for whatever is current. Removing the protection is an approver's call, and a
+    // person's: the same as accepting a snapshot.
+    user.require(Role::Approver, "watch.delete")?;
+    if user.0.agent {
+        return Err(IceAgeError::Forbidden(
+            "agent tokens cannot delete a watch: it lets unjudged snapshots through".into(),
+        )
+        .into());
+    }
+    let w = state
+        .db
+        .get_watched_table(&id)?
+        .ok_or_else(|| IceAgeError::NotFound(format!("watched table {id}")))?;
+    let cat = state.catalog_record(&w.catalog_id)?;
+    let rest = state.rest_client(&cat);
+    let router = state.router()?;
+    let ctx = context(&state, &rest, &router, &state.alerts);
+    let _guard = iceage_ops::watch::lock_watch(&ctx, &id).await;
+    let open_holds = state
+        .db
+        .list_open_watch_holds(&id)?
+        .iter()
+        .filter(|v| v.decision == "HOLD" && v.accepted_by.is_none())
+        .count();
     let deleted = state.db.delete_watched_table(&id)?;
     if !deleted {
         return Err(IceAgeError::NotFound(format!("watched table {id}")).into());
     }
-    Ok(Json(json!({ "deleted": true })))
+    Ok(Json(
+        json!({ "deleted": true, "open_holds_released": open_holds }),
+    ))
 }
 
 /// The table card: what an agent reads to explain a watched table. No catalog call.

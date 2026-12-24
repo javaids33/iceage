@@ -123,6 +123,25 @@ impl StateDb {
         Ok(())
     }
 
+    /// Write a run's final status, duration, output and error. Its tokens were counted when it
+    /// was inserted and are not changed.
+    pub fn finish_agent_run(&self, run: &AgentRunRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agent_runs SET status = ?2, duration_ms = ?3, output_json = ?4, error = ?5 \
+             WHERE id = ?1",
+            params![
+                run.id,
+                run.status,
+                run.duration_ms,
+                run.output_json.to_string(),
+                run.error
+            ],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
     /// Most recent runs first.
     pub fn list_agent_runs(&self, limit: usize) -> Result<Vec<AgentRunRecord>> {
         let conn = self.conn.lock().unwrap();

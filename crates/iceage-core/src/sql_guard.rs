@@ -299,6 +299,212 @@ fn parse_statements_here(sql: &str) -> std::result::Result<Vec<Statement>, Strin
     Ok(statements)
 }
 
+/// Functions that reach past the query's own inputs: Java reflection, file readers, the
+/// engine's identity and secrets. Refused in SQL that only its inputs may feed.
+const OUTSIDE_FUNCTIONS: &[&str] = &[
+    "reflect",
+    "java_method",
+    "try_reflect",
+    "read_files",
+    "read_parquet",
+    "read_csv",
+    "read_json",
+    "read_text",
+    "read_orc",
+    "read_avro",
+    "input_file_name",
+    "input_file_block_start",
+    "input_file_block_length",
+    "current_user",
+    "session_user",
+    "user",
+    "secret",
+    "try_secret",
+];
+
+/// `Ok(())` when a SQL bundle template is a single read-only query that reads nothing but its
+/// own inputs.
+///
+/// This is the check for SQL that IceAge did not get from a person, such as a fix a model
+/// proposes. On top of every rule of [`validate_read_only_query`]:
+/// - every table it reads is one of its `{{alias}}` placeholders, or a CTE defined in the query
+///   (no other table, catalog, path or `information_schema`);
+/// - no table-valued function or other table factor that names something outside the query;
+/// - no qualified function (`catalog.db.fn`) and none of [`OUTSIDE_FUNCTIONS`].
+///
+/// A function registered in the engine under a plain name cannot be told from a built-in by the
+/// text alone; that depends on the engine's configuration.
+pub fn validate_input_only_query(template: &str, aliases: &[String]) -> Result<()> {
+    let sql = substitute_placeholders(template);
+    validate_read_only_query(&sql)?;
+    let allowed: BTreeSet<String> = aliases.iter().map(|a| placeholder_name(a)).collect();
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("iceage-sql-inputs".into())
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, || inputs_only_here(&sql, &allowed))
+            .map_err(|e| format!("the query could not be checked ({e})"))?;
+        worker
+            .join()
+            .unwrap_or_else(|_| Err("the query could not be checked".into()))
+    })
+    .map_err(|why| IceAgeError::InvalidInput(format!("SQL reads more than its inputs: {why}")))
+}
+
+fn inputs_only_here(sql: &str, allowed: &BTreeSet<String>) -> std::result::Result<(), String> {
+    let statements = parse_statements_here(sql)?;
+    let mut check = InputsOnly {
+        allowed,
+        scopes: Vec::new(),
+        cte_bodies: Vec::new(),
+        refused: None,
+    };
+    let _ = statements.visit(&mut check);
+    match check.refused {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
+/// An identifier as the engine resolves it: unquoted names are case-insensitive.
+fn ident_key(i: &sqlparser::ast::Ident) -> String {
+    if i.quote_style.is_some() {
+        i.value.clone()
+    } else {
+        i.value.to_ascii_lowercase()
+    }
+}
+
+/// Refuses every table that is not an input placeholder or a CTE in scope where it is read.
+///
+/// A CTE name is in scope in the body of the query that defines it, in the bodies of the CTEs
+/// defined after it in the same `WITH`, and in its own body only under `WITH RECURSIVE`. Read
+/// anywhere else, the same name is a real table: `WITH t AS (SELECT * FROM t)` reads table `t`.
+struct InputsOnly<'a> {
+    allowed: &'a BTreeSet<String>,
+    /// CTE names in scope, one entry per query being visited.
+    scopes: Vec<Vec<String>>,
+    /// The scope of each CTE body seen so far, by the address of its query in the tree.
+    cte_bodies: Vec<(*const Query, Vec<String>)>,
+    refused: Option<String>,
+}
+
+impl InputsOnly<'_> {
+    fn refuse(&mut self, why: String) -> ControlFlow<()> {
+        self.refused = Some(why);
+        ControlFlow::Break(())
+    }
+}
+
+impl Visitor for InputsOnly<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let here = query as *const Query;
+        let outer = self
+            .cte_bodies
+            .iter()
+            .find(|(p, _)| *p == here)
+            .map(|(_, s)| s.clone())
+            .or_else(|| self.scopes.last().cloned())
+            .unwrap_or_default();
+        let mut scope = outer;
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                let name = ident_key(&cte.alias.name);
+                let mut body = scope.clone();
+                if with.recursive {
+                    body.push(name.clone());
+                }
+                self.cte_bodies.push((&*cte.query as *const Query, body));
+                scope.push(name);
+            }
+        }
+        self.scopes.push(scope);
+        // Allow only the query shapes whose tables are visited as table factors. `TABLE x`
+        // (`SetExpr::Table`) names a table as plain text, so it is refused like any other shape.
+        if let Some(why) = unsupported_set_expr(&query.body) {
+            return self.refuse(why);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table { name, args, .. } => {
+                if args.is_some() {
+                    return self.refuse(format!("{name} is called as a table function"));
+                }
+                let key = (name.0.len() == 1).then(|| ident_key(&name.0[0]));
+                let in_scope = |k: &String| {
+                    self.scopes.last().is_some_and(|s| s.contains(k))
+                        || self.allowed.contains(&k.to_ascii_lowercase())
+                };
+                match key {
+                    Some(k) if in_scope(&k) => ControlFlow::Continue(()),
+                    _ => self.refuse(format!(
+                        "it reads {name}, which is not one of its {{{{inputs}}}}"
+                    )),
+                }
+            }
+            TableFactor::Derived { .. }
+            | TableFactor::NestedJoin { .. }
+            | TableFactor::Pivot { .. }
+            | TableFactor::Unpivot { .. } => ControlFlow::Continue(()),
+            other => {
+                let kind = other.to_string();
+                let kind = kind.split_whitespace().next().unwrap_or("table factor");
+                self.refuse(format!(
+                    "it reads from {kind}, which is not one of its inputs"
+                ))
+            }
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(f) = expr {
+            if f.name.0.len() != 1 {
+                return self.refuse(format!("it calls {}, a qualified function", f.name));
+            }
+            let name = f.name.0[0].value.to_ascii_lowercase();
+            if OUTSIDE_FUNCTIONS.contains(&name.as_str()) {
+                return self.refuse(format!(
+                    "it calls {name}(), which reaches outside its inputs"
+                ));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Why a query body is not a shape the inputs-only check can see into, if it is not.
+fn unsupported_set_expr(body: &SetExpr) -> Option<String> {
+    match body {
+        SetExpr::Select(_) | SetExpr::Query(_) | SetExpr::Values(_) => None,
+        SetExpr::SetOperation { left, right, .. } => {
+            unsupported_set_expr(left).or_else(|| unsupported_set_expr(right))
+        }
+        SetExpr::Table(t) => Some(format!(
+            "it reads TABLE {}, which is not one of its {{{{inputs}}}}",
+            t.table_name.as_deref().unwrap_or("?")
+        )),
+        other => {
+            let kind = other.to_string();
+            let kind = kind
+                .split_whitespace()
+                .next()
+                .unwrap_or("statement")
+                .to_string();
+            Some(format!("it uses {kind}, which is not a plain query"))
+        }
+    }
+}
+
 /// The first write keyword in `sql`, matched as a whole word in any case.
 fn write_keyword(sql: &str) -> Option<String> {
     sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -593,6 +799,117 @@ mod tests {
         assert!(
             validate_read_only_query(sql).is_err(),
             "expected {sql:?} to be refused"
+        );
+    }
+
+    #[test]
+    fn input_only_queries_read_nothing_but_their_inputs() {
+        let al = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let pass = |sql: &str, a: &[&str]| {
+            if let Err(e) = validate_input_only_query(sql, &al(a)) {
+                panic!("expected {sql:?} to pass: {e}");
+            }
+        };
+        let refuse = |sql: &str, a: &[&str]| {
+            assert!(
+                validate_input_only_query(sql, &al(a)).is_err(),
+                "expected {sql:?} to be refused"
+            );
+        };
+        pass(
+            "SELECT day, SUM(amount / 100.0) AS usd FROM {{payments}} GROUP BY day",
+            &["payments"],
+        );
+        pass(
+            "WITH c AS (SELECT customer_id, segment FROM (SELECT customer_id, segment, \
+             ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY updated_at DESC) rn \
+             FROM {{customers}}) WHERE rn = 1) SELECT p.day, c.segment, SUM(p.amount) \
+             FROM {{payments}} p JOIN c ON p.customer_id = c.customer_id GROUP BY p.day, c.segment",
+            &["payments", "customers"],
+        );
+        pass("SELECT * FROM {{ payments }}", &["payments"]);
+        // Another table, catalog, schema or path.
+        refuse(
+            "SELECT amount FROM {{src}} UNION ALL SELECT salary FROM hr.payroll",
+            &["src"],
+        );
+        refuse("SELECT * FROM payroll", &["src"]);
+        refuse(
+            "SELECT * FROM {{src}} JOIN lake.hr.payroll p ON true",
+            &["src"],
+        );
+        refuse("SELECT * FROM parquet.`s3://bucket/secret/`", &["src"]);
+        refuse("SELECT * FROM information_schema.tables", &["src"]);
+        refuse("SELECT * FROM {{other}}", &["src"]);
+        refuse(
+            "SELECT * FROM {{src}} WHERE x IN (SELECT id FROM hr.people)",
+            &["src"],
+        );
+        // Table functions and functions that reach outside.
+        refuse("SELECT * FROM range(10)", &["src"]);
+        refuse("SELECT * FROM read_files('s3://b/k')", &["src"]);
+        refuse(
+            "SELECT reflect('java.lang.System', 'getenv', 'HOME') FROM {{src}}",
+            &["src"],
+        );
+        refuse(
+            "SELECT java_method('java.lang.System', 'exit', 0) FROM {{src}}",
+            &["src"],
+        );
+        refuse("SELECT cat.db.my_udf(amount) FROM {{src}}", &["src"]);
+        refuse("SELECT current_user() FROM {{src}}", &["src"]);
+        // Everything validate_read_only_query refuses is still refused.
+        refuse("SELECT * FROM {{src}}; DROP TABLE t", &["src"]);
+        refuse("SELECT * FROM {{src}} /* x */", &["src"]);
+        refuse("SELECT * FROM {{src}} -- x", &["src"]);
+        refuse("INSERT INTO t SELECT * FROM {{src}}", &["src"]);
+        // A CTE may not hide a table outside the inputs.
+        refuse(
+            "WITH x AS (SELECT * FROM hr.payroll) SELECT * FROM x",
+            &["src"],
+        );
+        // `TABLE x` names a table as text, not as a table factor: refused anywhere.
+        refuse(
+            "WITH x AS (TABLE hr.payroll) SELECT salary AS amount FROM x",
+            &["src"],
+        );
+        refuse("SELECT * FROM {{src}} UNION ALL TABLE hr.payroll", &["src"]);
+        refuse("TABLE {{src}}", &["src"]);
+        refuse(
+            "SELECT * FROM (SELECT * FROM {{src}} UNION TABLE hr.payroll) t",
+            &["src"],
+        );
+        // A CTE name read where that CTE is not in scope is a real table of that name.
+        refuse(
+            "WITH payroll AS (SELECT * FROM payroll) SELECT * FROM payroll",
+            &["src"],
+        );
+        refuse(
+            "SELECT * FROM (WITH payroll AS (SELECT * FROM {{src}}) SELECT * FROM payroll) a \
+             JOIN payroll b ON true",
+            &["src"],
+        );
+        refuse(
+            "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM {{src}}) SELECT * FROM a",
+            &["src"],
+        );
+        refuse(
+            "WITH \"P\" AS (SELECT * FROM {{src}}) SELECT * FROM p",
+            &["src"],
+        );
+        // In scope: later CTEs, the body, subqueries of the body, and a recursive CTE itself.
+        pass(
+            "WITH a AS (SELECT * FROM {{src}}), b AS (SELECT * FROM a) SELECT * FROM b",
+            &["src"],
+        );
+        pass(
+            "WITH a AS (SELECT * FROM {{src}}) SELECT * FROM a WHERE id IN (SELECT id FROM a)",
+            &["src"],
+        );
+        pass(
+            "WITH RECURSIVE r AS (SELECT id FROM {{src}} UNION ALL SELECT id + 1 FROM r WHERE id < 3) \
+             SELECT * FROM r",
+            &["src"],
         );
     }
 

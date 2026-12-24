@@ -15,8 +15,8 @@ including the ones that failed. Scripts, captured inputs and raw results are in
   schema checks pass.
 - **Scenario S1:** the upstream PR renames `amount` to `amount_usd`.
 - **Model:** `qwen3.5:9b` through Ollama 0.40.25 (`provider: "ollama"`), partly on the CPU
-  (34% CPU, 66% GPU). Attempt 12 used `qwen2.5-coder:7b`, chosen from the benchmark below because
-  it proposed fixes in every S4 run.
+  (34% CPU, 66% GPU). Attempts 12–19 used `qwen2.5-coder:7b`, chosen from the benchmark below
+  because it proposed fixes in every S4 benchmark run.
 - **One live run:** a person asks IceAge to check downstream before the upstream merges. An agent
   token tries to merge each fix PR, and so does a person before the upstream merges. Then the
   upstream merges, each fix is rebuilt on `main`, approved by two people and merged.
@@ -35,6 +35,13 @@ including the ones that failed. Scripts, captured inputs and raw results are in
 | 10 | S4, 30 s wait after the upstream merge | No fixes proposed. No wrong snapshot, but no scheduler tick logged a decision, so this proves nothing. | The scheduler now logs the tables it keeps waiting. The wait became 90 s. |
 | 11 | S4, 90 s wait | No fixes proposed. 4 scheduler ticks each logged that they kept the last good data. No downstream table got a new snapshot. The notices stayed open. | None. |
 | 12 | S4 with `qwen2.5-coder:7b`, 60 s wait | 5 fix PRs, each refused for the agent (403) and before the upstream (409). During the 60 s wait no downstream table took a snapshot: the fix-PR wait held live. Then each fix was rebuilt, approved and merged. Four fixes were right. The mirror's "fix" was its original `SELECT *`, unchanged; the harness approves without reading, so the mirror published cents after the merge. The model's reasons also said values changed "by a factor of 1000"; the factor is 100. | IceAge now refuses a proposed fix that is the table's current SQL (unit-tested, not re-run live). The skill (1.0.1) tells the model not to return the current SQL and not to estimate factors. |
+| 13 | S4 with `qwen2.5-coder:7b`, 90 s wait, after the first review's fixes | Coordination took 45.8 s. All 5 ratings matched the canary. 4 fixes were proposed. The mirror's "fix" was its current SQL, and IceAge refused it (first time seen live). 5 notices held, with the upstream PR recorded and the model's text marked. Each fix was refused for the agent (403) and before the upstream merged (409). After the merge, 7 scheduler ticks kept the last good data. The 4 fixes were rebuilt, approved by a person and merged, and their notices resolved. The mirror's notice stayed open, so the mirror kept its last good data. No downstream snapshot had wrong values. | None. |
+| 14 | S1 (rename), same setup | 4 tables rated `breaks`, each with a fix. The mirror was rated `changes_values`, with no fix. Same refusals. 6 ticks kept the last good data. The fixes merged. No wrong snapshot. The mirror stayed held. | None. |
+| 15 | S4, then the upstream PR closed without merging, 45 s wait | All 5 notices were resolved when the PR closed, each with an "Upstream change will not land" alert. Merging the 4 fixes afterwards was refused (409: pinned to a snapshot on no branch). | None. The check that an agent token cannot import GitOps config got 403 from the token's role (Engineer), not from the agent allow-list. The allow-list for an Admin-role agent token is covered by unit tests only. |
+| 16 | S4, 90 s wait, after the second review's fixes | The model answered in 35.6 s with ratings that matched the canary, but proposed no fixes. 5 notices held. After the upstream merge, 6 ticks kept the last good data. No downstream table took a new snapshot. | None. |
+| 17 | S1, 90 s wait, same build | The ratings were right (4 `breaks`, the mirror `changes_values`), with no fixes. 5 notices held. 6 ticks kept the last good data. No new downstream snapshot. | None. |
+| 18 | S4, upstream PR closed, same build | Coordination took 57.9 s, with 4 fixes. Each fix was refused for the agent and before the upstream. After the close, all 5 notices were released with alerts, and each fix merge was refused (409). No new downstream snapshot. | None. |
+| 19 | S4, 90 s wait, final build (after the third review's fixes) | Coordination took 57.2 s, with 4 fixes. IceAge refused the mirror's "fix" because it was the table's current SQL. Each fix was refused for the agent and before the upstream. After the upstream merge, 6 ticks kept the last good data. The 4 fixes were rebuilt on `main`, approved by two people and merged; their notices resolved, and their tables published the same values as before the change (correctly converted). The mirror stayed held. No snapshot had wrong values. | None. |
 | capture | S4 and S1, through a recording proxy | S4: no fixes, notices open. S1: 3 fix PRs, each refused for the agent (403) and before the upstream (409), then rebuilt and merged after it. The 5 notices resolved. | None. |
 
 ## Attempt 8: the whole loop, and the gap it found
@@ -88,12 +95,14 @@ person who reviews the PR.
 
 ## What the runs show about the model
 
-- **Ratings:** in every complete answer (attempts 8–12 and both captures), the model's rating
+- **Ratings:** in every complete answer (attempts 8–19 and both captures), the model's rating
   matched the canary's floor for every table. IceAge would have raised a lower rating anyway.
-- **Fixes vary from run to run.** On the same S4 input, the live model proposed fixes in 1 of 5
-  complete answers. On S1 it proposed 3. Do not count on a fix being proposed. The notice and the
+- **Fixes vary from run to run.** With `qwen3.5:9b`, the live model proposed fixes in 1 of 5
+  complete S4 answers, and 3 fixes on S1. With `qwen2.5-coder:7b` (attempts 12–19), it proposed
+  fixes in 4 of 5 S4 runs and 1 of 2 S1 runs. Do not count on a fix being proposed. The notice and the
   scheduler's wait do not depend on one.
-- **Time:** a coordination call took 74–111 s on this hardware, with model load included.
+- **Time:** a coordination call took 74–111 s with `qwen3.5:9b` and 34.6–57.9 s with
+  `qwen2.5-coder:7b` (attempts 13–19) on this hardware, with model load included.
   Canaries for 5 tables took about 60 s before it.
 
 ## Benchmark: which models can do the job

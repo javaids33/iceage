@@ -455,6 +455,33 @@ pub(crate) fn map_sql(e: rusqlite::Error) -> IceAgeError {
     IceAgeError::Sqlite(e.to_string())
 }
 
+fn pull_request_from_row(r: &rusqlite::Row) -> rusqlite::Result<PullRequestRecord> {
+    Ok(PullRequestRecord {
+        id: r.get(0)?,
+        number: r.get(1)?,
+        title: r.get(2)?,
+        description: r.get(3)?,
+        catalog_id: r.get(4)?,
+        author: r.get(5)?,
+        status: r.get(6)?,
+        branch_name: r.get(7)?,
+        targets_json: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        base_snapshots_json: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+        head_snapshots_json: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+        bundle_sha256: r.get(11)?,
+        git_repo_id: r.get(12)?,
+        git_ref: r.get(13)?,
+        git_commit_sha: r.get(14)?,
+        diff_summary_json: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
+        blast_radius_json: serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or_default(),
+        approvals_json: serde_json::from_str(&r.get::<_, String>(17)?).unwrap_or_default(),
+        expires_at: r.get(18)?,
+        created_at: r.get(19)?,
+        updated_at: r.get(20)?,
+        merged_at: r.get(21)?,
+    })
+}
+
 impl StateDb {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -1596,38 +1623,28 @@ jobs:
                  FROM pull_requests ORDER BY number DESC",
             )
             .map_err(map_sql)?;
+        let rows = stmt.query_map([], pull_request_from_row).map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    /// Open PRs of one catalog only (not merged, closed or rejected): the scheduler asks this on
+    /// every tick, so it must not read every PR ever opened.
+    pub fn list_open_pull_requests_in(&self, catalog_id: &str) -> Result<Vec<PullRequestRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, number, title, description, catalog_id, author, status, branch_name,
+                        targets_json, base_snapshots_json, head_snapshots_json, bundle_sha256,
+                        git_repo_id, git_ref, git_commit_sha, diff_summary_json, blast_radius_json,
+                        approvals_json, expires_at, created_at, updated_at, merged_at
+                 FROM pull_requests
+                 WHERE catalog_id = ?1 AND status NOT IN ('MERGED', 'CLOSED', 'REJECTED')
+                 ORDER BY number DESC",
+            )
+            .map_err(map_sql)?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(PullRequestRecord {
-                    id: r.get(0)?,
-                    number: r.get(1)?,
-                    title: r.get(2)?,
-                    description: r.get(3)?,
-                    catalog_id: r.get(4)?,
-                    author: r.get(5)?,
-                    status: r.get(6)?,
-                    branch_name: r.get(7)?,
-                    targets_json: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
-                    base_snapshots_json: serde_json::from_str(&r.get::<_, String>(9)?)
-                        .unwrap_or_default(),
-                    head_snapshots_json: serde_json::from_str(&r.get::<_, String>(10)?)
-                        .unwrap_or_default(),
-                    bundle_sha256: r.get(11)?,
-                    git_repo_id: r.get(12)?,
-                    git_ref: r.get(13)?,
-                    git_commit_sha: r.get(14)?,
-                    diff_summary_json: serde_json::from_str(&r.get::<_, String>(15)?)
-                        .unwrap_or_default(),
-                    blast_radius_json: serde_json::from_str(&r.get::<_, String>(16)?)
-                        .unwrap_or_default(),
-                    approvals_json: serde_json::from_str(&r.get::<_, String>(17)?)
-                        .unwrap_or_default(),
-                    expires_at: r.get(18)?,
-                    created_at: r.get(19)?,
-                    updated_at: r.get(20)?,
-                    merged_at: r.get(21)?,
-                })
-            })
+            .query_map(params![catalog_id], pull_request_from_row)
             .map_err(map_sql)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(map_sql)
@@ -1963,6 +1980,171 @@ jobs:
         )
         .map_err(map_sql)?;
         Ok(())
+    }
+
+    /// Every open or acknowledged alert of `category` about `asset_fqn`, with no limit: the
+    /// alerts that hold a table must all be seen, however many others there are.
+    pub fn list_unresolved_alerts_for(
+        &self,
+        category: &str,
+        asset_fqn: &str,
+    ) -> Result<Vec<AlertRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, severity, category, catalog_id, asset_fqn, title, message, details_json, \
+                 status, created_at, resolved_at FROM alerts WHERE category = ?1 AND asset_fqn = ?2 \
+                 AND status IN ('OPEN', 'ACKED') ORDER BY created_at ASC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![category, asset_fqn], |r| {
+                Ok(AlertRecord {
+                    id: r.get(0)?,
+                    severity: r.get(1)?,
+                    category: r.get(2)?,
+                    catalog_id: r.get(3)?,
+                    asset_fqn: r.get(4)?,
+                    title: r.get(5)?,
+                    message: r.get(6)?,
+                    details_json: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
+                    resolved_at: r.get(10)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    /// Every alert in `status`, oldest first, with no limit: for deduplication and resolution,
+    /// which must see every match ([`StateDb::list_alerts`] shows the newest 200).
+    pub fn list_all_alerts_in(&self, status: &str) -> Result<Vec<AlertRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, severity, category, catalog_id, asset_fqn, title, message, details_json, \
+                 status, created_at, resolved_at FROM alerts WHERE status = ?1 ORDER BY created_at ASC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![status], |r| {
+                Ok(AlertRecord {
+                    id: r.get(0)?,
+                    severity: r.get(1)?,
+                    category: r.get(2)?,
+                    catalog_id: r.get(3)?,
+                    asset_fqn: r.get(4)?,
+                    title: r.get(5)?,
+                    message: r.get(6)?,
+                    details_json: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
+                    resolved_at: r.get(10)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    /// OPEN alerts about one asset of one catalog (`IS` matches a missing catalog or asset too).
+    /// Dedup reads this on every emit, so it must not read every open alert.
+    pub fn list_open_alerts_about(
+        &self,
+        catalog_id: Option<&str>,
+        asset_fqn: Option<&str>,
+    ) -> Result<Vec<AlertRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, severity, category, catalog_id, asset_fqn, title, message, details_json, \
+                 status, created_at, resolved_at FROM alerts WHERE status = 'OPEN' AND catalog_id IS ?1 AND asset_fqn IS ?2 \
+                 ORDER BY created_at ASC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![catalog_id, asset_fqn], |r| {
+                Ok(AlertRecord {
+                    id: r.get(0)?,
+                    severity: r.get(1)?,
+                    category: r.get(2)?,
+                    catalog_id: r.get(3)?,
+                    asset_fqn: r.get(4)?,
+                    title: r.get(5)?,
+                    message: r.get(6)?,
+                    details_json: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
+                    resolved_at: r.get(10)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    /// OPEN and ACKED alerts of one category in one catalog.
+    pub fn list_unresolved_alerts_in(
+        &self,
+        category: &str,
+        catalog_id: &str,
+    ) -> Result<Vec<AlertRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, severity, category, catalog_id, asset_fqn, title, message, details_json, \
+                 status, created_at, resolved_at FROM alerts WHERE category = ?1 AND catalog_id = ?2 \
+                 AND status IN ('OPEN', 'ACKED') ORDER BY created_at ASC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![category, catalog_id], |r| {
+                Ok(AlertRecord {
+                    id: r.get(0)?,
+                    severity: r.get(1)?,
+                    category: r.get(2)?,
+                    catalog_id: r.get(3)?,
+                    asset_fqn: r.get(4)?,
+                    title: r.get(5)?,
+                    message: r.get(6)?,
+                    details_json: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
+                    resolved_at: r.get(10)?,
+                })
+            })
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
+    /// One alert by id.
+    pub fn get_alert_by_id(&self, id: &str) -> Result<Option<AlertRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, severity, category, catalog_id, asset_fqn, title, message, details_json, \
+             status, created_at, resolved_at FROM alerts WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(AlertRecord {
+                    id: r.get(0)?,
+                    severity: r.get(1)?,
+                    category: r.get(2)?,
+                    catalog_id: r.get(3)?,
+                    asset_fqn: r.get(4)?,
+                    title: r.get(5)?,
+                    message: r.get(6)?,
+                    details_json: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
+                    resolved_at: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sql)
     }
 
     pub fn list_alerts(&self, status: Option<&str>) -> Result<Vec<AlertRecord>> {

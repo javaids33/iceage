@@ -53,11 +53,11 @@ curl -X POST http://127.0.0.1:8080/api/agents/test -H "Authorization: Bearer $AD
 | --- | --- |
 | `provider` | `anthropic`, `openai`, `ollama` (its native API), or `openai_compatible` (vLLM, LM Studio, a gateway). |
 | `model` | The provider's model id. |
-| `base_url` | Defaults to the provider's API (`http://127.0.0.1:11434` for `ollama`); required for `openai_compatible`. |
-| `api_key_env` | Name of an environment variable holding the key. Preferred. |
+| `base_url` | Defaults to the provider's API (`http://127.0.0.1:11434` for `ollama`); required for `openai_compatible`. `http` or `https` only, no credentials in the URL, never a link-local or cloud-metadata address (also when written as IPv4-mapped or NAT64 IPv6), and never plain `http` to a public host when a key is sent. Checked again at every call: a host name is resolved, every address is checked, and the call connects only to those addresses. Redirects are not followed. |
+| `api_key_env` | Name of an environment variable holding the key. Preferred. Only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_API_KEY`, names starting with `ICEAGE_AGENT_`, or names listed in the server's `ICEAGE_AGENT_KEY_ENVS` are allowed, so this setting cannot read another secret. |
 | `api_key` | A key IceAge stores in `state.db`. Never returned by the API. Send `""` to remove it. |
 | `max_output_tokens` | Per call, 256 to 64,000. Default 8,000. |
-| `daily_token_limit` | Input plus output tokens per UTC day across all runs; 0 means none. Default 2,000,000. |
+| `daily_token_limit` | Input plus output tokens per UTC day across all runs; 0 means none. Default 2,000,000. Each call is checked before it is made against its largest possible cost, one call at a time, so concurrent runs cannot overrun it. A coordination records its tokens as soon as the model answers (run status `running`) and frees the call before it builds fix PRs. A failed call is still counted. |
 | `request_timeout_secs` | How long one model call may run, 30 to 3,600. Default 300. |
 | `ollama_think` | `ollama` only: let a thinking model reason before it answers. Default off. A model without thinking rejects `true`. |
 | `skills` | Which installed skill pack each job uses. |
@@ -85,20 +85,27 @@ limit is reported as cut off, never parsed as an answer.
 
 ### What coordination does, step by step
 
-1. IceAge finds up to 5 tables that read the PR's target (the PR's blast radius).
-2. For each, it runs a canary: the table's current code on the PR's snapshot, and a control on
-   `main`. The difference is the evidence: a failed build or gate means the table **breaks**; a
+1. IceAge finds up to 5 tables that read the PR's targets (the PR's blast radius).
+2. For each, it runs a canary: the table's current code on the PR's snapshot of every target it
+   reads, and a control on `main`. The difference is the evidence: a failed build or gate means the table **breaks**; a
    schema or row difference means its values **change**.
 3. One model call reads all canaries, the PR's text (marked as the author's claims, not
    instructions) and its diff. It rates each table and may propose replacement SQL.
 4. IceAge raises any rating to the canary's floor. It keeps a proposed fix only for single-file
-   SQL tables that are affected, and only if the fix still reads the upstream table through the
-   same `{{alias}}`.
-5. For each affected table, IceAge raises an `upstream_change` notice. For each kept fix, it opens a
-   PR authored by `agent:coordinate-downstream`, pinned to the upstream PR's snapshot and linked to
-   the notice. The PR runs the table's gates. It cannot merge until the upstream snapshot is on
-   `main` (then `update-branch`), and it needs a person's approval like any PR. Merging it resolves
-   the notice.
+   SQL tables that are affected, only if the fix still reads the upstream table through the same
+   `{{alias}}`, and only if it reads nothing but the table's own inputs: a fix that names another
+   table, or a function that reads files or URLs, is dropped.
+5. For each affected table, IceAge raises an `upstream_change` notice. The model's words in it are
+   marked `[model-written, unverified]`, also in what webhooks receive. The notice holds the
+   table's scheduled refreshes once the upstream change merges only when the canary found the
+   table affected; a model's rating alone only warns. If the upstream PR closes without merging,
+   the notice is released and an alert says so.
+6. For each kept fix, it opens a PR authored by `agent:coordinate-downstream`, pinned to the
+   upstream PR's snapshot and linked to the notice. The PR runs the table's gates. It cannot merge
+   until the upstream change is on `main` and the PR was rebuilt on it (`update-branch`); this is
+   checked inside every merge. It needs at least one approval from a person who is not an agent
+   and did not ask for the coordination, whatever the guardrails say. Merging it resolves the
+   notice.
 
 ## Skill packs
 
@@ -128,6 +135,8 @@ Use an `openai_compatible` endpoint on your own network to keep all of it in-hou
 | | Status |
 | --- | --- |
 | Lock, provider choice, key handling, daily limit, cached answers | Unit and server tests (`crates/iceage-ops/src/agents.rs`, `crates/iceage-server/src/guard.rs`). |
+| Fix SQL limited to the table's inputs, provider URL and key-variable rules, bounded replies | Unit tests (`crates/iceage-core/src/sql_guard.rs`, `crates/iceage-ops/src/agents.rs`). |
+| Agent PR needs a person; pinned fix merges only after the upstream change; notice released when the upstream PR closes; forced scheduler runs wait | Unit tests (`crates/iceage-core/src/guardrails.rs`, `crates/iceage-cicd/src/input_pins.rs`). |
 | Explain a hold against a provider | Server test with a stand-in OpenAI-compatible provider. |
 | Coordinate, end to end | See [results](results/agents_live.md) for the live runs with a local model. |
 | Anthropic and OpenAI endpoints | Request and reply shapes are unit-tested; not yet run against the hosted APIs in this repo. |

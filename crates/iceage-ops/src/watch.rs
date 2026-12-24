@@ -347,8 +347,19 @@ async fn alert_hold(
     }
 }
 
+/// One check, accept or delete of a watch at a time in this server: each reads the record, works
+/// for a while, and writes it back, so two at once would undo each other (a check could move the
+/// pin past a hold an accept just recorded). The state database has one server.
+pub async fn lock_watch(
+    ctx: &WatchContext<'_>,
+    watch_id: &str,
+) -> iceage_cicd::table_lock::TableGuard {
+    iceage_cicd::table_lock::lock_tables(ctx.rest.base_url(), &[format!("watch:{watch_id}")]).await
+}
+
 /// Check a watched table: judge every new snapshot, move the pin on a pass, hold it otherwise.
 pub async fn check_watch(ctx: &WatchContext<'_>, watch_id: &str) -> Result<CheckReport> {
+    let _guard = lock_watch(ctx, watch_id).await;
     let mut w = ctx
         .db
         .get_watched_table(watch_id)?
@@ -488,7 +499,10 @@ async fn check_inner(ctx: &WatchContext<'_>, w: &mut WatchedTableRecord) -> Resu
         if seen_seq.is_some_and(|q| s.sequence_number <= q) {
             continue;
         }
-        if !ctx.db.has_watch_verdict(&w.id, s.snapshot_id)? {
+        if !ctx
+            .db
+            .has_watch_verdict_at(&w.id, s.snapshot_id, s.timestamp_ms)?
+        {
             todo.push(*s);
         }
     }
@@ -519,11 +533,19 @@ async fn check_inner(ctx: &WatchContext<'_>, w: &mut WatchedTableRecord) -> Resu
             added: added.clone(),
             deleted_files: changes.deleted.len(),
             deleted_rows,
+            removed: changes
+                .deleted
+                .iter()
+                .map(|f| file_profile(f, schema))
+                .collect(),
+            added_delete_files: changes.added_delete_files,
+            unattributed_entries: changes.unattributed_entries,
         };
         let f = judge(&state, &contract, &input);
         let profile = SnapshotProfile {
             operation: op.clone(),
-            appended: matches!(op.as_deref(), Some("append" | "overwrite")) && !added.is_empty(),
+            // Same reading as the judge: new data files count, whatever the label says.
+            appended: op.as_deref() != Some("replace") && !added.is_empty(),
             files: added,
             deleted_files: changes.deleted.len(),
             deleted_rows,
@@ -644,8 +666,10 @@ pub struct AcceptReport {
     pub status: String,
 }
 
-/// A human accepts a snapshot (default: the current one): the pin moves to it, the held
-/// verdicts up to it are marked accepted and their statistics join the baseline. Agent tokens
+/// A human accepts a named snapshot: the pin moves to it, the held verdicts up to it are marked
+/// accepted and their statistics join the baseline. The snapshot must have been judged, and so
+/// must every snapshot between the pin and it: a person accepts what they were shown, never a
+/// snapshot nobody judged. Holds on later snapshots stay, so the watch stays held. Agent tokens
 /// are refused this route by the guard.
 pub async fn accept_watch(
     ctx: &WatchContext<'_>,
@@ -653,6 +677,14 @@ pub async fn accept_watch(
     snapshot_id: Option<i64>,
     accepted_by: &str,
 ) -> Result<AcceptReport> {
+    let target_id = snapshot_id.ok_or_else(|| {
+        IceAgeError::InvalidInput(
+            "name the snapshot to accept (snapshot_id): a person accepts a snapshot that was \
+             judged, not whatever is current"
+                .into(),
+        )
+    })?;
+    let _guard = lock_watch(ctx, watch_id).await;
     let mut w = ctx
         .db
         .get_watched_table(watch_id)?
@@ -662,7 +694,6 @@ pub async fn accept_watch(
     let current = md
         .current_snapshot()
         .ok_or_else(|| IceAgeError::InvalidInput("the table has no snapshot to accept".into()))?;
-    let target_id = snapshot_id.unwrap_or(current.snapshot_id);
     let (chain, _) = ancestry(md, current);
     let Some(tpos) = chain.iter().position(|s| s.snapshot_id == target_id) else {
         return Err(IceAgeError::InvalidInput(format!(
@@ -671,8 +702,25 @@ pub async fn accept_watch(
         )));
     };
     let target = chain[tpos];
+    // Everything from the pin up to the target was judged (when the pin is not in the history,
+    // after a rewind, the target itself).
+    let from = w
+        .pinned_snapshot_id
+        .and_then(|p| chain.iter().position(|s| s.snapshot_id == p))
+        .map_or(tpos, |p| p + 1);
+    for s in chain.iter().take(tpos + 1).skip(from) {
+        if !ctx
+            .db
+            .has_watch_verdict_at(&w.id, s.snapshot_id, s.timestamp_ms)?
+        {
+            return Err(IceAgeError::Conflict(format!(
+                "snapshot {} has not been judged yet: run a check, read its verdict, then accept",
+                s.snapshot_id
+            )));
+        }
+    }
     let mut state: WatchState = serde_json::from_value(w.state_json.clone()).unwrap_or_default();
-    let verdicts = ctx.db.list_watch_verdicts(&w.id, 10_000)?;
+    let verdicts = ctx.db.list_open_watch_holds(&w.id)?;
     let mut accept_ids = Vec::new();
     let mut absorbed = 0;
     for s in &chain[..=tpos] {
@@ -718,8 +766,16 @@ pub async fn accept_watch(
         .db
         .accept_watch_verdicts(&w.id, &accept_ids, accepted_by)?;
     w.pinned_snapshot_id = Some(target_id);
+    // A hold on a later snapshot still holds: accepting one snapshot does not accept the next.
+    let later_hold = ctx
+        .db
+        .list_open_watch_holds(&w.id)?
+        .iter()
+        .any(|v| v.decision == DECISION_HOLD && v.accepted_by.is_none());
     w.status = if w.status == WATCH_PAUSED {
         WATCH_PAUSED.into()
+    } else if later_hold {
+        WATCH_HELD.into()
     } else {
         WATCH_WATCHING.into()
     };

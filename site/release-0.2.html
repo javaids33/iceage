@@ -58,7 +58,7 @@
   <div class="wrap">
     <p class="rel-kicker"><span class="rel-tag">0.2 preview</span> Written in Rust. Open source. Not yet tagged.</p>
     <h1 id="rel-title" class="rel-title">The table's history judges.<br>Agents explain and coordinate.</h1>
-    <p class="rel-lede">IceAge 0.2 reads more of what Apache Iceberg™ already records about every change. It holds a bad upstream change before your readers see it, and it works with the producer before the change merges. Agents are new and experimental. You unlock them with a key from the model provider you choose, and they do only the two jobs our experiments found worth paying for.</p>
+    <p class="rel-lede">IceAge 0.2 reads more of what Apache Iceberg™ already records about every change. It holds an upstream change its rules flag before your readers see it, and it works with the producer before the change merges. Agents are new and experimental. You unlock them with a key from the model provider you choose, and they do only the two jobs our experiments found worth paying for.</p>
     <ul class="rel-stats" aria-label="Measured results">
       <li><strong>16 of 16</strong><span>upstream changes judged right from metadata alone, with no false facts</span><em>E2, rules</em></li>
       <li><strong>12 ms, 0 tokens</strong><span>to judge a snapshot. No data files read, no model called</span><em>E2, rules</em></li>
@@ -78,8 +78,8 @@
       <li class="focus__item">
         <span class="focus__num" aria-hidden="true">1</span>
         <h3>Judge a table you do not own, from its metadata</h3>
-        <p><strong>Watched tables</strong> register a partner's or vendor's Iceberg table. On every new snapshot, IceAge's rules read the snapshot summary and the column statistics of the files it added: row counts, nulls, minimum and maximum values. They pass the snapshot or hold it, and a hold keeps your readers on the last snapshot a person approved.</p>
-        <p class="focus__proof">Runs against any Iceberg REST catalog, read-only.</p>
+        <p><strong>Watched tables</strong> register a partner's or vendor's Iceberg table. On every new snapshot, IceAge's rules read the snapshot summary and the column statistics of the files it added and removed: row counts, nulls, minimum and maximum values. They pass the snapshot or hold it, and a hold keeps your readers on the last snapshot a person approved. What the metadata cannot show, such as a missing statistic or an operation the rules do not know, is held, not passed.</p>
+        <p class="focus__proof">Read-only through the Iceberg REST catalog API. Tested with Apache Iceberg's REST catalog test fixture (1.10.1) and tables written by Spark.</p>
       </li>
       <li class="focus__item">
         <span class="focus__num" aria-hidden="true">2</span>
@@ -90,13 +90,13 @@
       <li class="focus__item">
         <span class="focus__num" aria-hidden="true">3</span>
         <h3>Find out before merge, not after</h3>
-        <p>A <strong>canary</strong> builds each downstream table's own code on the upstream pull request's snapshot and compares it with the same code on <code>main</code>. <strong>Notices</strong> tell the downstream owner. A <strong>pinned fix PR</strong> is built on the upstream snapshot and cannot merge until that change is on <code>main</code>.</p>
+        <p>A <strong>canary</strong> builds each downstream table's own code on the upstream pull request's snapshot and compares it with the same code on <code>main</code>. <strong>Notices</strong> tell the downstream owner. A <strong>pinned fix PR</strong> is built on the upstream snapshot and cannot merge until that change is on <code>main</code> and the PR was rebuilt on it. Every merge path checks this.</p>
         <p class="focus__proof">The PR page says where each pinned snapshot is: waiting on a branch, merged, orphaned or expired.</p>
       </li>
       <li class="focus__item">
         <span class="focus__num" aria-hidden="true">4</span>
         <h3>Agents, experimental, with your own key</h3>
-        <p>Agent tokens are marked as agents and can never merge, revert, accept a hold or change settings. Agent approvals carry a written assessment and never replace a person. New in 0.2: IceAge can call a model itself, through Anthropic, OpenAI, Ollama or any OpenAI-compatible endpoint, for two jobs: <a href="#agents">explain a hold, and coordinate downstream</a>.</p>
+        <p>Agent tokens are marked as agents and may do only an allow-list of writes: they can never merge, revert, accept a hold or change settings. Agent approvals carry a written assessment. A PR an agent wrote always needs a person's approval; for other PRs, the guardrail <code>require_human_approvals</code> sets how many people must approve. New in 0.2: IceAge can call a model itself, through Anthropic, OpenAI, Ollama or any OpenAI-compatible endpoint, for two jobs: <a href="#agents">explain a hold, and coordinate downstream</a>.</p>
         <p class="focus__proof">Locked until an admin adds a provider. <code>ICEAGE_AGENTS=off</code> forbids it outright.</p>
       </li>
     </ol>
@@ -153,6 +153,8 @@
           <li>An agent approving PRs agreed with the right answer 35 of 40 times. That is under the 90% we set in advance, so agent approvals stay advice.</li>
           <li>Agents driving the whole loop themselves used about 300,000 tokens per case. The built-in coordinator makes one model call and lets IceAge run the canaries.</li>
           <li>Hosted Anthropic and OpenAI endpoints are wired and unit-tested, not yet run end to end in this repository.</li>
+          <li>The metadata rules cannot see a change of meaning that stays inside known bounds, such as a new currency that sorts between two known ones, or rounding. Declared ranges and allowed values help only where the bounds move.</li>
+          <li>Two independent reviews before merge found ways these features could publish wrong data or be misused: for example a deny-list of agent actions that missed an admin route, and a check-in that could write to <code>main</code> without a PR. They are fixed and each has a test; the list is in the changelog.</li>
         </ul>
       </div>
     </div>
@@ -212,7 +214,7 @@
             <summary><span class="cake__name">Agents</span><span class="cake__what">experimental, your provider's key: explain holds, coordinate before merge</span></summary>
             <div class="cake__body">
               <p><strong>What they do:</strong> explain a hold the rules made; read canaries for downstream tables, write notices, propose fix PRs.</p>
-              <p><strong>What they never do:</strong> approve, merge, accept a hold, change a verdict, or rate a table lower than its canary.</p>
+              <p><strong>What they never do:</strong> hold a token, approve, merge, accept a hold, change a verdict, or rate a table lower than its canary. Their notices hold a table only when the canary found it affected, and their fix PRs need a person's approval.</p>
             </div>
           </details>
         </li>
@@ -283,7 +285,7 @@
           <details>
             <summary><span class="cake__name">Snapshots and summaries</span><span class="cake__what">every commit, its operation, row counts and parent</span></summary>
             <div class="cake__body">
-              <p><strong>Iceberg:</strong> each commit is a snapshot with an operation (append, overwrite, delete), added and total record counts, and its parent.</p>
+              <p><strong>Iceberg:</strong> each commit is a snapshot with an operation (append, overwrite, delete, replace), added and total record counts, and its parent.</p>
               <p><strong>IceAge:</strong> every new snapshot is judged; ancestry says whether a pin was merged, rolled back or expired.</p>
             </div>
           </details>
@@ -333,7 +335,7 @@
     <ol class="steps">
       <li><strong>Choose a provider.</strong> Anthropic, OpenAI, Ollama, or any OpenAI-compatible endpoint. A local model keeps metadata, SQL and sample rows on your network.</li>
       <li><strong>Give IceAge the key.</strong> Name an environment variable (preferred) or paste the key in Settings &gt; Agents. IceAge never shows it again.</li>
-      <li><strong>Set a daily token limit.</strong> Every run is listed with its tokens, time and who asked.</li>
+      <li><strong>Set a daily token limit.</strong> Each call is checked against it before it is made. Every run is listed with its tokens, time and who asked.</li>
     </ol>
     <pre class="rel-code"><code>curl -X PUT $ICEAGE/api/agents/config -H "Authorization: Bearer $ADMIN" \
   -d '{"enabled": true, "provider": "anthropic", "model": "claude-opus-5-5",
@@ -351,7 +353,7 @@
       <li><a href="https://github.com/javaids33/iceage/blob/main/docs/WATCHED_TABLES.md">Watched tables</a>, including the live pinned-build timeline.</li>
       <li><a href="https://github.com/javaids33/iceage/blob/main/docs/results/agents_live.md">Live agent runs</a>: every attempt, the wrong-data window it found, and the model comparison.</li>
       <li><a href="https://github.com/javaids33/iceage/blob/main/docs/AGENTS.md">Agents (experimental)</a>, including what leaves IceAge and what is not yet measured.</li>
-      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/SECURITY.md">Security</a>: which routes agent tokens can never use.</li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/SECURITY.md">Security</a>: the writes agent tokens may do, and the rules for agent-written PRs.</li>
     </ul>
   </div>
 </section>

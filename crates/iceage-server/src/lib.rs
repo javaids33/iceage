@@ -966,9 +966,19 @@ mod tests {
         // A PR that names the notice resolves it when it merges (the merge handler calls this
         // after `merge_pr` succeeds); an unrelated open alert stays open.
         seed_open_pr(&state, "pr-fix", "alice@corp");
+        let mut fix = state.db.get_pull_request("pr-fix").unwrap().unwrap();
+        // A PR cannot answer a notice about a table it does not change.
+        let err = iceage_cicd::input_pins::link_fixed_notices(
+            &state.db,
+            &fix,
+            std::slice::from_ref(&notice_id),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not change"), "{err}");
+        fix.targets_json = serde_json::json!(["mart.daily"]);
         iceage_cicd::input_pins::link_fixed_notices(
             &state.db,
-            "pr-fix",
+            &fix,
             std::slice::from_ref(&notice_id),
         )
         .unwrap();

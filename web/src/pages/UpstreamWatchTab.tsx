@@ -140,7 +140,13 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
 
   const w = detail?.watched_table;
   const verdicts = detail?.verdicts ?? [];
-  const openHolds = verdicts.filter((v) => v.decision === 'HOLD' && !v.accepted_by).length;
+  const heldOpen = verdicts
+    .filter((v) => v.decision === 'HOLD' && !v.accepted_by)
+    .sort((a, b) => a.committed_at_ms - b.committed_at_ms);
+  const openHolds = heldOpen.length;
+  // Accept one judged snapshot at a time, oldest first: the server refuses a snapshot it has not
+  // judged, and a later hold stays held.
+  const nextHeld = heldOpen[0];
 
   return (
     <div data-tour="watch-page">
@@ -252,14 +258,22 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
                 )}
                 <button
                   className="btn btn-primary btn-sm"
-                  disabled={busy !== null || openHolds === 0}
+                  disabled={busy !== null || !nextHeld}
                   data-tour="watch-accept"
-                  title="Human only: agent tokens are refused"
+                  title="Human only: agent tokens are refused. Accepts the oldest held snapshot; later holds stay held."
                   onClick={() =>
-                    void act('Accept', () => api.acceptWatch(w.id), 'Accepted: the pin moved to the current snapshot')
+                    nextHeld &&
+                    void act(
+                      'Accept',
+                      () => api.acceptWatch(w.id, String(nextHeld.snapshot_id)),
+                      `Accepted: the pin moved to snapshot ${shortSha(String(nextHeld.snapshot_id), 12)}`,
+                    )
                   }
                 >
-                  <CheckCircle2 size={13} /> Accept current snapshot
+                  <CheckCircle2 size={13} />{' '}
+                  {nextHeld
+                    ? `Accept held snapshot ${shortSha(String(nextHeld.snapshot_id), 8)}`
+                    : 'Accept held snapshot'}
                 </button>
               </div>
               <div className="panel-body">

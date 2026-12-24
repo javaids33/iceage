@@ -127,7 +127,7 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/hold", Approver, "table.hold", "table", HandlerSuccess),
     rule("POST", "/api/catalogs/{id}/tables/{fqn}/sql", Viewer, "table.sql", "table", Handler),
     // Builds the table's code on a temporary branch against other input snapshots and drops it.
-    rule("POST", "/api/catalogs/{id}/tables/{fqn}/canary", Viewer, "table.canary", "table", Guard),
+    rule("POST", "/api/catalogs/{id}/tables/{fqn}/canary", Engineer, "table.canary", "table", Guard),
     // Migrations
     rule("POST", "/api/migrations", Engineer, "migration.create", "migration", Guard),
     rule("POST", "/api/migrations/{id}/advance", Engineer, "migration.advance", "migration", Guard),
@@ -168,7 +168,8 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/notices", Viewer, "notice.create", "alert", Guard),
     // Watched upstream tables: judged from metadata; only a human accepts a held snapshot.
     rule("POST", "/api/watched-tables", Engineer, "watch.create", "watched_table", Guard),
-    rule("DELETE", "/api/watched-tables/{id}", Engineer, "watch.delete", "watched_table", Guard),
+    // Deleting a watch lets unjudged snapshots through: an approver's call, as accepting is.
+    rule("DELETE", "/api/watched-tables/{id}", Approver, "watch.delete", "watched_table", Guard),
     rule("POST", "/api/watched-tables/{id}/check", Engineer, "watch.check", "watched_table", Guard),
     rule("POST", "/api/watched-tables/{id}/accept", Approver, "watch.accept", "watched_table", Guard),
     rule("POST", "/api/watched-tables/{id}/status", Engineer, "watch.status", "watched_table", Guard),
@@ -190,30 +191,27 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/plugins/{id}/execute", Admin, "plugin.execute", "plugin", Guard),
 ];
 
-/// Actions an agent token can never take, whatever its role: merging, reverting, clearing alerts,
-/// running integrations, changing guardrails, administering tokens, role bindings and keys,
-/// pausing the scheduler, and moving or dropping branches. Keep in step with `docs/SECURITY.md`.
-pub const AGENT_FORBIDDEN_ACTIONS: &[&str] = &[
-    "pr.merge",
-    "table.revert",
-    "alert.ack",
-    "alert.resolve",
-    "integration.run",
-    "guardrail.update",
-    "token.create",
-    "token.revoke",
-    "role_binding.upsert",
-    "role_binding.delete",
-    "key.create",
-    "key.rotate",
-    "key.revoke",
-    "key.trust",
-    "scheduler.pause",
-    "scheduler.resume",
-    "branch.fast_forward",
-    "branch.drop",
-    "watch.accept",
-    "agents.configure",
+/// The only state-changing actions an agent token may take, whatever its role. Everything else is
+/// refused (deny by default), so a route added later is closed to agents until it is listed here:
+/// merging, reverting, accepting or deleting watches, clearing alerts, running integrations,
+/// importing or changing guardrails and configuration, tokens, keys, branches and the scheduler
+/// all need a person. An agent may propose (check in, open and edit its own PRs, rebuild them),
+/// assess (approve with an assessment, which never counts as a person's approval), warn (notices)
+/// and read. Keep in step with `docs/SECURITY.md`.
+pub const AGENT_ALLOWED_WRITES: &[&str] = &[
+    "table.checkin",
+    "table.canary",
+    "table.sql",
+    "pr.open",
+    "pr.open_from_git",
+    "pr.edit",
+    "pr.approve",
+    "pr.recheck",
+    "pr.update_branch",
+    "notice.create",
+    "watch.check",
+    "agent.explain",
+    "agent.coordinate",
 ];
 
 /// Why a token's `agent` flag or `scopes` refuse this route, if they do. Role is checked apart.
@@ -222,13 +220,13 @@ pub fn token_limit_refusal(
     scopes: Option<&[String]>,
     policy: &RoutePolicy,
 ) -> Option<String> {
-    if agent && AGENT_FORBIDDEN_ACTIONS.contains(&policy.action) {
+    let is_write = policy.method != "GET" && policy.audit != AuditMode::ReadOnly;
+    if agent && is_write && !AGENT_ALLOWED_WRITES.contains(&policy.action) {
         return Some(format!(
             "agent tokens cannot do {}: it needs a human with their own token",
             policy.action
         ));
     }
-    let is_write = policy.method != "GET" && policy.audit != AuditMode::ReadOnly;
     if let Some(scopes) = scopes {
         if is_write && !scopes.iter().any(|s| s == policy.action) {
             return Some(format!(
@@ -1080,10 +1078,15 @@ mod tests {
         assert_eq!(role("POST", "/api/git-repos/{id}/open-pr"), Role::Engineer);
         assert_eq!(role("POST", "/api/workflows/{id}/trigger"), Role::Engineer);
         assert_eq!(role("POST", "/api/prs/{id}/approve"), Role::Approver);
+        assert_eq!(
+            role("POST", "/api/catalogs/{id}/tables/{fqn}/canary"),
+            Role::Engineer
+        );
+        assert_eq!(role("DELETE", "/api/watched-tables/{id}"), Role::Approver);
         // Only routes that leave no lasting change to data or code are open to viewers: the scheduler
         // run history, the GitOps plan, the SQL preview (which refuses anything but a single
-        // read-only query), the canary (a temporary branch that is dropped), upstream notices
-        // (one clipped alert) and the agents' run history.
+        // read-only query), upstream notices (one clipped alert that warns and never holds) and
+        // the agents' run history. The canary runs a table's code, so it needs an engineer.
         let viewer_routes: Vec<&str> = ROUTE_POLICIES
             .iter()
             .filter(|p| p.min_role == Role::Viewer)
@@ -1095,7 +1098,6 @@ mod tests {
                 "/api/scheduler/runs",
                 "/api/gitops/plan",
                 "/api/catalogs/{id}/tables/{fqn}/sql",
-                "/api/catalogs/{id}/tables/{fqn}/canary",
                 "/api/notices",
                 "/api/agents/runs"
             ]
@@ -2135,7 +2137,7 @@ mod router_tests {
         }
     }
 
-    fn open_pr_record(state: &AppState, id: &str) {
+    fn open_pr_record(state: &AppState, id: &str, author: &str) {
         let now = chrono::Utc::now().to_rfc3339();
         state
             .db
@@ -2145,7 +2147,7 @@ mod router_tests {
                 title: "t".into(),
                 description: "".into(),
                 catalog_id: "site-a".into(),
-                author: "alice".into(),
+                author: author.into(),
                 status: "AWAITING_REVIEW".into(),
                 branch_name: "pr_1".into(),
                 targets_json: serde_json::json!(["mart.revenue"]),
@@ -2171,7 +2173,9 @@ mod router_tests {
     #[tokio::test]
     async fn authors_edit_their_own_open_pr_text_and_no_one_elses() {
         let srv = enforced_server().await;
-        open_pr_record(&srv.state, "pr-e");
+        // An agent token's PRs are recorded as `agent:<name>`, so a person also called alice
+        // and the agent never share authorship.
+        open_pr_record(&srv.state, "pr-e", "agent:alice");
         let alice = token_with(&srv.state, "alice", Role::Engineer, true, None);
         let bob = token_for(&srv.state, "bob", Role::Engineer);
         let viewer = token_for(&srv.state, "vera", Role::Viewer);
@@ -2213,14 +2217,37 @@ mod router_tests {
     }
 
     #[tokio::test]
-    async fn agent_tokens_are_refused_on_every_forbidden_action_even_as_admin() {
+    async fn agent_tokens_are_refused_on_every_write_not_allowed_even_as_admin() {
         let srv = enforced_server().await;
         let bot = token_with(&srv.state, "bot", Role::Admin, true, None);
         let mut checked = 0;
-        for p in ROUTE_POLICIES
+        let refused: Vec<&RoutePolicy> = ROUTE_POLICIES
             .iter()
-            .filter(|p| AGENT_FORBIDDEN_ACTIONS.contains(&p.action))
-        {
+            .filter(|p| p.method != "GET" && p.audit != AuditMode::ReadOnly)
+            .filter(|p| !AGENT_ALLOWED_WRITES.contains(&p.action))
+            .collect();
+        // Deny by default covers the actions that publish, release or reconfigure.
+        for a in [
+            "pr.merge",
+            "table.revert",
+            "watch.accept",
+            "watch.delete",
+            "alert.resolve",
+            "gitops.import",
+            "guardrail.update",
+            "agents.configure",
+            "token.create",
+            "integration.run",
+            "branch.fast_forward",
+            "workflow.upsert",
+            "pr.close",
+        ] {
+            assert!(
+                refused.iter().any(|p| p.action == a),
+                "{a} is not refused to agents"
+            );
+        }
+        for p in refused {
             let (status, body) = srv
                 .send(p.method, &concrete(p.path), &bot, serde_json::json!({}))
                 .await;
@@ -2233,11 +2260,7 @@ mod router_tests {
             );
             checked += 1;
         }
-        assert_eq!(
-            checked,
-            AGENT_FORBIDDEN_ACTIONS.len(),
-            "every action has a route"
-        );
+        assert!(checked > 40, "only {checked} routes checked");
         let denied = srv
             .events("bot")
             .into_iter()
@@ -2298,7 +2321,7 @@ mod router_tests {
     #[tokio::test]
     async fn agent_approval_needs_an_assessment_and_shows_it_on_the_pr() {
         let srv = enforced_server().await;
-        open_pr_record(&srv.state, "pr-bot-1");
+        open_pr_record(&srv.state, "pr-bot-1", "alice");
         let bot = token_with(&srv.state, "bot", Role::Approver, true, None);
         let path = "/api/prs/pr-bot-1/approve";
 
@@ -2323,9 +2346,9 @@ mod router_tests {
             .send("GET", "/api/prs/pr-bot-1", &bot, serde_json::json!({}))
             .await;
         assert_eq!(s, S::OK);
-        assert_eq!(pr["approvals"], serde_json::json!(["bot"]));
+        assert_eq!(pr["approvals"], serde_json::json!(["agent:bot"]));
         let detail = &pr["approvals_detail"][0];
-        assert_eq!(detail["approver"], "bot");
+        assert_eq!(detail["approver"], "agent:bot");
         assert_eq!(detail["agent"], true);
         assert_eq!(detail["assessment"]["risk"], "medium");
         assert_eq!(detail["assessment"]["factors"][0]["name"], "downstream");
@@ -2339,6 +2362,60 @@ mod router_tests {
             .await;
         assert_eq!(pr["approvals_detail"][1]["agent"], false);
         assert!(pr["approvals_detail"][1].get("assessment").is_none());
+    }
+
+    /// A check-in that opens no PR goes unreviewed, so an agent token may not make one; and
+    /// nobody may name main or a branch shape IceAge itself uses.
+    #[tokio::test]
+    async fn checkin_refuses_unreviewed_agent_builds_and_reserved_branches() {
+        let srv = enforced_server().await;
+        let agent = token_with(&srv.state, "fixer", Role::Engineer, true, None);
+        let person = token_for(&srv.state, "erin", Role::Engineer);
+        let path = "/api/catalogs/c1/tables/mart.daily/checkin";
+        let base = serde_json::json!({"version": "1", "kind": "sql", "entrypoint": "q.sql"});
+        let with = |extra: serde_json::Value| {
+            let mut b = base.clone();
+            b.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let (s, b) = srv
+            .send(
+                "POST",
+                path,
+                &agent,
+                with(serde_json::json!({"open_pr": false})),
+            )
+            .await;
+        assert_eq!(s, S::FORBIDDEN, "{b}");
+        for name in [
+            "main", "MAIN", "pr_7", "PR_7", "sched_x", "integ_x", "try_x", "canary_x",
+        ] {
+            let (s, b) = srv
+                .send(
+                    "POST",
+                    path,
+                    &person,
+                    with(serde_json::json!({"branch_name": name})),
+                )
+                .await;
+            assert_eq!(s, S::BAD_REQUEST, "{name}: {b}");
+            assert!(
+                b["error"].as_str().unwrap().contains("reserved"),
+                "{name}: {b}"
+            );
+        }
+        // Past the refusals the request reaches the catalog lookup, which this server lacks.
+        let (s, b) = srv
+            .send(
+                "POST",
+                path,
+                &person,
+                with(serde_json::json!({"branch_name": "fix_cents"})),
+            )
+            .await;
+        assert_eq!(s, S::NOT_FOUND, "{b}");
     }
 
     #[tokio::test]
@@ -2412,6 +2489,10 @@ mod router_tests {
         assert!(token_limit_refusal(true, None, merge).is_some());
         assert!(token_limit_refusal(false, None, merge).is_none());
         assert!(token_limit_refusal(true, None, approve).is_none());
+        let import = pol("POST", "/api/gitops/import");
+        assert!(token_limit_refusal(true, None, import).is_some());
+        let plan = pol("POST", "/api/gitops/plan");
+        assert!(token_limit_refusal(true, None, plan).is_none());
         let scopes = vec!["pr.approve".to_string()];
         assert!(token_limit_refusal(false, Some(&scopes), approve).is_none());
         assert!(token_limit_refusal(false, Some(&scopes), merge).is_some());

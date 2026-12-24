@@ -21,6 +21,17 @@ impl AuthenticatedUser {
         &self.0.subject
     }
 
+    /// The name recorded as a PR's author or approver. An agent token's is prefixed `agent:`,
+    /// so the rules for agent-written PRs and for independent approval see it as an agent
+    /// whatever the token is called.
+    pub fn actor_name(&self) -> String {
+        if self.0.agent && !iceage_core::guardrails::is_agent_author(&self.0.subject) {
+            format!("agent:{}", self.0.subject)
+        } else {
+            self.0.subject.clone()
+        }
+    }
+
     pub fn role(&self) -> Role {
         self.0.role
     }
@@ -152,12 +163,12 @@ pub fn resolve_approver(
         .filter(|s| !s.is_empty());
     let credentialed = matches!(user.auth_method.as_str(), "pat" | "bootstrap_token");
     match requested {
-        Some(name) if credentialed && name != user.subject => Err(ApiError::forbidden(format!(
+        Some(name) if credentialed && name != user.subject && name != user.actor_name() => Err(ApiError::forbidden(format!(
             "approver {name:?} does not match the authenticated identity {:?}; approvals are recorded under the caller",
             user.subject
         ))),
         Some(name) if !credentialed => Ok(name),
-        _ => Ok(user.subject.clone()),
+        _ => Ok(user.actor_name()),
     }
 }
 

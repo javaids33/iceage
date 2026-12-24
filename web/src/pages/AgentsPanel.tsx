@@ -379,7 +379,7 @@ export function AgentsPanel({ notify }: AgentsPanelProps) {
                     <td className="mono text-sm">{r.skill}</td>
                     <td className="mono text-sm">{r.model}</td>
                     <td>
-                      <span className={`pill ${r.status === 'ok' ? 'pill-green' : 'pill-red'}`} title={r.error ?? ''}>
+                      <span className={`pill ${r.status === 'ok' ? 'pill-green' : r.status === 'running' ? 'pill-yellow' : 'pill-red'}`} title={r.error ?? ''}>
                         {r.status}
                       </span>
                     </td>

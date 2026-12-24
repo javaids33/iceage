@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 use iceage_cicd::canary::CanaryOutcome;
 use iceage_core::bundle::{Bundle, MANIFEST_FILE};
+use iceage_core::sql_guard::validate_input_only_query;
 use iceage_core::{IceAgeError, Result};
 use iceage_storage::watch_store::{WatchVerdictRecord, WatchedTableRecord};
 
@@ -342,12 +343,7 @@ impl AgentConfig {
             return bad("model must be a model id of 1-200 characters without spaces".into());
         }
         if let Some(b) = &self.base_url {
-            let ok = url::Url::parse(b)
-                .map(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
-                .unwrap_or(false);
-            if !ok {
-                return bad(format!("base_url must be an http(s) URL, not {b:?}"));
-            }
+            check_base_url(b, self.has_key_source())?;
         } else if self.provider == "openai_compatible" {
             return bad(
                 "openai_compatible needs base_url, for example http://127.0.0.1:11434/v1".into(),
@@ -361,6 +357,13 @@ impl AgentConfig {
             if !ok {
                 return bad(format!(
                     "api_key_env must name an environment variable such as ANTHROPIC_API_KEY, not {env:?}"
+                ));
+            }
+            if !key_env_allowed(env) {
+                return bad(format!(
+                    "api_key_env {env:?} is not a variable agents may read: use {}, a name that \
+                     starts with ICEAGE_AGENT_, or list it in ICEAGE_AGENT_KEY_ENVS on the server",
+                    KEY_ENVS.join(", ")
                 ));
             }
         }
@@ -391,7 +394,7 @@ impl AgentConfig {
         Ok(())
     }
 
-    fn has_key_source(&self) -> bool {
+    pub fn has_key_source(&self) -> bool {
         self.api_key.is_some() || self.api_key_env.is_some()
     }
 
@@ -445,6 +448,147 @@ impl AgentConfig {
     }
 }
 
+/// Environment variables an agent configuration may name as its key. An admin choosing any
+/// variable could send the server's other secrets (cloud credentials, the signing key) to a
+/// provider URL they also choose.
+pub const KEY_ENVS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OLLAMA_API_KEY"];
+
+fn key_env_allowed(env: &str) -> bool {
+    KEY_ENVS.contains(&env)
+        || env.starts_with("ICEAGE_AGENT_")
+        || std::env::var("ICEAGE_AGENT_KEY_ENVS")
+            .map(|v| v.split(',').any(|x| x.trim() == env))
+            .unwrap_or(false)
+}
+
+/// A provider URL the server may call. Refused: anything but http(s); cloud metadata and
+/// link-local or unspecified addresses; and plain http to a public host when a key would be sent
+/// (the key would cross the network in the clear). Plain http stays allowed for loopback, private
+/// addresses and single-label hosts (a local or in-cluster model server).
+pub fn check_base_url(b: &str, sends_key: bool) -> Result<()> {
+    let bad = |m: String| Err(IceAgeError::InvalidInput(m));
+    let Ok(u) = url::Url::parse(b) else {
+        return bad(format!("base_url must be an http(s) URL, not {b:?}"));
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return bad(format!("base_url must be an http(s) URL, not {b:?}"));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return bad("base_url must not carry credentials; use api_key or api_key_env".into());
+    }
+    let (internal, private) = match u.host() {
+        None => return bad(format!("base_url must name a host, not {b:?}")),
+        Some(url::Host::Ipv4(ip)) => ip_class(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => ip_class(std::net::IpAddr::V6(ip)),
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            (
+                d == "metadata"
+                    || d == "metadata.google.internal"
+                    || d.ends_with(".internal.metadata"),
+                d == "localhost" || d.ends_with(".localhost") || !d.contains('.'),
+            )
+        }
+    };
+    if internal {
+        return bad(format!(
+            "base_url {b:?} is a metadata or link-local address, which a model provider never is"
+        ));
+    }
+    if u.scheme() == "http" && sends_key && !private {
+        return bad(format!(
+            "base_url {b:?} is plain http to a public host: the API key would be sent in the clear; use https"
+        ));
+    }
+    Ok(())
+}
+
+/// `(internal, private)` for one address. Internal: metadata services, link-local and
+/// unspecified addresses, which no model provider uses; the call is refused. Private: loopback
+/// and private ranges, where plain http is allowed. IPv4-mapped and NAT64 IPv6 addresses are
+/// judged as the IPv4 address inside them.
+pub fn ip_class(ip: std::net::IpAddr) -> (bool, bool) {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    const V4_METADATA: [Ipv4Addr; 2] = [
+        Ipv4Addr::new(100, 100, 100, 200), // Alibaba Cloud metadata
+        Ipv4Addr::new(168, 63, 129, 16),   // Azure host services
+    ];
+    const V6_METADATA: [Ipv6Addr; 1] = [
+        Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), // AWS IMDS over IPv6
+    ];
+    match ip {
+        IpAddr::V4(v4) => (
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || V4_METADATA.contains(&v4),
+            v4.is_loopback() || v4.is_private(),
+        ),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_class(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            let o = v6.octets();
+            // NAT64 (64:ff9b::/96) and the deprecated IPv4-compatible form (::a.b.c.d).
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                || (seg[..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified())
+            {
+                return ip_class(IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15])));
+            }
+            // 6to4 (2002:a.b.c.d::/48) carries the IPv4 address in its next 32 bits.
+            if seg[0] == 0x2002 {
+                return ip_class(IpAddr::V4(Ipv4Addr::new(o[2], o[3], o[4], o[5])));
+            }
+            // Local-use NAT64 (64:ff9b:1::/48) embeds IPv4 by prefix length; no provider is there.
+            if seg[..3] == [0x64, 0xff9b, 1] {
+                return (true, false);
+            }
+            (
+                v6.is_unspecified() || (seg[0] & 0xffc0) == 0xfe80 || V6_METADATA.contains(&v6),
+                v6.is_loopback() || (seg[0] & 0xfe00) == 0xfc00,
+            )
+        }
+    }
+}
+
+/// Resolve a provider host name once and check every address it gives, so a name cannot point
+/// at a metadata service, and plain http with a key cannot reach a public address under a local
+/// looking name. The call then connects only to these addresses (no second lookup to rebind).
+async fn checked_addrs(
+    u: &url::Url,
+    sends_key: bool,
+) -> std::result::Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
+    let Some(url::Host::Domain(host)) = u.host() else {
+        return Ok(None);
+    };
+    let port = u.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("could not resolve {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{host} resolved to no address"));
+    }
+    for a in &addrs {
+        let (internal, private) = ip_class(a.ip());
+        if internal {
+            return Err(format!(
+                "{host} resolves to {}, a metadata or link-local address",
+                a.ip()
+            ));
+        }
+        if u.scheme() == "http" && sends_key && !private {
+            return Err(format!(
+                "{host} resolves to the public address {}: the API key would be sent in the \
+                 clear; use https",
+                a.ip()
+            ));
+        }
+    }
+    Ok(Some((host.to_string(), addrs)))
+}
+
 // ---- the model call --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
@@ -477,6 +621,57 @@ fn provider_error(cfg: &AgentConfig, key: Option<&str>, msg: String) -> IceAgeEr
     ))
 }
 
+/// Largest provider reply read. A reply is a few kilobytes of JSON; more is refused, not buffered.
+pub const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// One model call at a time in this server: the daily token limit is checked and the call
+/// recorded while this is held, so calls that all passed the check cannot together overrun it.
+static CALL_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Wait for the model-call slot. Hold the guard until the call's tokens are recorded.
+pub async fn call_slot() -> tokio::sync::MutexGuard<'static, ()> {
+    CALL_SLOT.lock().await
+}
+
+/// About how many tokens the prompt is (3 characters a token).
+pub fn estimate_prompt_tokens(system: &str, user: &str) -> i64 {
+    ((system.len() + user.len()) / 3) as i64
+}
+
+/// The most one call can cost: its prompt and the longest reply allowed.
+pub fn call_reservation(cfg: &AgentConfig, system: &str, user: &str) -> i64 {
+    estimate_prompt_tokens(system, user) + i64::from(cfg.max_output_tokens)
+}
+
+/// A call's largest possible cost: its estimated prompt plus the whole output budget.
+fn full_reservation(cfg: &AgentConfig, system: &str, user: &str) -> (i64, i64) {
+    (
+        estimate_prompt_tokens(system, user),
+        i64::from(cfg.max_output_tokens),
+    )
+}
+
+/// [`complete`], with the tokens to count against the daily limit whatever happened: the
+/// provider's own counts when it sent them (a reply cut off at its limit was still paid for);
+/// the whole budget when the request may have reached the provider but no counts came back;
+/// else the prompt's estimated size.
+pub async fn complete_counted(
+    cfg: &AgentConfig,
+    key: Option<&str>,
+    system: &str,
+    user: &str,
+) -> (Result<LlmReply>, (i64, i64)) {
+    let fallback = (estimate_prompt_tokens(system, user), 0);
+    match complete_inner(cfg, key, system, user).await {
+        Ok(r) => {
+            let t = (r.input_tokens, r.output_tokens);
+            (Ok(r), t)
+        }
+        Err((e, Some(t))) if t != (0, 0) => (Err(e), t),
+        Err((e, _)) => (Err(e), fallback),
+    }
+}
+
 /// One request to the configured provider: a system prompt and one user message.
 pub async fn complete(
     cfg: &AgentConfig,
@@ -484,11 +679,51 @@ pub async fn complete(
     system: &str,
     user: &str,
 ) -> Result<LlmReply> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(cfg.request_timeout_secs))
-        .build()
-        .map_err(|e| provider_error(cfg, key, e.to_string()))?;
+    complete_inner(cfg, key, system, user)
+        .await
+        .map_err(|(e, _)| e)
+}
+
+/// A provider's error reply, reduced to what is safe to store and show: the status and the
+/// provider's own short message, never the raw body (it can echo the prompt or a key).
+fn error_summary(status: u16, body: &[u8]) -> String {
+    let msg = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+        v.pointer("/error/message")
+            .or_else(|| v.get("error"))
+            .or_else(|| v.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    match msg {
+        Some(m) => format!(
+            "HTTP {status}: {}",
+            clip(&iceage_core::security::redact_secrets(&m), 200)
+        ),
+        None => format!("HTTP {status}"),
+    }
+}
+
+async fn complete_inner(
+    cfg: &AgentConfig,
+    key: Option<&str>,
+    system: &str,
+    user: &str,
+) -> std::result::Result<LlmReply, (IceAgeError, Option<(i64, i64)>)> {
+    let fail = |m: String| (provider_error(cfg, key, m), None);
     let base = cfg.base_url();
+    // Checked again here, not only when the config was saved: the URL and what its name resolves
+    // to are judged at the moment of the call.
+    check_base_url(&base, key.is_some()).map_err(|e| (e, None))?;
+    let parsed = url::Url::parse(&base).map_err(|e| fail(e.to_string()))?;
+    let pinned = checked_addrs(&parsed, key.is_some()).await.map_err(fail)?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(cfg.request_timeout_secs))
+        // A redirect would carry the key to a host nobody configured.
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addrs)) = &pinned {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    let client = builder.build().map_err(|e| fail(e.to_string()))?;
     let kind = cfg.provider.as_str();
     let req = if kind == "ollama" {
         // Ollama's default context window is small (4,096 tokens on our test machine) and it
@@ -544,25 +779,57 @@ pub async fn complete(
         }
         r
     };
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| provider_error(cfg, key, e.without_url().to_string()))?;
+    let mut resp = req.send().await.map_err(|e| {
+        // Once the request may have reached the provider (anything but a failed connect),
+        // the provider may have spent up to the full output budget: count all of it.
+        let spent = (!e.is_connect()).then(|| full_reservation(cfg, system, user));
+        (provider_error(cfg, key, e.without_url().to_string()), spent)
+    })?;
+    let sent_fail = |m: String| {
+        (
+            provider_error(cfg, key, m),
+            Some(full_reservation(cfg, system, user)),
+        )
+    };
     let status = resp.status();
-    let text = resp
-        .text()
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| provider_error(cfg, key, e.without_url().to_string()))?;
-    if !status.is_success() {
-        return Err(provider_error(
-            cfg,
-            key,
-            format!("HTTP {}: {}", status.as_u16(), text),
-        ));
+        .map_err(|e| sent_fail(e.without_url().to_string()))?
+    {
+        if body.len() + chunk.len() > MAX_REPLY_BYTES {
+            return Err(sent_fail(format!(
+                "the reply is larger than {MAX_REPLY_BYTES} bytes; refused"
+            )));
+        }
+        body.extend_from_slice(&chunk);
     }
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|e| provider_error(cfg, key, format!("reply is not JSON: {e}")))?;
-    parse_provider_reply(&v, kind).map_err(|m| provider_error(cfg, key, m))
+    if status.is_redirection() {
+        return Err(fail(format!(
+            "HTTP {}: the provider answered with a redirect, which is not followed",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        return Err(fail(error_summary(status.as_u16(), &body)));
+    }
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|e| sent_fail(format!("reply is not JSON: {e}")))?;
+    parse_provider_reply(&v, kind).map_err(|m| {
+        let used = reply_usage(&v, kind);
+        (provider_error(cfg, key, m), Some(used))
+    })
+}
+
+/// Token counts a provider reply reports, `(0, 0)` when it reports none.
+fn reply_usage(v: &Value, kind: &str) -> (i64, i64) {
+    let n = |p: &str| v.pointer(p).and_then(Value::as_i64).unwrap_or(0);
+    match kind {
+        "anthropic" => (n("/usage/input_tokens"), n("/usage/output_tokens")),
+        "ollama" => (n("/prompt_eval_count"), n("/eval_count")),
+        _ => (n("/usage/prompt_tokens"), n("/usage/completion_tokens")),
+    }
 }
 
 /// A context window for Ollama that holds the prompt and the reply: about 3 characters a token,
@@ -811,8 +1078,12 @@ pub fn impact_floor(c: &CanaryOutcome) -> Impact {
 #[derive(Debug, Clone, Serialize)]
 pub struct DependentFacts {
     pub fqn: String,
+    /// The upstream table (one of the PR's targets) it reads.
+    pub upstream_table: String,
     /// The input alias through which it reads the upstream table.
     pub alias: String,
+    /// Every input alias of its bundle: a proposed fix may read these and nothing else.
+    pub input_aliases: Vec<String>,
     pub kind: String,
     /// SQL of its single entrypoint, when the code is SQL.
     pub sql: Option<String>,
@@ -882,6 +1153,9 @@ pub fn canary_reason(d: &DependentFacts) -> String {
 }
 
 /// What the coordinate skill is sent.
+/// Most characters of a dependent's SQL put in the prompt.
+const MAX_PROMPT_SQL_CHARS: usize = 20_000;
+
 pub fn coordinate_input(
     upstream_fqn: &str,
     pr_number: i64,
@@ -901,9 +1175,10 @@ pub fn coordinate_input(
         "upstream_changes": upstream_changes,
         "dependents": deps.iter().map(|d| json!({
             "fqn": d.fqn,
+            "reads_upstream_table": d.upstream_table,
             "reads_upstream_as": format!("{{{{{}}}}}", d.alias),
             "kind": d.kind,
-            "sql": d.sql,
+            "sql": d.sql.as_deref().map(|q| clip(q, MAX_PROMPT_SQL_CHARS)),
             "canary": d.canary.as_ref().map(canary_for_model),
             "canary_error": d.canary_error,
             "least_impact_the_canary_shows": d.floor,
@@ -995,7 +1270,13 @@ pub fn parse_coordination(
                             .to_string(),
                     ),
                 ),
-                Some(s) => (Some(s), None),
+                // The model read the upstream PR's own words; a fix that reads anything but the
+                // table's declared inputs (another table, a file, the engine) is refused before
+                // IceAge builds it.
+                Some(s) => match validate_input_only_query(&s, &d.input_aliases) {
+                    Ok(()) => (Some(s), None),
+                    Err(e) => (None, Some(e.to_string())),
+                },
             };
             DependentAssessment {
                 fqn: d.fqn.clone(),
@@ -1262,6 +1543,47 @@ mod tests {
         assert!(no_key.validate(&skills).is_err());
         no_key.api_key_env = Some("OPENAI_API_KEY".into());
         no_key.validate(&skills).unwrap();
+        // Not any variable: the server's other secrets stay out of reach.
+        for env in [
+            "AWS_SECRET_ACCESS_KEY",
+            "ICEAGE_SIGNING_KEY",
+            "DATABASE_PASSWORD",
+        ] {
+            no_key.api_key_env = Some(env.into());
+            assert!(no_key.validate(&skills).is_err(), "{env}");
+        }
+        no_key.api_key_env = Some("ICEAGE_AGENT_OPENAI_KEY".into());
+        no_key.validate(&skills).unwrap();
+
+        // Provider URLs: no metadata or link-local hosts, no key over plain http to a public host.
+        for (url, key, ok) in [
+            ("http://169.254.169.254/latest", false, false),
+            ("http://metadata.google.internal/v1", false, false),
+            ("http://[fe80::1]:11434", false, false),
+            ("http://0.0.0.0:11434", false, false),
+            ("http://user:pw@127.0.0.1:11434", false, false),
+            ("http://api.example.com/v1", true, false),
+            ("https://api.example.com/v1", true, true),
+            ("http://10.0.0.5:11434", true, true),
+            ("http://ollama:11434", true, true),
+            ("http://localhost:11434", true, true),
+            ("http://api.example.com/v1", false, true),
+            // Metadata addresses however they are written.
+            ("http://[::ffff:169.254.169.254]/", false, false),
+            ("http://[::ffff:a9fe:a9fe]/", false, false),
+            ("http://[64:ff9b::a9fe:a9fe]/", false, false),
+            ("http://[fd00:ec2::254]/", false, false),
+            ("http://100.100.100.200/", false, false),
+            ("http://168.63.129.16/", false, false),
+            ("http://[::ffff:10.0.0.5]:11434", true, true),
+            ("http://[fd12::5]:11434", true, true),
+            ("http://[::a9fe:a9fe]/", false, false),
+            ("http://[2002:a9fe:a9fe::1]/", false, false),
+            ("http://[64:ff9b:1::a9fe:a9fe]/", false, false),
+            ("http://[2002:0a00:0005::1]:11434", true, true),
+        ] {
+            assert_eq!(check_base_url(url, key).is_ok(), ok, "{url} key={key}");
+        }
 
         // Timeout: 300 s unless set, and kept between 30 s and an hour. Thinking is off unless asked.
         assert_eq!(c.request_timeout_secs, 300);
@@ -1278,6 +1600,42 @@ mod tests {
         assert!(agents_forbidden_from(Some("off")));
         assert!(!agents_forbidden_from(Some("on")));
         assert!(!agents_forbidden_from(None));
+    }
+
+    /// A name is judged by what it resolves to at call time, and the call is pinned to it.
+    #[tokio::test]
+    async fn provider_names_are_resolved_and_checked_before_the_call() {
+        let u = url::Url::parse("http://localhost:11434").unwrap();
+        let (host, addrs) = checked_addrs(&u, true).await.unwrap().unwrap();
+        assert_eq!(host, "localhost");
+        assert!(addrs.iter().all(|a| a.ip().is_loopback()));
+        let ip = url::Url::parse("http://127.0.0.1:11434").unwrap();
+        assert!(
+            checked_addrs(&ip, true).await.unwrap().is_none(),
+            "an IP needs no lookup"
+        );
+        let nowhere = url::Url::parse("http://no-such-host.invalid:11434").unwrap();
+        assert!(checked_addrs(&nowhere, false).await.is_err());
+    }
+
+    #[test]
+    fn provider_errors_keep_the_status_and_message_not_the_body() {
+        // The provider's own message is kept, clipped; the rest of the body (which can echo the
+        // prompt) is not.
+        let body = br#"{"error": {"message": "invalid x-api-key", "echo": "SELECT salary FROM hr.payroll"}}"#;
+        let s = error_summary(401, body);
+        assert_eq!(s, "HTTP 401: invalid x-api-key");
+        assert_eq!(
+            error_summary(502, b"<html>gateway SELECT secret</html>"),
+            "HTTP 502"
+        );
+        // A cut-off reply still reports what it cost.
+        let cut = json!({"stop_reason": "max_tokens", "content": [],
+                         "usage": {"input_tokens": 900, "output_tokens": 4000}});
+        assert!(parse_provider_reply(&cut, "anthropic").is_err());
+        assert_eq!(reply_usage(&cut, "anthropic"), (900, 4000));
+        let oa = json!({"usage": {"prompt_tokens": 10, "completion_tokens": 3}});
+        assert_eq!(reply_usage(&oa, "openai"), (10, 3));
     }
 
     #[test]
@@ -1360,7 +1718,9 @@ mod tests {
     fn dep(fqn: &str, c: CanaryOutcome) -> DependentFacts {
         DependentFacts {
             fqn: fqn.into(),
+            upstream_table: "raw.payments".into(),
             alias: "src".into(),
+            input_aliases: vec!["src".into(), "fx".into()],
             kind: "sql".into(),
             sql: Some("SELECT amount FROM {{src}}".into()),
             entrypoint: Some("main.sql".into()),
@@ -1424,6 +1784,30 @@ mod tests {
              "fix_sql": "SELECT amount / 100.0 AS amount FROM {{src}}"}
         ]});
         assert!(parse_coordination(&changed, &deps).0[1].fix_sql.is_some());
+        // A fix that reads past the table's inputs is refused before anything builds it: here a
+        // table the upstream PR's description might have asked for, a file and Java reflection.
+        for bad in [
+            "SELECT p.amount / 100.0 AS amount FROM {{src}} p JOIN hr.payroll h ON true",
+            "SELECT amount FROM {{src}} UNION ALL SELECT secret FROM parquet.`s3://b/k`",
+            "SELECT reflect('java.lang.System', 'getenv', 'X') AS amount FROM {{src}}",
+        ] {
+            let v =
+                json!({"dependents": [{"fqn": "mart.cents", "impact": "breaks", "fix_sql": bad}]});
+            let out = parse_coordination(&v, &deps).0;
+            assert!(out[1].fix_sql.is_none(), "{bad}");
+            assert!(
+                out[1]
+                    .fix_refused
+                    .as_deref()
+                    .is_some_and(|r| r.contains("reads more than its inputs")),
+                "{:?}",
+                out[1].fix_refused
+            );
+        }
+        // Another declared input of the same table is fine.
+        let v = json!({"dependents": [{"fqn": "mart.cents", "impact": "breaks",
+            "fix_sql": "SELECT s.amount * f.rate AS amount FROM {{src}} s JOIN {{fx}} f ON true"}]});
+        assert!(parse_coordination(&v, &deps).0[1].fix_sql.is_some());
         assert_eq!(a[2].impact, Impact::None);
         assert!(a[2].fix_sql.is_none());
         assert_eq!(a[3].impact, Impact::None);

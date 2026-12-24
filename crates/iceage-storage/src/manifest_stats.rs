@@ -43,6 +43,12 @@ pub struct SnapshotChanges {
     pub added: Vec<FileStats>,
     pub deleted: Vec<FileStats>,
     pub manifest_bytes: u64,
+    /// Row-level delete files (position or equality) the snapshot added.
+    pub added_delete_files: usize,
+    /// Entries that change the table but are not data files this snapshot added or removed:
+    /// delete files it removed, and entries in manifests it wrote that are marked added or
+    /// deleted under another snapshot's id.
+    pub unattributed_entries: usize,
 }
 
 fn kv_records(df: &[(String, Value)], name: &str) -> Vec<(i32, Value)> {
@@ -144,22 +150,29 @@ pub async fn read_snapshot_changes(
 ) -> Result<SnapshotChanges> {
     let mut out = SnapshotChanges::default();
     for m in read_manifest_list(router, snap).await? {
-        if m.content != 0 {
-            continue;
-        }
+        // A manifest an earlier snapshot wrote records none of this snapshot's changes.
         if m.added_snapshot_id.is_some_and(|id| id != snap.snapshot_id) {
             continue;
         }
+        let written_here = m.added_snapshot_id == Some(snap.snapshot_id);
         let bytes = router.get_bytes(&m.manifest_path).await?;
         out.manifest_bytes += bytes.len() as u64;
         for e in parse_manifest_stats(&bytes, m.added_snapshot_id)? {
-            if e.content != 0 || e.snapshot_id != Some(snap.snapshot_id) {
+            if e.status != STATUS_ADDED && e.status != STATUS_DELETED {
                 continue;
             }
-            match e.status {
-                STATUS_ADDED => out.added.push(e),
-                STATUS_DELETED => out.deleted.push(e),
-                _ => {}
+            if e.snapshot_id != Some(snap.snapshot_id) {
+                // In a manifest this snapshot wrote, an added or deleted entry belongs to it.
+                if written_here {
+                    out.unattributed_entries += 1;
+                }
+                continue;
+            }
+            match (m.content != 0 || e.content != 0, e.status) {
+                (true, STATUS_ADDED) => out.added_delete_files += 1,
+                (true, _) => out.unattributed_entries += 1,
+                (false, STATUS_ADDED) => out.added.push(e),
+                (false, _) => out.deleted.push(e),
             }
         }
     }

@@ -2082,12 +2082,14 @@ async fn cmd_pr(state: &AppState, cli: &Cli, action: &PrCommands) -> Result<()> 
             });
         }
         PrCommands::Merge { id } => {
-            if let Some(open) = state.db.get_pull_request(id)? {
-                iceage_cicd::input_pins::check_pinned_inputs(&state.db, cicd_ctx.rest, &open)
-                    .await?;
-            }
+            // merge_pr checks input pins and resolves the notices the PR answered.
             let pr = merge_pr(&cicd_ctx, id).await?;
-            iceage_cicd::input_pins::resolve_fixed_notices(&state.db, cicd_ctx.alerts, &pr.id)?;
+            // The server reads this key once to audit the merge; the CLI has no audit to write.
+            let _ = cicd_ctx.db.delete_kv(&format!(
+                "{}{}",
+                iceage_cicd::pr::RESOLVED_ON_MERGE_PREFIX,
+                pr.id
+            ));
             let val = serde_json::to_value(&pr)?;
             print_out(cli.json, &val, || {
                 println!("Merged PR #{} onto main", pr.number);
@@ -2936,6 +2938,7 @@ async fn cmd_guardrails(state: &AppState, cli: &Cli, action: &GuardrailCommands)
                     approvals,
                     schema_change_approved: false,
                     author: Some(pr.author.clone()),
+                    requested_by: None,
                 },
             )?;
             let val = serde_json::to_value(&report)?;

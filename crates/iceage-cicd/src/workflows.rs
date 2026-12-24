@@ -662,6 +662,7 @@ impl WorkflowEngine {
                         approvals: ctx.approvals.clone(),
                         schema_change_approved: !ctx.approvals.is_empty(),
                         author: ctx.author.clone(),
+                        requested_by: None,
                     },
                 )?;
 

@@ -160,6 +160,11 @@ pub struct WatchContract {
     /// Appends absorbed before learned rules (S1-S3 and learned F5) apply.
     #[serde(default = "default_warmup")]
     pub warmup_appends: usize,
+    /// Hold every `replace`, even one whose totals, null counts and bounds all match. Metadata
+    /// cannot show that the values inside those bounds are unchanged (a rewrite that swaps
+    /// values within the old range passes), so a consumer that cannot accept that sets this.
+    #[serde(default)]
+    pub hold_replace: bool,
 }
 
 fn default_warmup() -> usize {
@@ -180,6 +185,46 @@ impl WatchContract {
             .map_err(|e| IceAgeError::InvalidInput(format!("invalid watch contract: {e}")))?;
         if c.warmup_appends == 0 && v.get("warmup_appends").is_none() {
             c.warmup_appends = default_warmup();
+        }
+        for (col, r) in &c.ranges {
+            let bad = |x: Option<f64>| x.is_some_and(|x| !x.is_finite());
+            if bad(r.min) || bad(r.max) {
+                return Err(IceAgeError::InvalidInput(format!(
+                    "invalid watch contract: the range of {col} must be finite numbers"
+                )));
+            }
+            if r.min.is_none() && r.max.is_none() {
+                return Err(IceAgeError::InvalidInput(format!(
+                    "invalid watch contract: the range of {col} has neither min nor max"
+                )));
+            }
+            if let (Some(lo), Some(hi)) = (r.min, r.max) {
+                if lo > hi {
+                    return Err(IceAgeError::InvalidInput(format!(
+                        "invalid watch contract: the range of {col} has min {lo} above max {hi}"
+                    )));
+                }
+            }
+        }
+        if let Some((col, _)) = c.allowed_values.iter().find(|(_, v)| v.is_empty()) {
+            return Err(IceAgeError::InvalidInput(format!(
+                "invalid watch contract: the declared values of {col} are empty"
+            )));
+        }
+        // A column with declared ranges or values is read, whether or not it is listed.
+        if !c.used_columns.is_empty() {
+            let declared: Vec<String> = c
+                .ranges
+                .keys()
+                .chain(c.allowed_values.keys())
+                .filter(|k| !c.used_columns.contains(k))
+                .cloned()
+                .collect();
+            for k in declared {
+                if !c.used_columns.contains(&k) {
+                    c.used_columns.push(k);
+                }
+            }
         }
         Ok(c)
     }
@@ -264,12 +309,30 @@ impl WatchState {
             .used_columns
             .iter()
             .chain(contract.key.iter())
+            .chain(contract.ranges.keys())
+            .chain(contract.allowed_values.keys())
             .filter(|c| !schema.iter().any(|f| &f.name == *c))
             .collect();
         if !missing.is_empty() {
             return Err(IceAgeError::InvalidInput(format!(
                 "the contract names columns the table does not have: {missing:?}"
             )));
+        }
+        for f in schema {
+            if contract.ranges.contains_key(&f.name) && !is_numeric(&f.field_type) {
+                return Err(IceAgeError::InvalidInput(format!(
+                    "the contract declares a numeric range on {}, which is not a number column",
+                    f.name
+                )));
+            }
+            if contract.allowed_values.contains_key(&f.name)
+                && primitive_type_name(&f.field_type).as_deref() != Some("string")
+            {
+                return Err(IceAgeError::InvalidInput(format!(
+                    "the contract declares values on {}, which is not a string column",
+                    f.name
+                )));
+            }
         }
         Ok(st)
     }
@@ -305,9 +368,9 @@ impl WatchState {
                         .files
                         .iter()
                         .filter(|p| p.records > 0)
-                        .map(|p| {
-                            p.cols.get(&fid).and_then(|c| c.nulls).unwrap_or(0) as f64
-                                / p.records as f64
+                        .filter_map(|p| {
+                            let nulls = p.cols.get(&fid)?.nulls?;
+                            Some(nulls as f64 / p.records as f64)
                         })
                         .collect();
                     if !fr.is_empty() {
@@ -373,8 +436,8 @@ impl WatchState {
                         push_capped(self.base_upper.entry(*fid).or_default(), x);
                     }
                 }
-                if file.records > 0 {
-                    let frac = c.nulls.unwrap_or(0) as f64 / file.records as f64;
+                if let (true, Some(nulls)) = (file.records > 0, c.nulls) {
+                    let frac = nulls as f64 / file.records as f64;
                     push_capped(self.base_null_frac.entry(*fid).or_default(), frac);
                 }
             }
@@ -484,7 +547,20 @@ pub struct SnapshotInput<'a> {
     pub added: Vec<FileProfile>,
     pub deleted_files: usize,
     pub deleted_rows: i64,
+    /// The data files the snapshot removed, with their statistics: what a `replace` must account
+    /// for.
+    pub removed: Vec<FileProfile>,
+    /// Row-level delete files (position or equality) the snapshot added. They remove rows without
+    /// removing a data file.
+    pub added_delete_files: usize,
+    /// Manifest entries that change the table but are not data files this snapshot added or
+    /// removed: changes the judge cannot attribute.
+    pub unattributed_entries: usize,
 }
+
+/// Operations the judge knows. Any other label, or none, is judged by what the manifests show and
+/// reported as a blind spot.
+const KNOWN_OPERATIONS: &[&str] = &["append", "overwrite", "delete", "replace"];
 
 fn is_promotion(old: &Value, new: &Value) -> bool {
     let (Some(o), Some(n)) = (primitive_type_name(old), primitive_type_name(new)) else {
@@ -590,21 +666,44 @@ pub fn judge(state: &WatchState, contract: &WatchContract, s: &SnapshotInput) ->
         }
     }
 
-    // F2 / F6: what the snapshot removed.
+    // F9: what the judge cannot attribute. Judged by the manifests below all the same.
     let op = s.operation.unwrap_or("");
+    if !KNOWN_OPERATIONS.contains(&op) {
+        out.blind.push(finding(
+            "F9",
+            format!(
+                "unknown operation {:?}: judged by its manifests, but its intent is unknown",
+                s.operation.unwrap_or("none")
+            ),
+            None,
+        ));
+    }
+    if s.unattributed_entries > 0 {
+        out.blind.push(finding(
+            "F9",
+            format!(
+                "{} manifest entries change the table but are not data files this snapshot added \
+                 or removed (delete files removed, or entries under another snapshot's id)",
+                s.unattributed_entries
+            ),
+            None,
+        ));
+    }
+
+    // F2 / F6: what the snapshot removed.
     let added_rows: i64 = s.added.iter().map(|f| f.records).sum();
+    if s.added_delete_files > 0 {
+        out.facts.push(finding(
+            "F2",
+            format!(
+                "{} row-level delete files added: rows are removed without removing a data file",
+                s.added_delete_files
+            ),
+            None,
+        ));
+    }
     if op == "replace" {
-        match (s.parent_total_records, s.total_records) {
-            (Some(p), Some(t)) if p != t => out.facts.push(finding(
-                "F6",
-                format!("replace changed total records {p} -> {t}"),
-                None,
-            )),
-            (_, t) => out.notes.push(format!(
-                "replace (compaction): total records unchanged at {}",
-                t.map(|t| t.to_string()).unwrap_or_else(|| "?".into())
-            )),
-        }
+        judge_replace(state, contract.hold_replace, s, &cur, &mut out);
     } else if s.deleted_rows > 0 || op == "overwrite" || op == "delete" {
         out.facts.push(finding(
             "F2",
@@ -616,7 +715,8 @@ pub fn judge(state: &WatchState, contract: &WatchContract, s: &SnapshotInput) ->
         ));
     }
 
-    let appended = (op == "append" || op == "overwrite") && !s.added.is_empty();
+    // New data files are judged whatever the operation says (a `replace` is judged above).
+    let appended = op != "replace" && !s.added.is_empty();
     if !appended {
         return out;
     }
@@ -680,6 +780,17 @@ pub fn judge(state: &WatchState, contract: &WatchContract, s: &SnapshotInput) ->
             .filter_map(|p| p.cols.get(fid)?.upper.as_ref())
             .collect();
         if let Some(r) = contract.ranges.get(*name) {
+            if los
+                .iter()
+                .chain(his.iter())
+                .any(|b| !b.as_f64().is_some_and(f64::is_finite))
+            {
+                out.blind.push(finding(
+                    "F5",
+                    format!("{name}: a bound is not a finite number, so the declared range cannot be checked"),
+                    Some(name),
+                ));
+            }
             let nmin = los
                 .iter()
                 .filter_map(|b| b.as_f64())
@@ -820,7 +931,17 @@ pub fn judge(state: &WatchState, contract: &WatchContract, s: &SnapshotInput) ->
                 }
             }
         }
-        // S3: nulls.
+        // S3: nulls. A file without a null count for the column cannot be checked.
+        if s.added
+            .iter()
+            .any(|p| p.records > 0 && p.cols.get(fid).and_then(|c| c.nulls).is_none())
+        {
+            out.blind.push(finding(
+                "F7",
+                format!("no null count for used column {name}: its nulls cannot be checked"),
+                Some(name),
+            ));
+        }
         let recs: i64 = s.added.iter().map(|p| p.records).sum();
         let nulls: i64 = s
             .added
@@ -842,7 +963,7 @@ pub fn judge(state: &WatchState, contract: &WatchContract, s: &SnapshotInput) ->
     }
 
     // S1: volume.
-    if op == "append" {
+    if op == "append" && appended {
         let base: Vec<f64> = state.base_added_records.iter().map(|n| *n as f64).collect();
         if let Some(med) = median(&base) {
             let n = added_rows as f64;
@@ -856,6 +977,130 @@ pub fn judge(state: &WatchState, contract: &WatchContract, s: &SnapshotInput) ->
         }
     }
     out
+}
+
+/// A `replace` (compaction) rewrites files without changing the data. From metadata that can be
+/// checked, not proved: the totals and the rows added and removed must match, and for every used
+/// column the null count must match and the new files' bounds must lie within the removed files'
+/// bounds. A difference is a fact; statistics that are missing are a blind spot.
+fn judge_replace(
+    state: &WatchState,
+    hold_replace: bool,
+    s: &SnapshotInput,
+    cur: &BTreeMap<i32, (&str, &Value)>,
+    out: &mut Findings,
+) {
+    if let (Some(p), Some(t)) = (s.parent_total_records, s.total_records) {
+        if p != t {
+            out.facts.push(finding(
+                "F6",
+                format!("replace changed total records {p} -> {t}"),
+                None,
+            ));
+            return;
+        }
+    }
+    let added: i64 = s.added.iter().map(|f| f.records).sum();
+    let removed: i64 = s.removed.iter().map(|f| f.records).sum();
+    if added != removed {
+        out.facts.push(finding(
+            "F6",
+            format!("replace added {added} rows and removed {removed}"),
+            None,
+        ));
+        return;
+    }
+    let mut unchecked = Vec::new();
+    for fid in state.used.keys() {
+        let Some((name, _)) = cur.get(fid) else {
+            continue;
+        };
+        let col = |files: &[FileProfile]| -> Option<(i64, Option<BoundValue>, Option<BoundValue>)> {
+            let mut nulls = 0;
+            let (mut lo, mut hi): (Option<BoundValue>, Option<BoundValue>) = (None, None);
+            for f in files {
+                let c = f.cols.get(fid)?;
+                nulls += c.nulls?;
+                let all_null = c.values.is_some() && c.values == c.nulls;
+                if all_null {
+                    continue;
+                }
+                let (l, h) = (c.lower.clone()?, c.upper.clone()?);
+                if lo
+                    .as_ref()
+                    .is_none_or(|x| l.partial_cmp_same(x) == Some(std::cmp::Ordering::Less))
+                {
+                    lo = Some(l);
+                }
+                if hi
+                    .as_ref()
+                    .is_none_or(|x| h.partial_cmp_same(x) == Some(std::cmp::Ordering::Greater))
+                {
+                    hi = Some(h);
+                }
+            }
+            Some((nulls, lo, hi))
+        };
+        let (Some((an, alo, ahi)), Some((rn, rlo, rhi))) = (col(&s.added), col(&s.removed)) else {
+            unchecked.push(name.to_string());
+            continue;
+        };
+        if an != rn {
+            out.facts.push(finding(
+                "F6",
+                format!("replace changed the null count of {name}: {rn} -> {an}"),
+                Some(name),
+            ));
+        }
+        let below = matches!((&alo, &rlo), (Some(a), Some(r)) if a.partial_cmp_same(r) != Some(std::cmp::Ordering::Greater) && a != r);
+        let above = matches!((&ahi, &rhi), (Some(a), Some(r)) if a.partial_cmp_same(r) != Some(std::cmp::Ordering::Less) && a != r);
+        let appeared = alo.is_some() && rlo.is_none();
+        if below || above || appeared {
+            out.facts.push(finding(
+                "F6",
+                format!(
+                    "replace wrote {name} values outside the files it removed: [{}, {}] vs [{}, {}]",
+                    alo.as_ref().map(fmt_bound).unwrap_or_else(|| "none".into()),
+                    ahi.as_ref().map(fmt_bound).unwrap_or_else(|| "none".into()),
+                    rlo.as_ref().map(fmt_bound).unwrap_or_else(|| "none".into()),
+                    rhi.as_ref().map(fmt_bound).unwrap_or_else(|| "none".into()),
+                ),
+                Some(name),
+            ));
+        }
+    }
+    if !unchecked.is_empty() {
+        out.blind.push(finding(
+            "F6",
+            format!(
+                "replace: no statistics to check {} against the files it removed",
+                unchecked.join(", ")
+            ),
+            None,
+        ));
+    }
+    if out
+        .facts
+        .iter()
+        .chain(out.blind.iter())
+        .all(|f| f.rule != "F6")
+    {
+        if hold_replace {
+            out.blind.push(finding(
+                "F6",
+                format!(
+                    "replace: {added} rows rewritten; totals, null counts and bounds match, but \
+                     values inside the bounds cannot be checked and the contract holds every replace"
+                ),
+                None,
+            ));
+        } else {
+            out.notes.push(format!(
+                "replace (compaction): {added} rows rewritten; totals, null counts and bounds \
+                 match (values inside the bounds are not checked)"
+            ));
+        }
+    }
 }
 
 // ---- the table card ----------------------------------------------------------------------------
@@ -969,13 +1214,14 @@ pub fn build_card(w: &CardSubject, verdicts: &[CardVerdict]) -> Value {
         "recent_verdicts": recent,
         "rules": {
             "F1": "schema change of a used column, by field id (fact); promotions and unused columns are info",
-            "F2": "overwrite or delete removed live rows (fact)",
+            "F2": "overwrite or delete removed live rows, or row-level delete files were added (fact)",
             "F3": "history rewound, table replaced (fact) or expired unjudged (blind)",
             "F4": "duplicate key proven by pigeonhole on the key's bounds (fact)",
             "F5": "value outside a declared range or set, or a new string value (fact); a new numeric extreme without a declared range is info",
-            "F6": "compaction changed the row count (fact)",
+            "F6": "compaction changed the row count, a column's null count, or wrote values outside the files it removed (fact); no statistics to check (blind)",
             "F7": "used column without bounds (blind)",
             "F8": "pinned snapshot expired from the producer's metadata (fact)",
+            "F9": "an unknown operation, or manifest entries under another snapshot's id (blind)",
             "S1": "append volume outside 0.5-1.5x the median (signal)",
             "S2": "median file upper bound moved more than 5x (signal)",
             "S3": "null fraction up more than 20 points (signal)",
@@ -1095,6 +1341,9 @@ mod tests {
             added: files,
             deleted_files: 0,
             deleted_rows: 0,
+            removed: vec![],
+            added_delete_files: 0,
+            unattributed_entries: 0,
         }
     }
 
@@ -1296,6 +1545,151 @@ mod tests {
             .facts
             .iter()
             .any(|x| x.rule == "F2"));
+    }
+
+    /// A compaction keeps the rows: totals, rows, null counts and bounds are checked against the
+    /// files it removed, and what cannot be checked holds.
+    #[test]
+    fn a_replace_must_account_for_the_files_it_removed() {
+        let st = warm_state();
+        let sch = base_schema();
+        let rules = |f: &Findings, kind: &str| -> Vec<String> {
+            let v = match kind {
+                "fact" => &f.facts,
+                _ => &f.blind,
+            };
+            v.iter().map(|x| x.rule.clone()).collect()
+        };
+        let mut i = input(&sch, "replace", vec![file(300, 100, 480.0, "USD")]);
+        i.parent_total_records = Some(400);
+        i.total_records = Some(400);
+        i.removed = vec![file(300, 50, 480.0, "USD"), file(350, 50, 470.0, "USD")];
+        assert!(
+            !judge(&st, &contract(), &i).holds(),
+            "a real compaction passes"
+        );
+
+        // Same totals and rows, but the amounts were rewritten (x100): bounds leave the old ones.
+        i.added = vec![file(300, 100, 48_000.0, "USD")];
+        let f = judge(&st, &contract(), &i);
+        assert!(rules(&f, "fact").contains(&"F6".to_string()), "{f:?}");
+
+        // Same bounds, more nulls.
+        let mut nulled = file(300, 100, 480.0, "USD");
+        nulled.cols.get_mut(&3).unwrap().nulls = Some(40);
+        i.added = vec![nulled];
+        assert!(rules(&judge(&st, &contract(), &i), "fact").contains(&"F6".to_string()));
+
+        // No statistics on the removed files: cannot be checked, so it holds.
+        let mut bare = file(300, 100, 480.0, "USD");
+        bare.cols.clear();
+        i.added = vec![file(300, 100, 480.0, "USD")];
+        i.removed = vec![bare];
+        assert!(rules(&judge(&st, &contract(), &i), "blind").contains(&"F6".to_string()));
+
+        // Rows added and removed differ although the summary totals agree.
+        i.removed = vec![file(300, 60, 480.0, "USD")];
+        assert!(rules(&judge(&st, &contract(), &i), "fact").contains(&"F6".to_string()));
+
+        // Values swapped inside the old bounds look like a compaction: it passes, and its note
+        // says what was not checked, unless the contract holds every replace.
+        i.added = vec![file(300, 100, 480.0, "USD")];
+        i.removed = vec![file(300, 50, 480.0, "USD"), file(350, 50, 470.0, "USD")];
+        let f = judge(&st, &contract(), &i);
+        assert!(!f.holds());
+        assert!(f.notes.iter().any(|n| n.contains("not checked")), "{f:?}");
+        let strict = WatchContract {
+            hold_replace: true,
+            ..contract()
+        };
+        let f = judge(&st, &strict, &i);
+        assert!(
+            f.holds() && rules(&f, "blind").contains(&"F6".to_string()),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn row_deletes_unknown_operations_and_unattributed_entries_hold() {
+        let st = warm_state();
+        let sch = base_schema();
+        let mut a = input(&sch, "append", vec![file(300, 100, 480.0, "USD")]);
+        a.added_delete_files = 1;
+        assert!(judge(&st, &contract(), &a)
+            .facts
+            .iter()
+            .any(|x| x.rule == "F2"));
+
+        let mut u = input(&sch, "append", vec![file(300, 100, 480.0, "USD")]);
+        u.unattributed_entries = 2;
+        assert!(judge(&st, &contract(), &u)
+            .blind
+            .iter()
+            .any(|x| x.rule == "F9"));
+
+        // An unknown label is a blind spot, and its new files are judged all the same.
+        let mut odd = file(300, 100, 480.0, "USD");
+        odd.cols
+            .insert(1, col(BoundValue::Int(300), BoundValue::Int(309), 0, 100));
+        let f = judge(&st, &contract(), &input(&sch, "rewrite", vec![odd.clone()]));
+        assert!(f.blind.iter().any(|x| x.rule == "F9"), "{f:?}");
+        assert!(f.facts.iter().any(|x| x.rule == "F4"), "{f:?}");
+        // A file added under a "delete" label is judged too.
+        let f = judge(&st, &contract(), &input(&sch, "delete", vec![odd]));
+        assert!(f.facts.iter().any(|x| x.rule == "F4"), "{f:?}");
+    }
+
+    #[test]
+    fn missing_null_counts_and_non_finite_bounds_are_blind() {
+        let st = warm_state();
+        let sch = base_schema();
+        let mut no_nulls = file(300, 100, 480.0, "USD");
+        no_nulls.cols.get_mut(&3).unwrap().nulls = None;
+        let f = judge(&st, &contract(), &input(&sch, "append", vec![no_nulls]));
+        assert!(
+            f.blind
+                .iter()
+                .any(|x| x.rule == "F7" && x.what.contains("null count")),
+            "{f:?}"
+        );
+
+        let mut c = contract();
+        c.ranges.insert(
+            "amount".into(),
+            DeclaredRange {
+                min: Some(0.0),
+                max: Some(1000.0),
+            },
+        );
+        let mut nan = file(300, 100, 480.0, "USD");
+        nan.cols.get_mut(&3).unwrap().upper = Some(BoundValue::Float(f64::NAN));
+        let f = judge(&st, &c, &input(&sch, "append", vec![nan]));
+        assert!(f.blind.iter().any(|x| x.rule == "F5"), "{f:?}");
+    }
+
+    #[test]
+    fn contracts_with_unusable_ranges_or_values_are_refused() {
+        let sch = base_schema();
+        let bad = [
+            serde_json::json!({"ranges": {"amount": {"min": 5, "max": 1}}}),
+            serde_json::json!({"ranges": {"amount": {}}}),
+            serde_json::json!({"allowed_values": {"currency": []}}),
+        ];
+        for b in bad {
+            assert!(WatchContract::parse(&b).is_err(), "{b}");
+        }
+        // A range on a column that is not a number, or on a column the table lacks.
+        let c =
+            WatchContract::parse(&serde_json::json!({"ranges": {"currency": {"max": 1}}})).unwrap();
+        assert!(WatchState::init(&c, &sch).is_err());
+        let c = WatchContract::parse(&serde_json::json!({"ranges": {"nope": {"max": 1}}})).unwrap();
+        assert!(WatchState::init(&c, &sch).is_err());
+        // A declared column is read even when used_columns leaves it out.
+        let c = WatchContract::parse(&serde_json::json!({
+            "used_columns": ["payment_id"], "ranges": {"amount": {"min": 0}}
+        }))
+        .unwrap();
+        assert!(c.used_columns.contains(&"amount".to_string()));
     }
 
     #[test]

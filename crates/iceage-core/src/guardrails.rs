@@ -455,6 +455,18 @@ pub struct GuardrailEvalInput {
     pub agent_approvers: Vec<String>,
     pub schema_change_approved: bool,
     pub author: Option<String>,
+    /// For a PR an agent opened (author `agent:...`): the person or token that asked for it. Their
+    /// approval does not count as the human approval such a PR always needs.
+    pub requested_by: Option<String>,
+}
+
+/// Authors of PRs that a model wrote. Such a PR always needs one human approval from someone
+/// other than the person who asked for it, whatever the guardrail says.
+pub fn is_agent_author(author: &str) -> bool {
+    author
+        .trim()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("agent:"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,6 +483,7 @@ pub struct GuardrailViolation {
 pub fn is_review_pending(v: &GuardrailViolation) -> bool {
     v.rule == "require_approvals"
         || v.rule == "require_human_approvals"
+        || v.rule == "agent_pr_human_approval"
         || v.rule == "check_weakening"
         || (v.rule == "schema_change_policy" && v.message.contains("requires explicit"))
 }
@@ -632,7 +645,8 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let mut self_approvals_filtered = 0usize;
-    let distinct_approvers: BTreeSet<&str> = input
+    // Names compare without letter case everywhere: "Alice" and "alice" are one approver.
+    let distinct_approvers: BTreeSet<String> = input
         .approvals
         .iter()
         .map(|s| s.trim())
@@ -648,12 +662,26 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
             }
             true
         })
+        .map(str::to_ascii_lowercase)
         .collect();
+    // People only: an agent's approval never stands in for a person's.
+    let human_approvers = distinct_approvers
+        .iter()
+        .filter(|a| {
+            !is_agent_author(a)
+                && !input
+                    .agent_approvers
+                    .iter()
+                    .any(|g| g.trim().eq_ignore_ascii_case(a))
+        })
+        .count();
+    // A schema change under `require_approval` needs a person's approval. Callers that pass no
+    // approver names (only the flag) keep the flag.
     let effective_schema_approved = if policy.require_independent_approver && author_norm.is_some()
     {
-        !distinct_approvers.is_empty()
+        human_approvers > 0
     } else {
-        input.schema_change_approved || !distinct_approvers.is_empty()
+        human_approvers > 0 || (input.schema_change_approved && input.approvals.is_empty())
     };
 
     // 1. require_signed_bundle (+ require_active_signer)
@@ -855,15 +883,6 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
     }
 
     // 8. require_human_approvals
-    let human_approvers = distinct_approvers
-        .iter()
-        .filter(|a| {
-            !input
-                .agent_approvers
-                .iter()
-                .any(|g| g.trim().eq_ignore_ascii_case(a))
-        })
-        .count();
     if (human_approvers as i64) < policy.require_human_approvals {
         violations.push(GuardrailViolation {
             rule: "require_human_approvals".into(),
@@ -873,6 +892,45 @@ pub fn evaluate(all: &[GuardrailRecord], input: &GuardrailEvalInput) -> Guardrai
                 policy.require_human_approvals
             ),
         });
+    }
+
+    // 9. A PR a model wrote needs a person, whatever the policy: one approval that is neither an
+    //    agent's nor from whoever asked the agent for this PR.
+    if author_norm.is_some_and(is_agent_author) {
+        let requester = input
+            .requested_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let people = input
+            .approvals
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .filter(|a| {
+                !input
+                    .agent_approvers
+                    .iter()
+                    .any(|g| g.trim().eq_ignore_ascii_case(a))
+            })
+            .filter(|a| !is_agent_author(a))
+            .filter(|a| author_norm.is_none_or(|au| !a.eq_ignore_ascii_case(au)))
+            .filter(|a| requester.is_none_or(|r| !a.eq_ignore_ascii_case(r)))
+            .collect::<BTreeSet<_>>()
+            .len();
+        if people == 0 {
+            violations.push(GuardrailViolation {
+                rule: "agent_pr_human_approval".into(),
+                target: None,
+                message: format!(
+                    "an agent wrote this PR, so it needs an approval from a person{}; agent \
+                     approvals do not count",
+                    requester
+                        .map(|r| format!(" other than {r}, who asked for it"))
+                        .unwrap_or_default()
+                ),
+            });
+        }
     }
 
     GuardrailReport {
@@ -996,6 +1054,7 @@ mod human_approval_tests {
             agent_approvers: agents.iter().map(|s| s.to_string()).collect(),
             schema_change_approved: !approvals.is_empty(),
             author: Some(author.into()),
+            requested_by: None,
         }
     }
 
@@ -1011,6 +1070,77 @@ mod human_approval_tests {
         assert!(is_review_pending(&r.violations[0]));
         let r = evaluate(&all, &input(&["bot", "bob"], &["bot"], "alice"));
         assert!(r.passed, "{:?}", r.violations);
+    }
+
+    #[test]
+    fn an_agent_pr_needs_a_person_other_than_its_requester_whatever_the_policy() {
+        let all = vec![policy("global", 0, 0, false)];
+        let mut i = input(&[], &[], "agent:coordinate-downstream");
+        i.requested_by = Some("alice".into());
+        let r = evaluate(&all, &i);
+        assert_eq!(rules(&r), ["agent_pr_human_approval"]);
+        assert!(is_review_pending(&r.violations[0]));
+        // The requester, an agent token and the author itself do not count.
+        i.approvals = vec![
+            "alice".into(),
+            "bot".into(),
+            "agent:coordinate-downstream".into(),
+        ];
+        i.agent_approvers = vec!["bot".into()];
+        assert_eq!(rules(&evaluate(&all, &i)), ["agent_pr_human_approval"]);
+        // Another person does.
+        i.approvals.push("bob".into());
+        assert!(evaluate(&all, &i).passed);
+        // A person's own PR under the same policy needs nothing.
+        assert!(evaluate(&all, &input(&[], &[], "carol")).passed);
+    }
+
+    /// A schema change under `require_approval` needs a person: an agent's approval, however
+    /// many, does not clear it. Approver names compare without letter case.
+    #[test]
+    fn agent_names_are_recognised_in_any_letter_case() {
+        assert!(
+            is_agent_author("agent:x")
+                && is_agent_author(" Agent:Bot")
+                && is_agent_author("AGENT:y")
+        );
+        assert!(!is_agent_author("agent") && !is_agent_author("agentx:y") && !is_agent_author("é"));
+        let all = vec![policy("global", 0, 0, false)];
+        let mut i = input(&["Agent:Bot"], &[], "agent:coordinate-downstream");
+        i.requested_by = Some("alice".into());
+        assert_eq!(rules(&evaluate(&all, &i)), ["agent_pr_human_approval"]);
+    }
+
+    #[test]
+    fn a_schema_change_needs_a_persons_approval_and_names_ignore_case() {
+        let all = [policy("global", 2, 0, false)]; // default policy: require_approval
+        let changed = |approvals: &[&str], agents: &[&str]| {
+            let mut i = input(approvals, agents, "alice");
+            i.targets[0].schema_diff = SchemaDiff {
+                has_any_changes: true,
+                classification: "additive_nullable".into(),
+                ..SchemaDiff::none()
+            };
+            i
+        };
+        let r = evaluate(
+            &all,
+            &changed(&["bot", "agent:fixer"], &["bot", "agent:fixer"]),
+        );
+        assert!(
+            rules(&r).contains(&"schema_change_policy"),
+            "{:?}",
+            r.violations
+        );
+        let r = evaluate(&all, &changed(&["bot", "bob"], &["bot"]));
+        assert!(r.passed, "{:?}", r.violations);
+        // "Bob" and "bob" are one approver, not two.
+        let r = evaluate(&all, &changed(&["Bob", "bob"], &[]));
+        assert!(
+            rules(&r).contains(&"require_approvals"),
+            "{:?}",
+            r.violations
+        );
     }
 
     #[test]

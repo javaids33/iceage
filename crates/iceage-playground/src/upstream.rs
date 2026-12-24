@@ -585,6 +585,9 @@ impl Playground {
                 added: s.added.clone(),
                 deleted_files: s.deleted_files,
                 deleted_rows: s.deleted_rows,
+                removed: Vec::new(),
+                added_delete_files: 0,
+                unattributed_entries: 0,
             };
             let f = judge(&w.state, &w.contract, &input);
             let p = profile_of(s);

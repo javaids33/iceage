@@ -86,8 +86,32 @@ fn record_run(
     output: Value,
     error: Option<String>,
     by: &str,
+) -> ApiResult<AgentRunRecord> {
+    let run = new_run(
+        cfg, skill, job, subject, sha, started, tokens, output, error, by,
+    );
+    // An unrecorded run's tokens would escape the daily limit: fail the request instead.
+    state
+        .db
+        .insert_agent_run(&run)
+        .map_err(|e| IceAgeError::Storage(format!("the model call was not recorded: {e}")))?;
+    Ok(run)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_run(
+    cfg: &AgentConfig,
+    skill: &Skill,
+    job: &str,
+    subject: (&str, &str),
+    sha: &str,
+    started: Instant,
+    tokens: (i64, i64),
+    output: Value,
+    error: Option<String>,
+    by: &str,
 ) -> AgentRunRecord {
-    let run = AgentRunRecord {
+    AgentRunRecord {
         id: uuid::Uuid::new_v4().to_string(),
         job: job.to_string(),
         skill_id: skill.manifest.id.clone(),
@@ -105,11 +129,71 @@ fn record_run(
         error,
         created_by: by.to_string(),
         created_at: Utc::now().to_rfc3339(),
-    };
-    if let Err(e) = state.db.insert_agent_run(&run) {
-        tracing::warn!("agent run {} was not recorded: {e}", run.id);
     }
-    run
+}
+
+/// One model call, made while holding the server's single call slot and only if its largest
+/// possible cost fits in what is left of the daily token limit. Keep the returned guard until the
+/// run is recorded, so two calls that each fit cannot together overrun the limit.
+async fn call_model(
+    state: &AppState,
+    cfg: &AgentConfig,
+    key: Option<&str>,
+    system: &str,
+    user: &str,
+) -> ApiResult<(
+    tokio::sync::MutexGuard<'static, ()>,
+    iceage_core::Result<agents::LlmReply>,
+    (i64, i64),
+)> {
+    let slot = agents::call_slot().await;
+    if cfg.daily_token_limit > 0 {
+        let used = state.db.agent_tokens_today()?;
+        let need = agents::call_reservation(cfg, system, user);
+        if used + need > cfg.daily_token_limit {
+            return Err(IceAgeError::Conflict(format!(
+                "this call could use up to {need} tokens and {used} of the agents' daily limit of {} \
+                 are used; it resets at midnight UTC",
+                cfg.daily_token_limit
+            ))
+            .into());
+        }
+    }
+    let (reply, tokens) = agents::complete_counted(cfg, key, system, user).await;
+    Ok((slot, reply, tokens))
+}
+
+/// A run recorded as `running` that this request has not finished yet. If the request ends early
+/// (an error returned with `?`, or the client disconnecting, which drops the handler), the run is
+/// recorded as an error instead of staying `running`. Its tokens were counted when it was inserted.
+struct UnfinishedRun {
+    state: AppState,
+    run: AgentRunRecord,
+    started: Instant,
+    armed: bool,
+}
+
+impl Drop for UnfinishedRun {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.run.status = "error".into();
+        self.run.duration_ms = self.started.elapsed().as_millis() as i64;
+        self.run.error = Some(
+            "the request ended before this run finished (an error, or the client disconnected); \
+             notices and fix PRs opened before that point stay"
+                .into(),
+        );
+        if let Err(e) = self.state.db.finish_agent_run(&self.run) {
+            tracing::warn!("agent run {} was left running: {e}", self.run.id);
+        }
+    }
+}
+
+/// Text a model wrote, marked as such wherever it is shown or sent on (webhooks included).
+fn model_written(text: &str) -> String {
+    format!("[model-written, unverified] {text}")
 }
 
 fn run_view(r: &AgentRunRecord) -> Value {
@@ -176,15 +260,18 @@ pub async fn test_agents_handler(
     user.require(Role::Admin, "agents.test")?;
     let (cfg, key) = ready(&state)?;
     let t0 = Instant::now();
-    let reply = agents::complete(
+    let (_slot, reply, tokens) = call_model(
+        &state,
         &cfg,
         key.as_deref(),
         "You check that a connection works. Reply with the JSON object {\"ok\": true} and nothing else.",
         "Connection check.",
     )
     .await?;
-    let ok = extract_json(&reply.text)
+    let ok = reply
+        .as_ref()
         .ok()
+        .and_then(|r| extract_json(&r.text).ok())
         .and_then(|v| v.get("ok").and_then(Value::as_bool))
         .unwrap_or(false);
     let probe = Skill {
@@ -211,11 +298,12 @@ pub async fn test_agents_handler(
         ("config", "agents"),
         "",
         t0,
-        (reply.input_tokens, reply.output_tokens),
+        tokens,
         json!({ "followed_format": ok }),
-        None,
+        reply.as_ref().err().map(|e| e.to_string()),
         user.subject(),
-    );
+    )?;
+    let reply = reply?;
     Ok(Json(json!({
         "ok": true,
         "followed_format": ok,
@@ -306,16 +394,12 @@ pub async fn explain_watch_handler(
         }
     }
     let t0 = Instant::now();
-    let reply = agents::complete(&cfg, key.as_deref(), &skill.instructions, &user_msg).await;
-    let (tokens, result) = match reply {
-        Ok(r) => (
-            (r.input_tokens, r.output_tokens),
-            extract_json(&r.text)
-                .and_then(|v| validate_explanation(&v))
-                .map_err(|e| e.to_string()),
-        ),
-        Err(e) => ((0, 0), Err(e.to_string())),
-    };
+    let (_slot, reply, tokens) =
+        call_model(&state, &cfg, key.as_deref(), &skill.instructions, &user_msg).await?;
+    let result = reply
+        .and_then(|r| extract_json(&r.text))
+        .and_then(|v| validate_explanation(&v))
+        .map_err(|e| e.to_string());
     let run = record_run(
         &state,
         &cfg,
@@ -328,7 +412,7 @@ pub async fn explain_watch_handler(
         result.as_ref().cloned().unwrap_or(Value::Null),
         result.as_ref().err().cloned(),
         user.subject(),
-    );
+    )?;
     let explanation = result.map_err(IceAgeError::Execution)?;
     Ok(Json(json!({
         "cached": false,
@@ -385,7 +469,7 @@ pub async fn coordinate_pr_handler(
         ))
         .into());
     }
-    if pr.author.starts_with("agent:") {
+    if iceage_core::guardrails::is_agent_author(&pr.author) {
         return Err(IceAgeError::Conflict(
             "this PR was opened by an agent; coordinate the upstream PR it answers instead".into(),
         )
@@ -419,7 +503,7 @@ pub async fn coordinate_pr_handler(
             json!({"dependents": [], "note": "no downstream tables; the model was not called"}),
             None,
             user.subject(),
-        );
+        )?;
         return Ok(Json(json!({
             "pr_number": pr.number,
             "dependents": [],
@@ -452,7 +536,10 @@ pub async fn coordinate_pr_handler(
     // 1. IceAge runs each dependent's own code against the PR's snapshot. No model involved.
     let mut facts: Vec<DependentFacts> = Vec::new();
     let mut bundles: BTreeMap<String, Bundle> = BTreeMap::new();
+    // dependent -> (the upstream table it is reported against, its snapshot on the PR)
     let mut upstream_of: BTreeMap<String, (String, i64)> = BTreeMap::new();
+    // dependent -> every alias of it that reads one of the PR's targets, pinned to the PR
+    let mut pins_of: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
     for (target, dep) in &deps {
         let Some(head) = snapshot_of(&pr.head_snapshots_json, target) else {
             continue;
@@ -462,6 +549,7 @@ pub async fn coordinate_pr_handler(
             Err(e) => {
                 facts.push(unknown_dependent(
                     dep,
+                    target,
                     "",
                     &format!("cannot load the table: {e}"),
                 ));
@@ -472,11 +560,11 @@ pub async fn coordinate_pr_handler(
         let code = match find_code(&router, &loaded.metadata, main).await {
             Ok(Ok(c)) => c,
             Ok(Err(r)) => {
-                facts.push(unknown_dependent(dep, "", &r.message()));
+                facts.push(unknown_dependent(dep, target, "", &r.message()));
                 continue;
             }
             Err(e) => {
-                facts.push(unknown_dependent(dep, "", &e.to_string()));
+                facts.push(unknown_dependent(dep, target, "", &e.to_string()));
                 continue;
             }
         };
@@ -492,8 +580,15 @@ pub async fn coordinate_pr_handler(
             .as_ref()
             .and_then(|e| bundle.files.get(e))
             .and_then(|b| String::from_utf8(b.clone()).ok());
+        // A dependent that reads several of the PR's targets is tried on all of them at once.
         let mut pins = BTreeMap::new();
-        pins.insert(alias.clone(), head);
+        for t in &targets {
+            if let Some(h) = snapshot_of(&pr.head_snapshots_json, t) {
+                for a in aliases_reading(&manifest.inputs, t) {
+                    pins.insert(a, h);
+                }
+            }
+        }
         let (canary, canary_error) =
             match iceage_cicd::canary::run_canary(&ctx, dep, &pins, &BTreeMap::new()).await {
                 Ok(mut c) => {
@@ -505,9 +600,12 @@ pub async fn coordinate_pr_handler(
             };
         let floor = canary.as_ref().map_or(Impact::Unclear, impact_floor);
         upstream_of.insert(dep.clone(), (target.clone(), head));
+        pins_of.insert(dep.clone(), pins);
         bundles.insert(dep.clone(), bundle);
         facts.push(DependentFacts {
             fqn: dep.clone(),
+            upstream_table: target.clone(),
+            input_aliases: manifest.inputs.keys().cloned().collect(),
             alias,
             kind: manifest.kind.clone(),
             sql,
@@ -518,27 +616,65 @@ pub async fn coordinate_pr_handler(
         });
     }
 
-    // 2. One call to the model with the facts.
-    let target = deps[0].0.clone();
+    // 2. One call to the model with the facts: each upstream table the dependents read, with
+    //    its own changes.
+    let read: Vec<String> = deps
+        .iter()
+        .map(|(t, _)| t.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let changes = if read.len() == 1 {
+        upstream_changes(&pr.diff_summary_json, &read[0])
+    } else {
+        Value::Object(
+            read.iter()
+                .map(|t| (t.clone(), upstream_changes(&pr.diff_summary_json, t)))
+                .collect(),
+        )
+    };
     let input = coordinate_input(
-        &target,
+        &read.join(", "),
         pr.number,
         &pr.title,
         &pr.description,
-        &upstream_changes(&pr.diff_summary_json, &target),
+        &changes,
         &facts,
     );
     let user_msg =
         serde_json::to_string_pretty(&input).map_err(|e| IceAgeError::Storage(e.to_string()))?;
     let sha = input_sha256(&cfg, skill, &user_msg);
-    let reply = agents::complete(&cfg, key.as_deref(), &skill.instructions, &user_msg).await;
-    let (tokens, parsed) = match reply {
-        Ok(r) => (
-            (r.input_tokens, r.output_tokens),
-            extract_json(&r.text).map_err(|e| e.to_string()),
-        ),
-        Err(e) => ((0, 0), Err(e.to_string())),
+    let (slot, reply, tokens) =
+        call_model(&state, &cfg, key.as_deref(), &skill.instructions, &user_msg).await?;
+    // Count this call's tokens now and free the call slot: the PR builds below can take minutes
+    // and must not stop every other agent call meanwhile. The run is finished further down.
+    let mut run = new_run(
+        &cfg,
+        skill,
+        JOB_COORDINATE,
+        ("pull_request", &pr.id),
+        &sha,
+        t0,
+        tokens,
+        json!({"in_progress": true}),
+        None,
+        user.subject(),
+    );
+    run.status = "running".into();
+    if let Err(e) = state.db.insert_agent_run(&run) {
+        // Unrecorded tokens would escape the daily limit: stop before doing anything else.
+        return Err(IceAgeError::Storage(format!("the model call was not recorded: {e}")).into());
+    }
+    drop(slot);
+    let mut unfinished = UnfinishedRun {
+        state: state.clone(),
+        run: run.clone(),
+        started: t0,
+        armed: true,
     };
+    let parsed = reply
+        .and_then(|r| extract_json(&r.text))
+        .map_err(|e| e.to_string());
     // Without a usable answer the canary still decides: notices go out with the canary's own
     // rating and words, and no fix is proposed.
     let (parsed, model_error) = match parsed {
@@ -576,20 +712,25 @@ pub async fn coordinate_pr_handler(
             catalog_id: Some(cat.id.clone()),
             asset_fqn: Some(a.fqn.clone()),
             title: format!("Upstream PR #{} will affect {}", pr.number, a.fqn),
-            message: if a.notice.is_empty() {
-                a.reason.clone()
-            } else {
-                a.notice.clone()
+            // The canary's own words when the model gave none; the model's words are marked.
+            message: match (a.notice.is_empty(), a.reason.is_empty()) {
+                (false, _) => model_written(&a.notice),
+                (true, false) => model_written(&a.reason),
+                (true, true) => format!("IceAge's canary rates {} as {:?}", a.fqn, a.floor),
             },
             details_json: json!({
-                // The scheduler holds this table's rebuilds once this snapshot leaves its branch
-                // (the upstream change merged) until the notice is resolved or a fix merges.
+                // When the canary found the table affected (`holds`), the scheduler holds its
+                // rebuilds once the upstream change merges, until the notice is resolved or a fix
+                // merges. A model's rating alone warns but does not hold. If the upstream PR
+                // closes without merging, the notice is released.
                 "upstream": {
                     "instance": "this",
-                    "table": target,
+                    "table": upstream_of.get(&a.fqn).map(|(t, _)| t.clone()),
                     "pr": pr.number,
+                    "pr_id": pr.id,
                     "snapshot_id": upstream_of.get(&a.fqn).map(|(_, h)| h.to_string()),
                 },
+                "holds": a.floor != Impact::None,
                 "summary": a.reason,
                 "impact": a.impact,
                 "canary": canary_summary,
@@ -597,8 +738,37 @@ pub async fn coordinate_pr_handler(
                 "skill": format!("{}@{}", skill.manifest.id, skill.manifest.version),
                 "model": cfg.model,
             }),
-        })?;
-        notices.push(json!({"fqn": a.fqn, "notice_id": alert.id, "impact": a.impact}));
+        });
+        let alert = match alert {
+            Ok(a) => a,
+            Err(e) => {
+                run.status = "error".into();
+                run.duration_ms = t0.elapsed().as_millis() as i64;
+                run.error = Some(format!("a notice could not be raised: {e}"));
+                let _ = state.db.finish_agent_run(&run);
+                unfinished.armed = false;
+                return Err(e.into());
+            }
+        };
+        // A new coordination of the same upstream PR replaces the older notice about this table:
+        // otherwise the old one would keep holding the table after this one's fix merged.
+        let mut superseded = Vec::new();
+        for old in state
+            .db
+            .list_unresolved_alerts_for(AlertCategory::UpstreamChange.as_str(), &a.fqn)?
+        {
+            if old.id != alert.id
+                && old.catalog_id.as_deref() == Some(cat.id.as_str())
+                && old.details_json["upstream"]["pr_id"].as_str() == Some(pr.id.as_str())
+                && state.alerts.resolve_alert(&old.id).unwrap_or(false)
+            {
+                superseded.push(old.id);
+            }
+        }
+        notices.push(
+            json!({"fqn": a.fqn, "notice_id": alert.id, "impact": a.impact,
+            "superseded": superseded}),
+        );
 
         let (Some(sql), Some(f), Some(bundle)) = (&a.fix_sql, f, bundles.get(&a.fqn)) else {
             continue;
@@ -606,7 +776,7 @@ pub async fn coordinate_pr_handler(
         let Some(entrypoint) = &f.entrypoint else {
             continue;
         };
-        let Some((_, head)) = upstream_of.get(&a.fqn) else {
+        let (Some(_), Some(pins_req)) = (upstream_of.get(&a.fqn), pins_of.get(&a.fqn)) else {
             continue;
         };
         let opened = async {
@@ -615,10 +785,23 @@ pub async fn coordinate_pr_handler(
                 .map_err(|e| IceAgeError::Keyring(e.to_string()))?;
             let fixed = rewrite_sql_bundle(bundle, entrypoint, sql)?;
             let manifest = fixed.manifest()?;
-            let mut pins_req = BTreeMap::new();
-            pins_req.insert(f.alias.clone(), *head);
-            let pins = input_pins::with_current_pins(&rest, &manifest, &pins_req).await?;
+            let pins = input_pins::with_current_pins(&rest, &manifest, pins_req).await?;
             let signed_props = sign_bundle(&fixed, key)?;
+            // The pins are recorded under the branch before the PR exists, so the fix can never
+            // be without the rule that keeps it from merging before the upstream change.
+            let branch = format!(
+                "pr_fix_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
+            input_pins::record_input_pins_for_branch(
+                &state.db,
+                &branch,
+                pins_req,
+                &manifest.inputs,
+                Some(&pr.id),
+            )?;
+            // Whoever asked for the coordination cannot also be the person who approves its fix.
+            input_pins::record_requested_by_branch(&state.db, &branch, &user.actor_name())?;
             let details = open_pr(
                 &ctx,
                 OpenPrRequest {
@@ -643,7 +826,7 @@ pub async fn coordinate_pr_handler(
                     author: COORDINATOR_AUTHOR.to_string(),
                     payload: fixed.pack()?,
                     signed_props,
-                    branch_name: None,
+                    branch_name: Some(branch.clone()),
                     git_repo_id: None,
                     git_ref: None,
                     git_commit_sha: None,
@@ -653,11 +836,29 @@ pub async fn coordinate_pr_handler(
                     pins_override: Some(pins),
                 },
             )
-            .await?;
-            input_pins::record_input_pins(&state.db, &details.pr, &pins_req, &manifest.inputs)?;
+            .await;
+            let details = match details {
+                Ok(d) => d,
+                Err(e) => {
+                    // No PR came of it: nothing may attach to a later PR on this branch name.
+                    let _ = state
+                        .db
+                        .delete_kv(&format!("{}{branch}", input_pins::BRANCH_PINS_PREFIX));
+                    return Err(e);
+                }
+            };
+            input_pins::record_input_pins(
+                &state.db,
+                &details.pr,
+                pins_req,
+                &manifest.inputs,
+                Some(&pr.id),
+            )?;
+            // Whoever asked for the coordination cannot also be the person who approves its fix.
+            input_pins::record_requested_by(&state.db, &details.pr.id, &user.actor_name())?;
             input_pins::link_fixed_notices(
                 &state.db,
-                &details.pr.id,
+                &details.pr,
                 std::slice::from_ref(&alert.id),
             )?;
             Ok::<_, IceAgeError>(details.pr)
@@ -679,7 +880,8 @@ pub async fn coordinate_pr_handler(
                         "author": fix.author,
                         "opened_for": format!("upstream PR #{}", pr.number),
                         "fixes_notices": [alert.id],
-                        "input_pins": {f.alias.clone(): head.to_string()},
+                        "input_pins": pins_req.iter().map(|(a, h)| (a.clone(), h.to_string())).collect::<BTreeMap<_, _>>(),
+                        "requested_by": user.subject(),
                     }),
                 );
                 fix_prs.push(json!({
@@ -700,29 +902,26 @@ pub async fn coordinate_pr_handler(
     extra.insert("fix_prs".into(), json!(fix_prs));
     extra.insert("fix_errors".into(), json!(fix_errors));
     let output = agents::run_output(&assessments, &summary, extra);
-    let run = record_run(
-        &state,
-        &cfg,
-        skill,
-        JOB_COORDINATE,
-        ("pull_request", &pr.id),
-        &sha,
-        t0,
-        tokens,
-        output.clone(),
-        model_error.clone(),
-        user.subject(),
-    );
+    run.status = if model_error.is_none() { "ok" } else { "error" }.into();
+    run.duration_ms = t0.elapsed().as_millis() as i64;
+    run.output_json = output.clone();
+    run.error = model_error.clone();
+    unfinished.armed = false;
+    if let Err(e) = state.db.finish_agent_run(&run) {
+        tracing::warn!("agent run {} result was not recorded: {e}", run.id);
+    }
     let mut out = output;
     out["pr_number"] = json!(pr.number);
     out["run"] = run_view(&run);
     Ok(Json(out))
 }
 
-fn unknown_dependent(fqn: &str, alias: &str, why: &str) -> DependentFacts {
+fn unknown_dependent(fqn: &str, upstream: &str, alias: &str, why: &str) -> DependentFacts {
     DependentFacts {
         fqn: fqn.to_string(),
+        upstream_table: upstream.to_string(),
         alias: alias.to_string(),
+        input_aliases: Vec::new(),
         kind: String::new(),
         sql: None,
         entrypoint: None,

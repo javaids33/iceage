@@ -743,6 +743,11 @@ async fn build_and_evaluate(
                 agent_approvers: spec.agent_approvers.clone(),
                 schema_change_approved: !spec.approvals.is_empty(),
                 author: Some(spec.author.to_string()),
+                requested_by: crate::input_pins::requested_by(
+                    &ctx.db,
+                    spec.pr_id,
+                    spec.branch_name,
+                )?,
             },
         )?,
     };
@@ -803,6 +808,12 @@ pub async fn open_pr(ctx: &CicdContext<'_>, req: OpenPrRequest) -> Result<PrDeta
         name
     } else if let Some(ref b) = req.branch_name {
         validate_identifier(b, false)?;
+        // A PR is built on its own branch and merged by review: never built on main itself.
+        if b.eq_ignore_ascii_case("main") {
+            return Err(IceAgeError::InvalidInput(
+                "a PR cannot be built on main; name another branch".into(),
+            ));
+        }
         b.clone()
     } else {
         let first = pr_number;
@@ -1048,6 +1059,7 @@ pub fn approve_pr_as(
                     .map(|a| a.approver.clone())
                     .collect(),
                 author: Some(pr.author.clone()),
+                requested_by: crate::input_pins::requested_by(db, &pr.id, &pr.branch_name)?,
             },
         )?;
 
@@ -1268,7 +1280,13 @@ pub async fn close_pr(
     id_or_num: &str,
     reject: bool,
 ) -> Result<PullRequestRecord> {
-    let mut pr = load_pr(&ctx.db, id_or_num)?;
+    let first = load_pr(&ctx.db, id_or_num)?;
+    // The same table lock a merge holds: a close cannot land in the middle of a merge of this PR
+    // (dropping its branch, or being overwritten by MERGED). Read the PR again under the lock.
+    let lock_targets: Vec<String> =
+        serde_json::from_value(first.targets_json.clone()).unwrap_or_default();
+    let _table_guard = crate::table_lock::lock_tables(ctx.rest.base_url(), &lock_targets).await;
+    let mut pr = load_pr(&ctx.db, &first.id)?;
     let (read_status, read_updated_at) = (pr.status.clone(), pr.updated_at.clone());
     if pr.status == PR_MERGED {
         return Err(IceAgeError::Conflict(format!(
@@ -1306,6 +1324,15 @@ pub async fn close_pr(
             "PR #{} changed while it was being closed; reload it and try again",
             pr.number
         )));
+    }
+    // Its change will not land: downstream tables warned about it stop waiting for it now.
+    match crate::input_pins::release_notices_of_closed_pr(&ctx.db, ctx.rest, ctx.alerts, &pr).await
+    {
+        Ok(ids) if !ids.is_empty() => {
+            tracing::info!(pr = pr.number, released = ?ids, "notices about a closed PR released")
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(pr = pr.number, "could not release notices: {e}"),
     }
     Ok(pr)
 }
@@ -1362,6 +1389,9 @@ fn check_pr_workflows(
     Ok(())
 }
 
+/// Key under which a merge records the notices it resolved, for the merge's audit event.
+pub const RESOLVED_ON_MERGE_PREFIX: &str = "pr_resolved_notices:";
+
 pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequestRecord> {
     let pr = load_pr(&ctx.db, id_or_num)?;
     if !is_open_status(&pr.status) {
@@ -1391,6 +1421,10 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
             pr.number
         )));
     }
+    // A PR built on an upstream PR's snapshot publishes only once that change is on main and the
+    // PR was built on it. Checked here, under the lock, so no merge path skips it.
+    crate::input_pins::check_pinned_inputs(&ctx.db, ctx.rest, &pr).await?;
+
     let base_snapshots: BTreeMap<String, Option<i64>> =
         serde_json::from_value(pr.base_snapshots_json.clone())?;
     let head_snapshots: BTreeMap<String, i64> =
@@ -1464,6 +1498,7 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
             approvals,
             agent_approvers,
             author: Some(pr.author.clone()),
+            requested_by: crate::input_pins::requested_by(&ctx.db, &pr.id, &pr.branch_name)?,
         },
     )?;
 
@@ -1554,6 +1589,23 @@ pub async fn merge_pr(ctx: &CicdContext<'_>, id_or_num: &str) -> Result<PullRequ
     pr.updated_at = now_str.clone();
     pr.merged_at = Some(now_str);
     ctx.db.upsert_pull_request(&pr)?;
+
+    // The notices this PR answered are resolved by the merge. The merge is done; a failure here is
+    // logged, and the notices stay open (their tables keep waiting, stale rather than wrong).
+    match crate::input_pins::resolve_fixed_notices(&ctx.db, ctx.alerts, &pr.id) {
+        Ok(ids) if !ids.is_empty() => {
+            tracing::info!(pr = pr.number, notices = ?ids, "resolved the notices this PR answered");
+            let _ = ctx.db.put_kv(
+                &format!("{RESOLVED_ON_MERGE_PREFIX}{}", pr.id),
+                &serde_json::json!(ids),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            pr = pr.number,
+            "merged, but its notices were not resolved: {e}"
+        ),
+    }
 
     // A target whose scheduled build was failing is rebuilt on the next scheduler tick
     // (reason `forced_after_fix_merge`, no backoff), so the fix is proven and its alert resolved.

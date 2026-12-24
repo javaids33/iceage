@@ -340,12 +340,51 @@ impl StateDb {
             .map_err(map_sql)
     }
 
+    /// Every HOLD verdict nobody has accepted yet, oldest first, with no row limit: a hold must
+    /// never fall off the end of a page.
+    pub fn list_open_watch_holds(&self, watch_id: &str) -> Result<Vec<WatchVerdictRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {VERDICT_COLS} FROM watch_verdicts
+                 WHERE watch_id = ?1 AND decision = 'HOLD' AND accepted_by IS NULL
+                 ORDER BY created_at ASC, rowid ASC"
+            ))
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![watch_id], verdict_from_row)
+            .map_err(map_sql)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_sql)
+    }
+
     pub fn has_watch_verdict(&self, watch_id: &str, snapshot_id: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM watch_verdicts WHERE watch_id = ?1 AND snapshot_id = ?2",
                 params![watch_id, snapshot_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sql)?;
+        Ok(n > 0)
+    }
+
+    /// Whether this snapshot, as committed at `committed_at_ms`, was judged. A snapshot id that
+    /// comes back with another commit time is a different snapshot (an id can be reused after the
+    /// first one expired) and is judged again.
+    pub fn has_watch_verdict_at(
+        &self,
+        watch_id: &str,
+        snapshot_id: i64,
+        committed_at_ms: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM watch_verdicts WHERE watch_id = ?1 AND snapshot_id = ?2 \
+                 AND committed_at_ms = ?3",
+                params![watch_id, snapshot_id, committed_at_ms],
                 |r| r.get(0),
             )
             .map_err(map_sql)?;
@@ -551,6 +590,25 @@ mod tests {
         assert_eq!(vs.len(), 2);
         let held = vs.iter().find(|v| v.snapshot_id == 11).unwrap();
         assert_eq!(held.accepted_by.as_deref(), Some("bob"));
+
+        // Open holds are found however many verdicts came after them.
+        db.insert_watch_verdict(&verdict("w1", 12, "HOLD")).unwrap();
+        for sid in 13..40 {
+            db.insert_watch_verdict(&verdict("w1", sid, "ADVANCE"))
+                .unwrap();
+        }
+        let open: Vec<i64> = db
+            .list_open_watch_holds("w1")
+            .unwrap()
+            .iter()
+            .map(|v| v.snapshot_id)
+            .collect();
+        assert_eq!(open, [12], "the accepted hold on 11 is not open; 12 is");
+        assert!(db
+            .list_watch_verdicts("w1", 5)
+            .unwrap()
+            .iter()
+            .all(|v| v.snapshot_id != 12));
 
         assert!(!db.is_catalog_watch_only("theirs").unwrap());
         db.set_catalog_watch_only("theirs", true).unwrap();
