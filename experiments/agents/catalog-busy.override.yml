@@ -1,7 +1,0 @@
-# Live-agents test only. The SQLite-backed REST fixture fails overlapping commits with SQLITE_BUSY and
-# then keeps failing until restarted. One JDBC client serializes commits; the busy timeout covers waits.
-services:
-  iceberg-rest:
-    environment:
-      CATALOG_URI: "jdbc:sqlite:file:/catalog/catalog.db?busy_timeout=30000&journal_mode=DELETE"
-      CATALOG_CLIENTS: "1"

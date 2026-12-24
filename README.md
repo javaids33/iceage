@@ -157,13 +157,12 @@ Wait for `curl -fsS http://127.0.0.1:18095/api/healthz` to answer before seeding
 - **Tables you do not own (0.2 preview).** Watch a partner's or vendor's Iceberg table: rules
   read each new snapshot's summary and column statistics, without reading data files, and hold a
   suspicious change so your readers, views and builds stay on the snapshot a person accepted.
-  Before an upstream PR merges, a canary builds each downstream table's own code on the PR's
-  snapshot. [docs/WATCHED_TABLES.md](docs/WATCHED_TABLES.md) has the measured runs.
-- **Agents, experimental (0.2 preview).** Off until an admin brings a key for the provider they
-  choose (Anthropic, OpenAI, Ollama or an OpenAI-compatible endpoint). They explain a hold and
-  coordinate downstream fixes before an upstream merge; they never approve, merge or change a
-  verdict. [docs/AGENTS.md](docs/AGENTS.md) says what is sent to the provider and what has not been
-  measured yet.
+  [docs/WATCHED_TABLES.md](docs/WATCHED_TABLES.md) has the measured runs.
+- **Check downstream before an upstream merge (0.2 preview).** `POST /api/prs/{id}/check-downstream`
+  builds every downstream table's own code on the open PR's snapshot (a canary) and warns each
+  affected table. Once the change lands, a warned table keeps its last good data until its fix,
+  pinned to the upstream PR, merges. No model is involved.
+  [docs/results/downstream_live.md](docs/results/downstream_live.md) has the live runs.
 - **Single instance in v0.1.** The scheduler takes a leader lease with a fencing token, so only one
   process fires cron jobs. `ICEAGE_DATABASE_URL` is parsed and probed (`--profile ha` starts
   Postgres), but all state, including the lease, is still stored in SQLite. Run exactly one IceAge

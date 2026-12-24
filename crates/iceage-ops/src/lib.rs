@@ -1,4 +1,4 @@
-pub mod agents;
+pub mod downstream;
 pub mod gitops;
 pub mod health;
 pub mod integrations;

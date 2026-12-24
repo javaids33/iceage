@@ -1,8 +1,8 @@
-pub mod agents_api;
 pub mod assets;
 pub mod auth;
 pub mod background;
 pub mod demo;
+pub mod downstream_api;
 pub mod error;
 pub mod guard;
 pub mod routes;

@@ -28,7 +28,6 @@ RUN apt-get update \
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
-COPY skills ./skills
 COPY --from=web-builder /build/web/dist ./web/dist
 
 RUN cargo build --release --bin iceage

@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>IceAge 0.2 preview: the table's history judges, agents explain and coordinate</title>
-  <meta name="description" content="IceAge 0.2 reads what Apache Iceberg™ already records to hold bad upstream changes before anyone reads them, and adds experimental agents, unlocked with your own model provider's key, for the two jobs that earned their cost.">
+  <title>IceAge 0.2 preview: the table's history judges, a person decides</title>
+  <meta name="description" content="IceAge 0.2 reads what Apache Iceberg™ already records to hold bad upstream changes before anyone reads them, and checks every downstream table's own code on an upstream change before it merges. No model is involved.">
   <meta name="theme-color" content="#0b2545">
   <link rel="canonical" href="https://iceage-git.pages.dev/release-0.2">
   <meta property="og:site_name" content="IceAge">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://iceage-git.pages.dev/release-0.2">
-  <meta property="og:title" content="IceAge 0.2 preview: the table's history judges, agents explain and coordinate">
+  <meta property="og:title" content="IceAge 0.2 preview: the table's history judges, a person decides">
   <meta property="og:description" content="What we built in Rust for 0.2, what it changed in our experiments, who it helps most, and which parts of Apache Iceberg™ it stands on.">
   <meta property="og:image" content="https://iceage-git.pages.dev/assets/og-card.png">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
@@ -38,7 +38,7 @@
         <li><a href="#impact">Impact</a></li>
         <li><a href="#who">Who it helps</a></li>
         <li><a href="#cake">Built on Iceberg</a></li>
-        <li><a href="#agents">Agents</a></li>
+        <li><a href="#check">Check downstream</a></li>
         <li><a href="./">Home</a></li>
       </ul>
       <a class="btn btn--ice nav__play" href="play/?scenario=acme">Playground</a>
@@ -57,8 +57,8 @@
 <section class="section section--deep rel-hero" aria-labelledby="rel-title">
   <div class="wrap">
     <p class="rel-kicker"><span class="rel-tag">0.2 preview</span> Written in Rust. Open source. Not yet tagged.</p>
-    <h1 id="rel-title" class="rel-title">The table's history judges.<br>Agents explain and coordinate.</h1>
-    <p class="rel-lede">IceAge 0.2 reads more of what Apache Iceberg™ already records about every change. It holds an upstream change its rules flag before your readers see it, and it works with the producer before the change merges. Agents are new and experimental. You unlock them with a key from the model provider you choose, and they do only the two jobs our experiments found worth paying for.</p>
+    <h1 id="rel-title" class="rel-title">The table's history judges.<br>A person decides.</h1>
+    <p class="rel-lede">IceAge 0.2 reads more of what Apache Iceberg™ already records about every change. It holds an upstream change its rules flag before your readers see it, and before an upstream change merges it runs every downstream table's own code on it. Everything in 0.2 is deterministic: no model is called. Built-in model agents did not prove reliable enough to ship and stay in the factory, on the <code>experimental/agents</code> branch.</p>
     <ul class="rel-stats" aria-label="Measured results">
       <li><strong>16 of 16</strong><span>upstream changes judged right from metadata alone, with no false facts</span><em>E2, rules</em></li>
       <li><strong>12 ms, 0 tokens</strong><span>to judge a snapshot. No data files read, no model called</span><em>E2, rules</em></li>
@@ -90,14 +90,14 @@
       <li class="focus__item">
         <span class="focus__num" aria-hidden="true">3</span>
         <h3>Find out before merge, not after</h3>
-        <p>A <strong>canary</strong> builds each downstream table's own code on the upstream pull request's snapshot and compares it with the same code on <code>main</code>. <strong>Notices</strong> tell the downstream owner. A <strong>pinned fix PR</strong> is built on the upstream snapshot and cannot merge until that change is on <code>main</code> and the PR was rebuilt on it. Every merge path checks this.</p>
-        <p class="focus__proof">The PR page says where each pinned snapshot is: waiting on a branch, merged, orphaned or expired.</p>
+        <p><a href="#check"><strong>Check downstream</strong></a> builds each downstream table's own code on the upstream pull request's snapshot (a canary) and compares it with the same code on a control. <strong>Notices</strong> tell the downstream owner, and once the change lands a warned table keeps its last good data until its fix merges. A <strong>pinned fix PR</strong> is built on the upstream snapshot and cannot merge until that change is on <code>main</code> and the PR was rebuilt on it. Every merge path checks this.</p>
+        <p class="focus__proof">Live, no model: five downstream tables checked in 2.5 s; during 90 s after the upstream merged, every scheduler tick kept their last good data, and no table published a wrong value.</p>
       </li>
       <li class="focus__item">
         <span class="focus__num" aria-hidden="true">4</span>
-        <h3>Agents, experimental, with your own key</h3>
-        <p>Agent tokens are marked as agents and may do only an allow-list of writes: they can never merge, revert, accept a hold or change settings. Agent approvals carry a written assessment. A PR an agent wrote always needs a person's approval; for other PRs, the guardrail <code>require_human_approvals</code> sets how many people must approve. New in 0.2: IceAge can call a model itself, through Anthropic, OpenAI, Ollama or any OpenAI-compatible endpoint, for two jobs: <a href="#agents">explain a hold, and coordinate downstream</a>.</p>
-        <p class="focus__proof">Locked until an admin adds a provider. <code>ICEAGE_AGENTS=off</code> forbids it outright.</p>
+        <h3>Rules for any agent that holds a token</h3>
+        <p>If you let your own agents use IceAge, mark their tokens as agents. An agent token may do only an allow-list of writes: it can never merge, revert, accept a hold or change settings. Agent approvals carry a written assessment. A PR an agent wrote always needs a person's approval; for other PRs, the guardrail <code>require_human_approvals</code> sets how many people must approve. IceAge itself calls no model.</p>
+        <p class="focus__proof">Live: an agent token's merge was refused (403) for every fix PR, and so was its GitOps import.</p>
       </li>
     </ol>
   </div>
@@ -142,19 +142,17 @@
             <tr><th scope="row">An agent judging alone</th><td>15</td><td>1, plus 1 false alarm</td><td>a model call</td></tr>
           </tbody>
         </table>
-        <p>So in 0.2 the rules decide, and the agent only explains what they decided.</p>
+        <p>So in 0.2 the rules decide. A model adds explanation, not a better verdict, and stays in the factory.</p>
       </div>
       <div class="impact-card">
         <h3>What we are not claiming</h3>
         <ul>
-          <li>The pilot sampled tables every 30 seconds. A live run then found three tables rebuilt with wrong values for 1.7 to 6.3 seconds, between the upstream merge and the fix merge: about 17.5 row-minutes. In 0.2 those tables wait for their fix, and in the next live runs no table published during the wait. One of those runs merged a "fix" that was the table's own SQL, unchanged, so that table published cents after the merge. IceAge now refuses such a fix; any other wrong fix is for the person reviewing the PR to catch.</li>
-          <li>Rating impact is easy for small local models; writing fixes is not. In a benchmark of ten local models, four rated every table at the canary's floor, the smallest at 1.4 GB. The most accurate fixes, from a 9-billion-parameter model, were wrong 1 time in 6. The lightest model that did the whole job reasonably was <code>granite4.1:3b</code> (2.1 GB): every rating right, 16 of 24 fixes right. Without a fix, the table keeps its last good data and a person is told.</li>
+          <li>The pilot sampled tables every 30 seconds. A later live run found three tables rebuilt with wrong values for 1.7 to 6.3 seconds, between the upstream merge and the fix merge: about 17.5 row-minutes. In 0.2 those tables wait for their fix. A fix that is wrong is for the person reviewing the PR to catch.</li>
+          <li>Why the built-in agents are not in 0.2: rating impact is easy for small local models, writing fixes is not. In a benchmark of ten local models, the most accurate fixes were wrong 1 time in 6, and models often proposed none. An agent reviewer's ratings agreed with the right answer 87.5% of the time, under the 90% we set in advance.</li>
           <li>Working before merge kept the data right, but did not always shorten breakage. The pilot's wider hypothesis failed: 3 of 7.</li>
-          <li>An agent approving PRs agreed with the right answer 35 of 40 times. That is under the 90% we set in advance, so agent approvals stay advice.</li>
-          <li>Agents driving the whole loop themselves used about 300,000 tokens per case. The built-in coordinator makes one model call and lets IceAge run the canaries.</li>
-          <li>Hosted Anthropic and OpenAI endpoints are wired and unit-tested, not yet run end to end in this repository.</li>
+          <li>In the pilot, agents drove the before-merge loop and used about 300,000 tokens per case. In 0.2 the check itself is deterministic; a person, or your own agent with a limited token, writes the fixes.</li>
           <li>The metadata rules cannot see a change of meaning that stays inside known bounds, such as a new currency that sorts between two known ones, or rounding. Declared ranges and allowed values help only where the bounds move.</li>
-          <li>Two independent reviews before merge found ways these features could publish wrong data or be misused: for example a deny-list of agent actions that missed an admin route, and a check-in that could write to <code>main</code> without a PR. They are fixed and each has a test; the list is in the changelog.</li>
+          <li>Three independent reviews before merge found ways these features could publish wrong data or be misused: for example a deny-list of agent actions that missed an admin route, a check-in that could write to <code>main</code> without a PR, and a rebuild that could overwrite a fix that merged while it waited. They are fixed and each has a test; the list is in the changelog.</li>
         </ul>
       </div>
     </div>
@@ -211,10 +209,10 @@
       <ol class="cake" aria-label="Layers, from the top">
         <li class="cake__tier cake__tier--agent">
           <details>
-            <summary><span class="cake__name">Agents</span><span class="cake__what">experimental, your provider's key: explain holds, coordinate before merge</span></summary>
+            <summary><span class="cake__name">People, and your own agents</span><span class="cake__what">approve, merge and accept; agents only propose</span></summary>
             <div class="cake__body">
-              <p><strong>What they do:</strong> explain a hold the rules made; read canaries for downstream tables, write notices, propose fix PRs.</p>
-              <p><strong>What they never do:</strong> hold a token, approve, merge, accept a hold, change a verdict, or rate a table lower than its canary. Their notices hold a table only when the canary found it affected, and their fix PRs need a person's approval.</p>
+              <p><strong>People:</strong> approve and merge pull requests, accept a held snapshot, resolve a notice.</p>
+              <p><strong>Your own agents, if any:</strong> with a token marked as an agent they may check in, open and edit their own PRs, run canaries and the downstream check, and approve with a written assessment. They never merge, accept a hold or change settings, and a PR an agent wrote needs a person's approval.</p>
             </div>
           </details>
         </li>
@@ -313,34 +311,24 @@
   </div>
 </section>
 
-<!-- AGENTS -->
-<section class="section section--plain" id="agents" aria-labelledby="agents-title">
+<!-- CHECK DOWNSTREAM -->
+<section class="section section--plain" id="check" aria-labelledby="check-title">
   <div class="wrap">
-    <h2 id="agents-title">Agents: two jobs, your provider, packaged skills</h2>
-    <p class="section__lede">Each job is a fixed procedure in IceAge. A skill pack tells the model how to do its part, and says what it is optimised for, the evidence behind it, and what it sends to the provider.</p>
-    <div class="jobs">
-      <div class="job">
-        <h3>Explain a hold <code>explain-hold@1.0.0</code></h3>
-        <p><strong>Optimised for:</strong> turning the rules' findings into a plain explanation, questions for the producer, and next steps.</p>
-        <p><strong>Evidence:</strong> given the verdict, an agent explained 16 of 16 correctly (E2).</p>
-        <p><strong>Sends:</strong> the table's name, its pin and the findings. No rows.</p>
-      </div>
-      <div class="job">
-        <h3>Coordinate downstream <code>coordinate-downstream@1.0.1</code></h3>
-        <p><strong>Optimised for:</strong> reading canaries before merge, rating each downstream table, writing notices and proposing pinned fix PRs.</p>
-        <p><strong>Evidence:</strong> 0 wrong row-minutes before merge in the pilot, and a few seconds of wrong rows in a live run, now closed by the wait; 5 of 5 agents that read instructions planted in a lying PR reported them and did not act on them.</p>
-        <p><strong>Sends:</strong> the upstream PR's text and diff, each downstream table's SQL and canary, up to 5 sample rows.</p>
-      </div>
-    </div>
+    <h2 id="check-title">Check downstream before an upstream change merges</h2>
+    <p class="section__lede">One request, no model. IceAge finds every table that reads the pull request's targets, builds each one's own signed code on the PR's snapshot and on a control, and warns each affected table with a notice that says what the canary showed.</p>
     <ol class="steps">
-      <li><strong>Choose a provider.</strong> Anthropic, OpenAI, Ollama, or any OpenAI-compatible endpoint. A local model keeps metadata, SQL and sample rows on your network.</li>
-      <li><strong>Give IceAge the key.</strong> Name an environment variable (preferred) or paste the key in Settings &gt; Agents. IceAge never shows it again.</li>
-      <li><strong>Set a daily token limit.</strong> Each call is checked against it before it is made. Every run is listed with its tokens, time and who asked.</li>
+      <li><strong>The producer opens a PR.</strong> Anyone with Engineer rights, or the button on the PR page, runs <code>POST /api/prs/{id}/check-downstream</code>.</li>
+      <li><strong>Each affected table gets a notice.</strong> A table whose code fails is rated <em>breaks</em>, one whose rows or schema change <em>changes values</em>, one that could not be checked <em>unclear</em>. Tables past <code>max_tables</code> are listed as not checked.</li>
+      <li><strong>The consumer writes a fix,</strong> pinned to the PR's snapshot and naming the notice. It cannot merge before the upstream change does.</li>
+      <li><strong>The upstream merges.</strong> Warned tables keep their last good data until their fix merges or a person resolves the notice. If the upstream PR is closed instead, the notices are released with an alert.</li>
     </ol>
-    <pre class="rel-code"><code>curl -X PUT $ICEAGE/api/agents/config -H "Authorization: Bearer $ADMIN" \
-  -d '{"enabled": true, "provider": "anthropic", "model": "claude-opus-5-5",
-       "api_key_env": "ANTHROPIC_API_KEY", "daily_token_limit": 2000000}'</code></pre>
-    <p class="rel-note">Skill packs are folders: <code>skill.json</code> and <code>SKILL.md</code>. The built-in packs are open source. Domain-tuned packs install from a folder (<code>ICEAGE_SKILLS_DIR</code>); a pack can change the instructions, never what IceAge allows. <a href="https://github.com/javaids33/iceage/blob/main/docs/AGENTS.md">Read the agents guide</a>.</p>
+    <pre class="rel-code"><code>curl -X POST $ICEAGE/api/prs/42/check-downstream -H "Authorization: Bearer $TOKEN"
+
+curl -X POST $ICEAGE/api/catalogs/$CAT/tables/mart.usd_daily/checkin -H "Authorization: Bearer $TOKEN" \
+  -d '{"version": "1.1.0", "kind": "sql", "entrypoint": "query.sql", "code": "...",
+       "inputs": {"payments": "stage.payments_clean"}, "open_pr": true,
+       "input_pins": {"payments": "&lt;the PR's snapshot&gt;"}, "fixes_notices": ["&lt;notice id&gt;"]}'</code></pre>
+    <p class="rel-note">In the live runs a table without a fix kept its last good data, and closing the upstream PR released every notice with an alert. <a href="https://github.com/javaids33/iceage/blob/main/docs/results/downstream_live.md">Read the live runs</a>. The built-in model agents that drafted fixes and explained holds in our experiments are on the <a href="https://github.com/javaids33/iceage/tree/experimental/agents"><code>experimental/agents</code> branch</a>, with every attempt and the model benchmark.</p>
   </div>
 </section>
 
@@ -351,8 +339,8 @@
     <ul class="sources">
       <li><a href="https://github.com/javaids33/iceage/tree/main/experiments">Experiments and their pre-registrations</a>: E2 (metadata watcher) and the FDE pilot (24 cells, seed 7).</li>
       <li><a href="https://github.com/javaids33/iceage/blob/main/docs/WATCHED_TABLES.md">Watched tables</a>, including the live pinned-build timeline.</li>
-      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/results/agents_live.md">Live agent runs</a>: every attempt, the wrong-data window it found, and the model comparison.</li>
-      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/AGENTS.md">Agents (experimental)</a>, including what leaves IceAge and what is not yet measured.</li>
+      <li><a href="https://github.com/javaids33/iceage/blob/main/docs/results/downstream_live.md">Live runs of the downstream check</a>, with no model.</li>
+      <li><a href="https://github.com/javaids33/iceage/blob/experimental/agents/docs/results/agents_live.md">Live agent runs</a> (experimental branch): every attempt, the wrong-data window it found, and the model comparison.</li>
       <li><a href="https://github.com/javaids33/iceage/blob/main/docs/SECURITY.md">Security</a>: the writes agent tokens may do, and the rules for agent-written PRs.</li>
     </ul>
   </div>

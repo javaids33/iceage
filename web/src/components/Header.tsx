@@ -47,8 +47,7 @@ export type SettingsSubTabId =
   | 'storage'
   | 'alerts'
   | 'access'
-  | 'gitops'
-  | 'agents';
+  | 'gitops';
 
 /** Deep-link target used by Mission Control, the command palette and cross-tab links. */
 export interface NavTarget {
