@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Bot, CheckCircle2, Eye, Layers, PauseCircle, PlayCircle, RefreshCw, ShieldAlert } from 'lucide-react';
-import { api, describeApiError } from '../api/client';
-import type { ExplainResult, WatchCard, WatchDetail, WatchedTable, WatchFinding, WatchVerdict, WatchView } from '../api/types';
+import { CheckCircle2, Eye, Layers, PauseCircle, PlayCircle, RefreshCw, ShieldAlert } from 'lucide-react';
+import { api } from '../api/client';
+import type { WatchCard, WatchDetail, WatchedTable, WatchFinding, WatchVerdict, WatchView } from '../api/types';
 import { errorMessage, formatTimestamp, shortSha } from '../utils/format';
 
 interface UpstreamWatchTabProps {
@@ -155,7 +155,7 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
           <strong>Upstream watch.</strong> Tables in someone else's catalog, judged from Iceberg metadata only (manifest
           lists and manifests, never a data file). Each new snapshot gets a verdict. <em>Facts</em> are certain from the
           metadata, <em>signals</em> are statistical, <em>blind</em> marks what the metadata cannot show. Any of them
-          holds the pin your consumers read; only a human can accept a held snapshot. Agents read the card to explain.
+          holds the pin your consumers read; only a human can accept a held snapshot.
         </div>
       </div>
 
@@ -309,7 +309,7 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
                     newer snapshot or the partner fixes the table.
                   </div>
                 )}
-                {w.status === 'held' && !__ICEAGE_PLAY__ && <ExplainHoldBox key={w.id} watchId={w.id} />}
+                
               </div>
             </div>
 
@@ -336,7 +336,7 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
 
             <div className="panel" style={{ marginBottom: 16 }} data-tour="watch-card">
               <div className="panel-header" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <Bot size={14} /> <strong>The table card: what an agent reads</strong>
+                <Eye size={14} /> <strong>The table card</strong>
                 <span style={{ flex: 1 }} />
                 <button className="btn btn-sm" data-tour="watch-card-toggle" onClick={() => setShowCard((s) => !s)}>
                   {showCard ? 'Hide' : 'Show'} card JSON
@@ -344,8 +344,8 @@ export const UpstreamWatchTab: React.FC<UpstreamWatchTabProps> = ({ notify }) =>
               </div>
               <div className="panel-body text-sm">
                 The card is built from IceAge's own records (no catalog call, no data read): schema with field ids, the
-                columns you read, the learned baseline and the last verdicts. An agent uses it to explain a hold in
-                plain words. It cannot accept one.
+                columns you read, the learned baseline and the last verdicts. A person or a tool can read it to
+                explain a hold; reading it cannot accept one.
                 {card && (
                   <div style={{ marginTop: 8 }}>
                     <strong>What the metadata cannot show:</strong>
@@ -400,79 +400,6 @@ async function fetchPlay(path: string, body: unknown): Promise<unknown> {
 
 const money = (n: number | null | undefined) =>
   n == null ? 'n/a' : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
-
-/** Experimental: a model explains the hold the rules made. It cannot change or release it. */
-function ExplainHoldBox({ watchId }: { watchId: string }) {
-  const [result, setResult] = useState<ExplainResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  async function explain(refresh: boolean) {
-    setBusy(true);
-    setError(null);
-    try {
-      setResult(await api.explainWatch(watchId, refresh));
-    } catch (err) {
-      setError(describeApiError(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const e = result?.explanation;
-  return (
-    <div className="stack-sm" style={{ marginTop: 10 }} data-testid="explain-hold">
-      <div className="flex-row">
-        <button className="btn btn-sm" disabled={busy} onClick={() => void explain(false)}>
-          <Bot size={13} /> {busy ? 'Asking the agent…' : 'Explain this hold'}
-        </button>
-        <span className="pill pill-yellow">experimental</span>
-        {result && (
-          <span className="text-muted text-sm">
-            {result.cached ? 'saved answer' : 'new answer'} · {result.run.model} ·{' '}
-            {(result.run.input_tokens + result.run.output_tokens).toLocaleString()} tokens
-            {result.cached ? '' : ` · ${(result.run.duration_ms / 1000).toFixed(1)} s`}
-          </span>
-        )}
-        {result && (
-          <button className="btn btn-sm" disabled={busy} onClick={() => void explain(true)}>
-            Ask again
-          </button>
-        )}
-      </div>
-      {error && <div className="text-sm text-muted">{error}</div>}
-      {e && (
-        <div className="text-sm stack-sm" style={{ borderLeft: '3px solid var(--border)', paddingLeft: 10 }}>
-          <strong>{e.headline}</strong>
-          {e.what_changed.length > 0 && (
-            <ul style={{ margin: 0, paddingLeft: 18 }}>
-              {e.what_changed.map((x) => (
-                <li key={x}>{x}</li>
-              ))}
-            </ul>
-          )}
-          {e.why_it_matters && <div>{e.why_it_matters}</div>}
-          {e.ask_the_producer.length > 0 && (
-            <div>
-              <span className="text-muted">Ask the producer:</span> {e.ask_the_producer.join(' ')}
-            </div>
-          )}
-          {e.blind_spots.length > 0 && (
-            <div className="text-muted">What the metadata cannot show: {e.blind_spots.join(' ')}</div>
-          )}
-          {e.next_steps.length > 0 && (
-            <div>
-              <span className="text-muted">Next:</span> {e.next_steps.join(' ')}
-            </div>
-          )}
-          <div className="text-muted">
-            The hold was decided by {result?.verdict.decided_by}; this text was written by a model from those findings.
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
 
 /** A view kept at the pin: readers of the view (dashboards, other views) never see a held snapshot. */
 function PinnedViewPanel({ view, held, onDelete }: { view: WatchView; held: boolean; onDelete?: () => void }) {

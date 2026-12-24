@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Bot,
   CheckCircle2,
   GitMerge,
   GitPullRequest,
@@ -14,7 +13,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, describeApiError } from '../api/client';
-import type { AgentImpact, CodeKind, CoordinationReport, ExecRuntime, PullRequest, TreeNamespace } from '../api/types';
+import type {
+  CodeKind,
+  DownstreamCheck,
+  DownstreamImpact,
+  DownstreamNotice,
+  ExecRuntime,
+  PullRequest,
+  TreeNamespace,
+} from '../api/types';
 import { CodeDiffView } from '../components/CodeDiffView';
 import { errorMessage, formatRelative, formatTimestamp, shortSha } from '../utils/format';
 import {
@@ -141,7 +148,7 @@ function SampleRowsPanel({
   );
 }
 
-const IMPACT_PILL: Record<AgentImpact, string> = {
+const IMPACT_PILL: Record<DownstreamImpact, string> = {
   none: 'pill pill-green',
   unclear: 'pill pill-muted',
   changes_values: 'pill pill-yellow',
@@ -149,21 +156,22 @@ const IMPACT_PILL: Record<AgentImpact, string> = {
 };
 
 /**
- * Experimental: before this PR merges, IceAge builds each downstream table's own code on the PR's
- * snapshot (a canary) and a model reads the results, writes notices and proposes fix PRs. The
- * canary's rating is a floor the model cannot lower; fix PRs need a person's approval.
+ * Before this PR merges, IceAge builds each downstream table's own code on the PR's snapshot and on
+ * a control (a canary), and warns every affected table with a notice. Once this PR lands, a warned
+ * table keeps its last good data until a fix that names the notice merges or a person resolves it.
  */
-function CoordinatePanel({ prId }: { prId: string }) {
-  const [report, setReport] = useState<CoordinationReport | null>(null);
+function DownstreamPanel({ prId }: { prId: string }) {
+  const [report, setReport] = useState<DownstreamCheck | null>(null);
+  const [open, setOpen] = useState<DownstreamNotice[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let live = true;
     api
-      .getPrCoordination(prId)
+      .getDownstreamNotices(prId)
       .then((r) => {
-        if (live && r.output) setReport({ ...r.output, run: r.run ?? undefined });
+        if (live) setOpen(r.notices);
       })
       .catch(() => undefined);
     return () => {
@@ -175,7 +183,8 @@ function CoordinatePanel({ prId }: { prId: string }) {
     setBusy(true);
     setError(null);
     try {
-      setReport(await api.coordinatePr(prId));
+      setReport(await api.checkDownstream(prId));
+      setOpen((await api.getDownstreamNotices(prId)).notices);
     } catch (err) {
       setError(describeApiError(err));
     } finally {
@@ -184,23 +193,14 @@ function CoordinatePanel({ prId }: { prId: string }) {
   }
 
   return (
-    <div className="stack-sm" data-testid="pr-coordinate">
+    <div className="stack-sm" data-testid="pr-check-downstream">
       <div className="flex-row">
         <button className="btn btn-sm" disabled={busy} onClick={() => void run()}>
-          <Bot size={13} /> {busy ? 'Running canaries and asking the agent…' : 'Check downstream before merge'}
+          <ShieldCheck size={13} /> {busy ? 'Building downstream tables on this PR…' : 'Check downstream before merge'}
         </button>
-        <span className="pill pill-yellow">experimental</span>
-        {report?.run && (
-          <span className="text-muted text-sm">
-            {report.run.model} · {(report.run.input_tokens + report.run.output_tokens).toLocaleString()} tokens ·{' '}
-            {(report.run.duration_ms / 1000).toFixed(1)} s · {formatRelative(report.run.created_at)}
-          </span>
-        )}
+        {report && <span className="text-muted text-sm">{report.summary}</span>}
       </div>
       {error && <div className="text-sm text-muted">{error}</div>}
-      {report?.model_error && (
-        <div className="text-sm text-muted">The model&apos;s answer could not be used: {report.model_error}</div>
-      )}
       {report && report.dependents.length > 0 && (
         <div className="data-table-wrap">
           <table className="data-table">
@@ -208,55 +208,39 @@ function CoordinatePanel({ prId }: { prId: string }) {
               <tr>
                 <th>Downstream table</th>
                 <th>Impact</th>
-                <th>Why</th>
-                <th>Fix PR</th>
+                <th>What the canary showed</th>
               </tr>
             </thead>
             <tbody>
-              {report.dependents.map((d) => {
-                const fix = report.fix_prs?.find((f) => f.fqn === d.fqn);
-                const fixErr = report.fix_errors?.find((f) => f.fqn === d.fqn);
-                return (
-                  <tr key={d.fqn}>
-                    <td className="mono text-sm">{d.fqn}</td>
-                    <td>
-                      <span className={IMPACT_PILL[d.impact]}>{d.impact.replace('_', ' ')}</span>
-                      <div className="text-muted text-sm" title="The canary's rating is a floor the model cannot lower">
-                        canary {d.floor.replace('_', ' ')}
-                        {d.model_impact ? ` · model ${d.model_impact.replace('_', ' ')}` : ''}
-                      </div>
-                    </td>
-                    <td className="text-sm">{d.reason}</td>
-                    <td className="text-sm">
-                      {fix ? (
-                        <span className="mono">
-                          #{fix.pr_number} ({fix.status})
-                        </span>
-                      ) : fixErr ? (
-                        <span title={fixErr.error}>not opened</span>
-                      ) : d.fix_refused ? (
-                        <span className="text-muted" title={d.fix_refused}>
-                          none
-                        </span>
-                      ) : (
-                        <span className="text-muted">none</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+              {report.dependents.map((d) => (
+                <tr key={d.fqn}>
+                  <td className="mono text-sm">{d.fqn}</td>
+                  <td>
+                    <span className={IMPACT_PILL[d.impact]}>{d.impact.replace('_', ' ')}</span>
+                  </td>
+                  <td className="text-sm">{d.reason}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
       )}
-      {report?.summary_for_upstream && (
+      {report && report.not_checked.length > 0 && (
         <div className="text-sm">
-          <span className="text-muted">For the author:</span> {report.summary_for_upstream}
+          <AlertTriangle size={13} /> Not checked: {report.not_checked.map((n) => n.fqn).join(', ')}. They get no
+          notice and are not held.
         </div>
       )}
-      {report && (
+      {!report && open.length > 0 && (
+        <div className="text-sm">
+          {open.length} open notice{open.length === 1 ? '' : 's'} from an earlier check:{' '}
+          {open.map((n) => `${n.fqn ?? '?'} (${(n.impact ?? 'unclear').replace('_', ' ')})`).join(', ')}
+        </div>
+      )}
+      {(report || open.length > 0) && (
         <div className="text-muted text-sm">
-          Fix PRs are built on this PR&apos;s snapshot, cannot merge before it does, and need a person&apos;s approval.
+          A fix is a check-in pinned to this PR&apos;s snapshot that names the notice; it cannot merge before this PR
+          does. Warned tables keep their last good data until their fix merges or a person resolves the notice.
         </div>
       )}
     </div>
@@ -657,7 +641,7 @@ export const PullRequestsTab: React.FC<PullRequestsTabProps> = ({
                 !__ICEAGE_PLAY__ &&
                 !selectedPr.author.startsWith('agent:') &&
                 (selectedPr.blast_radius?.direct_dependents?.length ?? 0) > 0 && (
-                  <CoordinatePanel key={selectedPr.id} prId={selectedPr.id} />
+                  <DownstreamPanel key={selectedPr.id} prId={selectedPr.id} />
                 )}
 
               {stale && (

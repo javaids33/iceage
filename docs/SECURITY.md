@@ -136,11 +136,7 @@ In every case the middleware's own role refusals are recorded as `DENIED`.
 | POST | `/api/watched-tables/{id}/views` | Engineer | yes (guard) | `watch.view_create` |
 | DELETE | `/api/watched-tables/{id}/views/{view_id}` | Engineer | yes (guard) | `watch.view_delete` |
 | POST | `/api/catalogs/{id}/watch-only` | Admin | yes (guard) | `catalog.watch_only` |
-| PUT | `/api/agents/config` | Admin | yes (guard) | `agents.configure` |
-| POST | `/api/agents/test` | Admin | yes (guard) | `agents.test` |
-| GET | `/api/agents/runs` | Viewer | refusals only (read-only) | `agents.runs` |
-| POST | `/api/watched-tables/{id}/explain` | Engineer | yes (guard) | `agent.explain` |
-| POST | `/api/prs/{id}/coordinate` | Engineer | yes (guard) | `agent.coordinate` |
+| POST | `/api/prs/{id}/check-downstream` | Engineer | yes (guard) | `pr.check_downstream` |
 | POST | `/api/webhooks` | Admin | yes (guard) | `webhook.upsert` |
 | DELETE | `/api/webhooks/{id}` | Admin | yes (guard) | `webhook.delete` |
 | POST | `/api/webhooks/{id}/test` | Admin | yes (guard) | `webhook.test` |
@@ -320,10 +316,10 @@ covered (see above).
   (`open_pr: false` gets 403, since such a build is reviewed by nobody), may edit and close only
   its own PRs, and is allowed only an allow-list of writes, whatever the token's role:
   `table.checkin`, `table.canary`, `table.sql`, `pr.open`, `pr.open_from_git`, `pr.edit` (its own
-  PRs only), `pr.approve`, `pr.recheck`, `pr.update_branch`, `notice.create`, `watch.check`,
-  `agent.explain` and `agent.coordinate`. Every other write (merging, reverting, alerts,
+  PRs only), `pr.approve`, `pr.recheck`, `pr.update_branch`, `pr.check_downstream`,
+  `notice.create` and `watch.check`. Every other write (merging, reverting, alerts,
   integrations, guardrails, tokens, keys, GitOps, the scheduler, branches, watched-table
-  registration, acceptance and deletion, agent configuration, and any route added later) is
+  registration, acceptance and deletion, and any route added later) is
   refused with 403 (`TOKEN_LIMITED`, audited as `DENIED`). The list is `AGENT_ALLOWED_WRITES` in
   `crates/iceage-server/src/guard.rs`; a new route is refused to agents until it is added there.
   Reads follow the role.
@@ -346,61 +342,38 @@ covered (see above).
 - **A schema change needs a person.** Under `schema_change_policy: require_approval`, only
   approvals from non-agent tokens clear the schema change. Approver names are compared without
   letter case everywhere.
-- **A PR an agent wrote always needs a person.** When the author is an `agent:` name (the
-  coordinator's fix PRs, or any PR an agent token opened), at least one approval must come from a
-  non-agent token that is neither the author nor the person who asked for the coordination. This holds whatever the guardrails
-  say, including the default of no approvals (violation `agent_pr_human_approval`).
+- **A PR an agent wrote always needs a person.** When the author is an `agent:` name (any PR an
+  agent token opened), at least one approval must come from a non-agent token that is not the
+  author. This holds whatever the guardrails say, including the default of no approvals
+  (violation `agent_pr_human_approval`).
 
-## Built-in agents (experimental)
+## Checking downstream before an upstream PR merges
 
-IceAge can call a model provider for two jobs: explaining a held watched table, and coordinating
-the tables downstream of an open PR. See [AGENTS.md](AGENTS.md). They are locked until an admin
-saves a provider, a model and a key with `PUT /api/agents/config`.
+`POST /api/prs/{id}/check-downstream` (Engineer) builds the code of every table that reads the
+PR's targets on the PR's snapshot and on a control, and compares them. No model is involved and
+nothing leaves IceAge. Built on the upstream branch, a table's code runs exactly as a scheduled
+build would, with the same container or WASM limits.
 
-- **The key.** `api_key_env` names an environment variable that holds the key; prefer it. A key
-  given as `api_key` is stored in `state.db` in plain text, as integration credentials are, and
-  is never returned: the API shows only where the key comes from (`stored`, `env:NAME` or
-  `none`). Error messages from the provider have the key replaced by `***`.
-- **What leaves IceAge.** Each skill pack says what it sends. Explaining a hold sends the watched
-  table's name, its pin and the rules' findings, which can include column minimum and maximum
-  values. Coordinating sends the upstream PR's text and diff, and for each downstream table its SQL
-  and its canary result, including up to 5 sample rows that differ. Use an
-  `openai_compatible` endpoint on your own network to keep all of it in-house.
-- **Switch and budget.** `ICEAGE_AGENTS=off` forbids agents whatever is configured.
-  `daily_token_limit` (default 2,000,000 input plus output tokens per UTC day) is checked before
-  each call against the call's largest possible cost (its prompt plus `max_output_tokens`), with
-  one call at a time per server, so concurrent runs cannot overrun it; a call that does not fit is
-  refused with 409. A call's tokens are recorded before the next call may start (a coordination is
-  recorded as `running` as soon as the model answers, and finished after its fix PRs are built).
-  A failed call is still counted. Every run, with its tokens, is listed at
-  `GET /api/agents/runs`.
-- **Where calls go.** The provider URL must be `http` or `https` with no user name or password in
-  it, and not a link-local, unspecified or cloud-metadata address (169.254.169.254,
-  `fd00:ec2::254`, 100.100.100.200, 168.63.129.16, `metadata.google.internal`), including when
-  written as an IPv4-mapped or NAT64 IPv6 address; a key is never sent over plain `http` to a
-  public host. The check runs again at every call: a host name is resolved, every address it
-  gives is checked, and the call connects only to those addresses, so a name cannot be pointed
-  at a metadata address after it was saved. Redirects are not followed, replies over 4 MiB are refused, and an error
-  keeps only the status and the provider's short message, never the raw body. `api_key_env` may
-  name only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_API_KEY`, a variable starting with
-  `ICEAGE_AGENT_`, or one listed in `ICEAGE_AGENT_KEY_ENVS`, so the setting cannot send another
-  secret from the server's environment.
-- **What a model cannot do.** It never holds a token. The fix PRs the coordinator opens have the
-  author `agent:coordinate-downstream`, are built on the upstream PR's snapshot, run the table's
-  gates, and cannot merge until that snapshot is on `main` and the PR was rebuilt on a `main` that
-  includes it (checked inside every merge). Whether an upstream change landed is decided by where
-  its snapshot is (on `main` or not), not by the PR's status alone. If the upstream PR closes
-  without merging, the notices about it are released at once, with an alert for each, and the
-  fix PRs built on it can no longer merge. They need a person's approval (see above). Proposed
-  fix SQL may read only the table's own inputs: a fix that names any other table, or a
-  file-reading function, is dropped. A model's impact rating is never lower than the canary
-  shows, and only the canary's rating makes a notice hold a table's refreshes; a model's rating
-  alone only warns. Text a model wrote is marked `[model-written, unverified]` in the notice,
-  including what webhooks receive. Explaining never changes a verdict; only `watch.accept` by a
-  person moves a held pin.
-- **Skill packs.** A pack in `ICEAGE_SKILLS_DIR` changes the model's instructions for a job. It
-  cannot add a job, change what is sent beyond that job's input, or change any of the rules above.
-  A pack with the id of a built-in pack is skipped.
+- **Notices.** Each affected table gets an `upstream_change` alert that records the upstream PR
+  and snapshot and what the canary showed. Only these notices hold a table: a notice posted to
+  `/api/notices` only warns. A table whose canary could not run is rated `unclear`, and its
+  notice holds too (stale rather than wrong). Checking the same PR again replaces each older
+  notice instead of adding a second one.
+- **Holding.** Once the upstream change has landed, which is decided by where its snapshot is
+  (on `main` or not) and not by the PR's status alone, scheduled and integration rebuilds of a
+  held table wait under the table lock and keep its last good data. The hold ends when a PR that
+  names the notice in `fixes_notices` merges, or a person resolves the notice. If the upstream PR
+  closes without its snapshot reaching `main`, its notices are released at once, with an alert
+  for each.
+- **Fixes.** A fix is an ordinary check-in with `input_pins` (built on the upstream PR's
+  snapshot) and `fixes_notices`. It cannot merge until that snapshot is on `main` and the fix was
+  rebuilt on a `main` that includes it; this is checked inside every merge. A PR may name only
+  open notices about its own tables in its own catalog.
+- **Scale.** A request checks at most `max_tables` downstream tables (default 50, up to 500).
+  The rest are listed in `not_checked`: they get no notice and are not held.
+
+Built-in model agents were removed from `main` before release because their fixes and ratings
+could not be shown to be reliable. That work continues on the `experimental/agents` branch.
 
 ## Local CLI
 

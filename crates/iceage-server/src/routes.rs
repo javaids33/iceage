@@ -286,28 +286,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/catalogs/{id}/watch-only",
             post(crate::watch_api::set_catalog_watch_only_handler),
         )
-        // Experimental agents: locked until an admin sets a model provider and key.
-        .route("/api/agents", get(crate::agents_api::get_agents_handler))
+        // Before an upstream PR merges: canary every downstream table and warn the affected ones.
         .route(
-            "/api/agents/config",
-            axum::routing::put(crate::agents_api::put_agents_config_handler),
-        )
-        .route(
-            "/api/agents/test",
-            post(crate::agents_api::test_agents_handler),
-        )
-        .route(
-            "/api/agents/runs",
-            get(crate::agents_api::list_agent_runs_handler),
-        )
-        .route(
-            "/api/watched-tables/{id}/explain",
-            post(crate::agents_api::explain_watch_handler),
-        )
-        .route(
-            "/api/prs/{id}/coordinate",
-            get(crate::agents_api::get_pr_coordination_handler)
-                .post(crate::agents_api::coordinate_pr_handler),
+            "/api/prs/{id}/check-downstream",
+            get(crate::downstream_api::get_downstream_notices_handler)
+                .post(crate::downstream_api::check_downstream_handler),
         )
         .route("/api/alerts/{id}/ack", post(ack_alert_handler))
         .route("/api/alerts/{id}/resolve", post(resolve_alert_handler))
@@ -3231,8 +3214,7 @@ async fn edit_pr_handler(
         .db
         .get_pull_request(&id)?
         .ok_or_else(|| ApiError::not_found(format!("Pull request {id} not found")))?;
-    // An agent edits only its own PRs, whatever its role: a description is what reviewers and
-    // the coordinator read.
+    // An agent edits only its own PRs, whatever its role: a description is what reviewers read.
     if (user.role() < Role::Approver || user.0.agent) && pr.author != user.actor_name() {
         return Err(ApiError::from(IceAgeError::Forbidden(format!(
             "role '{}' may edit only pull requests it opened; PR {} was opened by another user",
@@ -5188,7 +5170,7 @@ async fn create_notice_handler(
         .map(|u| text(u, 2000));
     let details = serde_json::json!({
         // A notice posted here warns; it never holds the table's refreshes. Only IceAge's own
-        // canary, run by the coordinator on a PR in this catalog, can make a notice hold.
+        // canary, run by `check-downstream` on a PR in this catalog, can make a notice hold.
         "holds": false,
         "upstream": {
             "instance": text(&req.upstream.instance, 200),

@@ -175,13 +175,9 @@ pub const ROUTE_POLICIES: &[RoutePolicy] = &[
     rule("POST", "/api/watched-tables/{id}/status", Engineer, "watch.status", "watched_table", Guard),
     rule("POST", "/api/watched-tables/{id}/views", Engineer, "watch.view_create", "watched_table", Guard),
     rule("DELETE", "/api/watched-tables/{id}/views/{view_id}", Engineer, "watch.view_delete", "watched_table", Guard),
-    // Experimental agents: an admin chooses the provider and key; an engineer asks for a job.
-    // A model never approves, merges or accepts: those routes stay human-only below.
-    rule("PUT", "/api/agents/config", Admin, "agents.configure", "agents", Guard),
-    rule("POST", "/api/agents/test", Admin, "agents.test", "agents", Guard),
-    rule("GET", "/api/agents/runs", Viewer, "agents.runs", "agents", ReadOnly),
-    rule("POST", "/api/watched-tables/{id}/explain", Engineer, "agent.explain", "watched_table", Guard),
-    rule("POST", "/api/prs/{id}/coordinate", Engineer, "agent.coordinate", "pull_request", Guard),
+    // Before an upstream PR merges: builds each downstream table's code on the PR's snapshot and
+    // raises upstream-change notices for the affected ones. No model is involved.
+    rule("POST", "/api/prs/{id}/check-downstream", Engineer, "pr.check_downstream", "pull_request", Guard),
     rule("POST", "/api/catalogs/{id}/watch-only", Admin, "catalog.watch_only", "catalog", Guard),
     rule("POST", "/api/webhooks", Admin, "webhook.upsert", "webhook", Guard),
     rule("DELETE", "/api/webhooks/{id}", Admin, "webhook.delete", "webhook", Guard),
@@ -210,8 +206,7 @@ pub const AGENT_ALLOWED_WRITES: &[&str] = &[
     "pr.update_branch",
     "notice.create",
     "watch.check",
-    "agent.explain",
-    "agent.coordinate",
+    "pr.check_downstream",
 ];
 
 /// Why a token's `agent` flag or `scopes` refuse this route, if they do. Role is checked apart.
@@ -1070,8 +1065,6 @@ mod tests {
             ("POST", "/api/integrations"),
             ("POST", "/api/auth/tokens"),
             ("POST", "/api/auth/role-bindings"),
-            ("PUT", "/api/agents/config"),
-            ("POST", "/api/agents/test"),
         ] {
             assert_eq!(role(m, p), Role::Admin, "{m} {p}");
         }
@@ -1098,8 +1091,7 @@ mod tests {
                 "/api/scheduler/runs",
                 "/api/gitops/plan",
                 "/api/catalogs/{id}/tables/{fqn}/sql",
-                "/api/notices",
-                "/api/agents/runs"
+                "/api/notices"
             ]
         );
     }
@@ -2207,6 +2199,52 @@ mod router_tests {
         assert_eq!(edits, 1);
     }
 
+    /// The downstream check needs an Engineer (it runs other tables' code), is open to agent
+    /// tokens, checks only open PRs, and refuses a `max_tables` it cannot honour.
+    #[tokio::test]
+    async fn check_downstream_is_for_engineers_and_open_prs_only() {
+        let srv = enforced_server().await;
+        open_pr_record(&srv.state, "pr-d", "carol");
+        let path = "/api/prs/pr-d/check-downstream";
+        let viewer = token_for(&srv.state, "vic", Role::Viewer);
+        let eng = token_for(&srv.state, "erin", Role::Engineer);
+        let bot = token_with(&srv.state, "bot", Role::Engineer, true, None);
+
+        let (s, _) = srv.send("POST", path, &viewer, serde_json::json!({})).await;
+        assert_eq!(s, S::FORBIDDEN);
+        // No table reads the PR's target: nothing to build, nothing raised.
+        let (s, b) = srv.send("POST", path, &eng, serde_json::json!({})).await;
+        assert_eq!(s, S::OK, "{b}");
+        assert_eq!(b["dependents"], serde_json::json!([]));
+        assert_eq!(b["notices"], serde_json::json!([]));
+        let (s, b) = srv.send("POST", path, &bot, serde_json::json!({})).await;
+        assert_eq!(s, S::OK, "an agent token may run the check: {b}");
+        for bad in [0, 501] {
+            let (s, _) = srv
+                .send("POST", path, &eng, serde_json::json!({"max_tables": bad}))
+                .await;
+            assert_eq!(s, S::BAD_REQUEST, "max_tables {bad}");
+        }
+        let (s, _) = srv
+            .send(
+                "POST",
+                "/api/prs/nope/check-downstream",
+                &eng,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(s, S::NOT_FOUND);
+        let (s, b) = srv.send("GET", path, &viewer, serde_json::json!({})).await;
+        assert_eq!(s, S::OK, "{b}");
+        assert_eq!(b["notices"], serde_json::json!([]));
+
+        let mut pr = srv.state.db.get_pull_request("pr-d").unwrap().unwrap();
+        pr.status = "CLOSED".into();
+        srv.state.db.upsert_pull_request(&pr).unwrap();
+        let (s, _) = srv.send("POST", path, &eng, serde_json::json!({})).await;
+        assert_eq!(s, S::CONFLICT);
+    }
+
     fn assessment() -> serde_json::Value {
         serde_json::json!({"assessment": {
             "risk": "medium",
@@ -2235,7 +2273,6 @@ mod router_tests {
             "alert.resolve",
             "gitops.import",
             "guardrail.update",
-            "agents.configure",
             "token.create",
             "integration.run",
             "branch.fast_forward",
@@ -2496,228 +2533,5 @@ mod router_tests {
         let scopes = vec!["pr.approve".to_string()];
         assert!(token_limit_refusal(false, Some(&scopes), approve).is_none());
         assert!(token_limit_refusal(false, Some(&scopes), merge).is_some());
-    }
-
-    /// A stand-in for an OpenAI-compatible provider: answers every chat request with `answer`,
-    /// counts calls and keeps the last request body.
-    async fn fake_provider(
-        answer: serde_json::Value,
-    ) -> (
-        String,
-        std::sync::Arc<std::sync::Mutex<(usize, serde_json::Value)>>,
-    ) {
-        use axum::routing::post;
-        let seen = std::sync::Arc::new(std::sync::Mutex::new((0usize, serde_json::Value::Null)));
-        let seen2 = seen.clone();
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                let seen = seen2.clone();
-                let answer = answer.clone();
-                async move {
-                    let mut g = seen.lock().unwrap();
-                    g.0 += 1;
-                    g.1 = body;
-                    axum::Json(serde_json::json!({
-                        "choices": [{"message": {"role": "assistant",
-                            "content": format!("<think>checking</think>{answer}")}}],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50}
-                    }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}/v1"), seen)
-    }
-
-    #[tokio::test]
-    async fn agents_stay_locked_until_an_admin_sets_a_provider_and_explain_keeps_the_verdict() {
-        use iceage_storage::watch_store::{WatchVerdictRecord, WatchedTableRecord};
-        let srv = enforced_server().await;
-        let now = chrono::Utc::now().to_rfc3339();
-        srv.state
-            .db
-            .upsert_watched_table(&WatchedTableRecord {
-                id: "w1".into(),
-                catalog_id: "site-a".into(),
-                table_fqn: "partner.payments".into(),
-                contract_json: serde_json::json!({}),
-                status: "held".into(),
-                pinned_snapshot_id: Some(11),
-                last_seen_snapshot_id: Some(12),
-                table_uuid: None,
-                state_json: serde_json::json!({}),
-                created_by: "eve".into(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                last_checked_at: None,
-                last_error: None,
-            })
-            .unwrap();
-        srv.state
-            .db
-            .insert_watch_verdict(&WatchVerdictRecord {
-                id: "v1".into(),
-                watch_id: "w1".into(),
-                snapshot_id: 12,
-                parent_snapshot_id: Some(11),
-                operation: Some("append".into()),
-                committed_at_ms: 1,
-                decision: "HOLD".into(),
-                findings_json: serde_json::json!({"facts": ["amount max 65820 vs learned 1360.72"]}),
-                profile_json: serde_json::json!({}),
-                manifest_bytes: 0,
-                judge_ms: 3,
-                created_at: now.clone(),
-                accepted_by: None,
-                accepted_at: None,
-            })
-            .unwrap();
-        let admin = token_for(&srv.state, "ada", Role::Admin);
-        let bot_admin = token_with(&srv.state, "bot", Role::Admin, true, None);
-        let eng = token_for(&srv.state, "eve", Role::Engineer);
-        let viewer = token_for(&srv.state, "vera", Role::Viewer);
-
-        let (s, b) = srv
-            .send("GET", "/api/agents", &viewer, serde_json::Value::Null)
-            .await;
-        assert_eq!(s, S::OK);
-        assert_eq!(b["unlocked"], false);
-        assert_eq!(b["skills"].as_array().unwrap().len(), 2);
-        let (s, b) = srv
-            .send(
-                "POST",
-                "/api/watched-tables/w1/explain",
-                &eng,
-                serde_json::json!({}),
-            )
-            .await;
-        assert_eq!(s, S::CONFLICT, "{b}");
-        assert!(b.to_string().contains("locked"), "{b}");
-
-        let explanation = serde_json::json!({
-            "headline": "Amounts jumped from 1360.72 to 65820; readers stay on snapshot 11.",
-            "what_changed": ["amount max 65820 vs learned 1360.72"],
-            "why_it_matters": "Totals would be about 100 times too high.",
-            "blind_spots": [], "ask_the_producer": ["Are amounts now in cents?"],
-            "next_steps": ["Ask the producer before accepting."]
-        });
-        let (base_url, seen) = fake_provider(explanation).await;
-        let cfg = serde_json::json!({
-            "enabled": true, "provider": "openai_compatible", "base_url": base_url,
-            "model": "local-model", "api_key": "sk-local-test"
-        });
-        // An agent token can never choose the provider or key, whatever its role.
-        let (s, _) = srv
-            .send("PUT", "/api/agents/config", &bot_admin, cfg.clone())
-            .await;
-        assert_eq!(s, S::FORBIDDEN);
-        let (s, _) = srv
-            .send("PUT", "/api/agents/config", &eng, cfg.clone())
-            .await;
-        assert_eq!(s, S::FORBIDDEN);
-        let (s, b) = srv.send("PUT", "/api/agents/config", &admin, cfg).await;
-        assert_eq!(s, S::OK, "{b}");
-        assert!(
-            !b.to_string().contains("sk-local-test"),
-            "the key is never returned"
-        );
-        assert_eq!(b["config"]["key_source"], "stored");
-
-        let (s, b) = srv
-            .send(
-                "POST",
-                "/api/watched-tables/w1/explain",
-                &eng,
-                serde_json::json!({}),
-            )
-            .await;
-        assert_eq!(s, S::OK, "{b}");
-        assert_eq!(b["cached"], false);
-        assert_eq!(b["verdict"]["decision"], "HOLD");
-        assert_eq!(b["verdict"]["decided_by"], "IceAge metadata rules");
-        assert!(b["explanation"]["headline"]
-            .as_str()
-            .unwrap()
-            .contains("65820"));
-        assert_eq!(b["run"]["input_tokens"], 100);
-        {
-            let g = seen.lock().unwrap();
-            let sys = g.1["messages"][0]["content"].as_str().unwrap();
-            assert!(
-                sys.contains("The verdict is final"),
-                "the skill is the system prompt"
-            );
-            let user = g.1["messages"][1]["content"].as_str().unwrap();
-            assert!(
-                user.contains("amount max 65820"),
-                "the rules' findings are sent"
-            );
-            assert_eq!(g.1["model"], "local-model");
-        }
-        // The same question is not paid for twice.
-        let (s, b) = srv
-            .send(
-                "POST",
-                "/api/watched-tables/w1/explain",
-                &eng,
-                serde_json::json!({}),
-            )
-            .await;
-        assert_eq!(s, S::OK);
-        assert_eq!(b["cached"], true);
-        assert_eq!(seen.lock().unwrap().0, 1);
-        // The watch is still held: explaining never moves the pin.
-        let w = srv.state.db.get_watched_table("w1").unwrap().unwrap();
-        assert_eq!(
-            (w.status.as_str(), w.pinned_snapshot_id),
-            ("held", Some(11))
-        );
-
-        let (s, b) = srv
-            .send("GET", "/api/agents/runs", &viewer, serde_json::Value::Null)
-            .await;
-        assert_eq!(s, S::OK);
-        assert_eq!(b["tokens_today"], 150);
-        assert_eq!(b["runs"][0]["skill"], "explain-hold@1.0.0");
-
-        // A daily limit that is used up refuses further runs.
-        let capped = serde_json::json!({
-            "enabled": true, "provider": "openai_compatible",
-            "base_url": srv.state.db.get_kv(iceage_ops::agents::CONFIG_KEY).unwrap().unwrap()["base_url"],
-            "model": "local-model", "daily_token_limit": 100
-        });
-        let (s, _) = srv.send("PUT", "/api/agents/config", &admin, capped).await;
-        assert_eq!(s, S::OK);
-        let stored = srv
-            .state
-            .db
-            .get_kv(iceage_ops::agents::CONFIG_KEY)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            stored["api_key"], "sk-local-test",
-            "an absent key keeps the stored one"
-        );
-        let (s, b) = srv
-            .send(
-                "POST",
-                "/api/watched-tables/w1/explain",
-                &eng,
-                serde_json::json!({"refresh": true}),
-            )
-            .await;
-        assert_eq!(s, S::CONFLICT, "{b}");
-        assert!(b.to_string().contains("daily token limit"), "{b}");
-        let configured = srv
-            .events("ada")
-            .into_iter()
-            .filter(|e| e.action == "agents.configure" && e.outcome == "SUCCESS")
-            .count();
-        assert_eq!(configured, 2);
     }
 }
